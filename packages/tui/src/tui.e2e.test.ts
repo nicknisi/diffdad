@@ -1,0 +1,584 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { FakeGitHubSyncAdapter, MemoryStateStore } from './adapters.ts';
+import {
+  buildDemoChecksWithFailure,
+  buildDemoFilesV2,
+  buildDemoFixture,
+  createDemoEngines,
+  DEMO_HEAD_SHA_V1,
+  DEMO_HEAD_SHA_V2,
+  DEMO_THREAD_PKCE_ID,
+  DEMO_THREAD_REFRESH_ID,
+} from './fixture.ts';
+import { inlineMarker } from './hash.ts';
+import { stripAnsi, visibleWidth } from './sanitize.ts';
+import { startDadTui, type TuiIO } from './tui.ts';
+
+const execFileAsync = promisify(execFile);
+const binPath = fileURLToPath(new URL('./bin.ts', import.meta.url));
+
+interface FakeTuiHarness {
+  readonly io: TuiIO;
+  readonly sendKey: (key: string) => void;
+  readonly sendText: (text: string) => void;
+  readonly resize: (cols: number, rows: number) => void;
+  readonly chunks: string[];
+}
+
+function createFakeTuiIO(options: {
+  cols: number;
+  rows: number;
+  color?: boolean;
+  truecolor?: boolean;
+  ascii?: boolean;
+  altScreen?: boolean;
+}): FakeTuiHarness {
+  let cols = options.cols;
+  let rows = options.rows;
+  let keyHandler: ((key: string) => void) | null = null;
+  let resizeHandler: (() => void) | null = null;
+  const chunks: string[] = [];
+
+  const io: TuiIO = {
+    color: options.color ?? true,
+    truecolor: options.truecolor ?? true,
+    ...(options.ascii !== undefined ? { ascii: options.ascii } : {}),
+    altScreen: options.altScreen ?? false,
+    write(chunk: string) {
+      chunks.push(chunk);
+    },
+    size() {
+      return { cols, rows };
+    },
+    onKey(handler) {
+      keyHandler = handler;
+      return () => {
+        keyHandler = null;
+      };
+    },
+    onResize(handler) {
+      resizeHandler = handler;
+      return () => {
+        resizeHandler = null;
+      };
+    },
+    now: () => Date.parse('2026-12-24T15:00:00.000Z'),
+  };
+
+  return {
+    io,
+    chunks,
+    sendKey(key: string) {
+      keyHandler?.(key);
+    },
+    sendText(text: string) {
+      for (const ch of text) {
+        keyHandler?.(ch);
+      }
+    },
+    resize(nextCols: number, nextRows: number) {
+      cols = nextCols;
+      rows = nextRows;
+      resizeHandler?.();
+    },
+  };
+}
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 10));
+
+const plainFrame = (lines: readonly string[]): string => lines.map(stripAnsi).join('\n');
+
+describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, dad branding, and shared triage', () => {
+  it('renders reactive dad branding with zero secondlook branding across wide (120 cols) and compact (64 cols) layouts', async () => {
+    const bundle = buildDemoFixture();
+    const github = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const engines = createDemoEngines(bundle);
+    const harness = createFakeTuiIO({ cols: 120, rows: 38, color: true, truecolor: true });
+
+    const session = await startDadTui({
+      io: harness.io,
+      github,
+      ...engines,
+      demoMode: true,
+    });
+
+    // Wide frame checks
+    const wideLines = session.getLastFrame();
+    const wideText = plainFrame(wideLines);
+    assert.equal(wideLines.length, 38);
+    for (const line of wideLines) {
+      assert.ok(visibleWidth(line) <= 120, `line exceeded 120 cols: "${stripAnsi(line)}"`);
+    }
+    assert.match(wideText, /dad/);
+    assert.match(wideText, /▀/); // half-block pixel-art DadMark in wide truecolor Overview
+    assert.match(wideText, /\(ಠ≈ಠ\)/); // reactive blocker inline icon in top bar
+    assert.equal(/secondlook/i.test(wideText), false, 'zero leftover secondlook branding');
+    assert.match(wideText, /RISKY/);
+    assert.match(wideText, /Score 2\/5/);
+    assert.match(wideText, /Impact high \(4\/5\)/);
+    assert.match(wideText, /Refresh token rotation and replay detection/);
+    assert.match(wideText, /collapsed · mechanical/);
+    assert.match(wideText, /Not in the story \(1 uncovered hunk\)/);
+
+    // Suppressed mechanical chapter (index 3) is collapsed by default
+    harness.sendKey('j'); // ch2
+    harness.sendKey('j'); // ch3
+    harness.sendKey('j'); // ch4 (suppressed mechanical)
+    const collapsedText = plainFrame(session.getLastFrame());
+    assert.match(collapsedText, /Collapsed mechanical chapter/);
+    assert.equal(collapsedText.includes('jose@5.9.6'), false);
+
+    // Expanding suppressed chapter manually reveals its diff
+    harness.sendKey('\r');
+    assert.match(plainFrame(session.getLastFrame()), /jose@5.9\.6/);
+
+    // Uncovered hunk (index 4) is reachable and shows src/config/defaults.ts diff
+    harness.sendKey('j');
+    const uncoveredText = plainFrame(session.getLastFrame());
+    assert.match(uncoveredText, /src\/config\/defaults\.ts/);
+    assert.match(uncoveredText, /refreshTokenTtlSeconds/);
+
+    // Compact (~64 cols) layout check
+    harness.resize(64, 30);
+    const compactLines = session.getLastFrame();
+    assert.equal(compactLines.length, 30);
+    for (const line of compactLines) {
+      assert.ok(visibleWidth(line) <= 64, `compact line exceeded 64 cols: "${stripAnsi(line)}"`);
+    }
+    assert.match(plainFrame(compactLines), /dad/);
+    assert.equal(/secondlook/i.test(plainFrame(compactLines)), false);
+
+    // Switch back to wide + Overview chapter 1, triage finding on Findings tab, verify shared state in Overview
+    harness.resize(120, 38);
+    harness.sendKey('2'); // Findings tab
+    const findingsText = plainFrame(session.getLastFrame());
+    assert.match(findingsText, /▀/); // 6-row pixel-art DadMark stays in top header across tabs
+    assert.match(findingsText, /Verified Findings/);
+    assert.match(findingsText, /Non-atomic check-then-mark/);
+    assert.match(findingsText, /\[unanchored\]/); // unanchored P2 finding never dropped
+    assert.match(findingsText, /markUsed/); // inline diff snippet visible
+
+    // Mark P0 finding as addressed locally
+    harness.sendKey('a');
+    assert.match(plainFrame(session.getLastFrame()), /LOCAL: ADDRESSED/);
+
+    // Return to Overview chapter 1 -> same anchored finding shows [addressed]
+    harness.sendKey('1');
+    harness.sendKey('k');
+    harness.sendKey('k');
+    harness.sendKey('k');
+    harness.sendKey('k');
+    const backOverview = plainFrame(session.getLastFrame());
+    assert.match(backOverview, /\[addressed\].*Non-atomic check-then-mark/);
+
+    // Switch to Recap tab -> on-demand Recap loads goal, state of play, decisions, blockers, mental model, verified trace only
+    harness.sendKey('3');
+    await flush();
+    const recapText = plainFrame(session.getLastFrame());
+    assert.match(recapText, /PR Recap & Local Agent Intent/);
+    assert.match(recapText, /Eliminate plaintext refresh token persistence/);
+    assert.match(recapText, /\[issue:#389\]/);
+    assert.match(recapText, /Mental Model/);
+    assert.match(recapText, /How to Help/);
+    assert.match(recapText, /Implement rotating refresh tokens for #389/);
+    assert.equal(
+      recapText.includes('UNVERIFIED PROMPT THAT MUST NEVER BE DISPLAYED'),
+      false,
+      'unverified prompts must never be rendered',
+    );
+    harness.sendKey('J'); // scroll down to verify bottom of Recap + withheld notice
+    const recapScrolled = plainFrame(session.getLastFrame());
+    assert.equal(
+      recapScrolled.includes('UNVERIFIED PROMPT THAT MUST NEVER BE DISPLAYED'),
+      false,
+      'unverified prompts must never be rendered after scrolling',
+    );
+    assert.match(recapScrolled, /1 unverified prompt withheld/);
+
+    session.close();
+    await session.done;
+  });
+
+  it('escalates a suppressed mechanical chapter open when it contains an open blocker and survives chapter reorder on reload', async () => {
+    const bundle = buildDemoFixture({ escalateSuppressedChapter: true });
+    const github = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const engines = createDemoEngines(bundle);
+    const stateStore = new MemoryStateStore();
+    const harness = createFakeTuiIO({ cols: 120, rows: 38, color: true, truecolor: false }); // ANSI-16 check too!
+
+    const session = await startDadTui({
+      io: harness.io,
+      github,
+      ...engines,
+      stateStore,
+    });
+
+    // Verify ANSI-16 emits zero 24-bit RGB sequences
+    const rawFrame = session.getLastFrame().join('\n');
+    assert.equal(rawFrame.includes('38;2;'), false, 'ANSI-16 mode must not emit 24-bit foreground codes');
+    assert.equal(rawFrame.includes('48;2;'), false, 'ANSI-16 mode must not emit 24-bit background codes');
+
+    // Navigate to suppressed mechanical chapter (index 3) -> escalated open by P1 blocker!
+    harness.sendKey('j');
+    harness.sendKey('j');
+    harness.sendKey('j');
+    const escalatedText = plainFrame(session.getLastFrame());
+    assert.match(escalatedText, /ESCALATED/);
+    assert.match(escalatedText, /Escalated open: suppressed mechanical chapter has 1 open blocker/);
+    assert.match(escalatedText, /jose@5\.9\.6/);
+
+    // Mark Chapter 1 reviewed locally and triage its P0 finding dismissed, then reload with reversed chapter order
+    harness.sendKey('k');
+    harness.sendKey('k');
+    harness.sendKey('k');
+    harness.sendKey('v'); // review ch1
+    harness.sendKey('d'); // dismiss ch1 P0 finding
+    session.close();
+    const outcome1 = await session.done;
+    const ch1Key = bundle.story.chapters[0]!.key;
+    assert.ok(outcome1.localState.reviewedChapterKeys.includes(ch1Key));
+
+    // Reload with chapters reversed -> content-hash keys preserve both reviewed chapter and finding triage!
+    const reversedBundle = {
+      ...bundle,
+      story: {
+        ...bundle.story,
+        chapters: [...bundle.story.chapters].reverse(),
+      },
+    };
+    const harness2 = createFakeTuiIO({ cols: 120, rows: 38 });
+    const session2 = await startDadTui({
+      io: harness2.io,
+      github: new FakeGitHubSyncAdapter(reversedBundle.snapshot),
+      ...createDemoEngines(reversedBundle),
+      stateStore,
+    });
+    const reloaded = plainFrame(session2.getLastFrame());
+    assert.match(reloaded, /\[x\] \[HI\] Refresh token rotation/);
+    assert.match(reloaded, /1\/4 reviewed/);
+    session2.close();
+    await session2.done;
+  });
+});
+
+describe('Proof 2: Live inbound GitHub sync (conflict preservation, CI/GraphQL updates, push re-anchoring, failure resilience)', () => {
+  it('handles live reply conflicts, CI failures, GraphQL resolution, head push re-anchoring, and sync errors without losing state', async () => {
+    const bundle = buildDemoFixture();
+    const github = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const engines = createDemoEngines(bundle);
+    const harness = createFakeTuiIO({ cols: 120, rows: 40 });
+
+    const session = await startDadTui({
+      io: harness.io,
+      github,
+      ...engines,
+      demoMode: true,
+    });
+
+    const ch1Key = bundle.story.chapters[0]!.key;
+    const ch2Key = bundle.story.chapters[1]!.key;
+
+    // 1. Mark Chapter 1 and Chapter 2 reviewed locally, and triage P0 finding locally
+    harness.sendKey('v'); // Chapter 1 reviewed
+    harness.sendKey('j'); // Move to Chapter 2
+    harness.sendKey('v'); // Chapter 2 reviewed
+    harness.sendKey('k'); // Back to Chapter 1
+    harness.sendKey('a'); // Mark P0 finding addressed
+
+    // Open inline reply composer on thread #101 and half-type a reply
+    harness.sendKey('r');
+    harness.sendText('Half-typed reply on atomicity');
+    assert.equal(session.getModel().mode.kind, 'composeComment');
+
+    // 2. Inject incoming GitHub comment on the SAME thread #101 -> live conflict notice without erasing draft!
+    github.injectIncomingComment({
+      author: 'mira',
+      body: 'Just pushed the atomic CAS update in store.ts',
+      path: 'src/sessions/refresh.ts',
+      line: 26,
+      side: 'RIGHT',
+      inReplyToId: DEMO_THREAD_REFRESH_ID,
+    });
+
+    const conflictFrame = plainFrame(session.getLastFrame());
+    const afterConflictMode = session.getModel().mode;
+    assert.equal(afterConflictMode.kind, 'composeComment');
+    assert.equal(afterConflictMode.draftText, 'Half-typed reply on atomicity');
+    assert.match(conflictFrame, /Live reply conflict: @mira replied while you were typing/);
+    assert.match(conflictFrame, /Just pushed the atomic CAS update in store\.ts/);
+    assert.match(conflictFrame, /> Half-typed reply on atomicity_/);
+
+    // Close composer back to browsing
+    harness.sendKey('\u001b');
+
+    // 3. Inject CI check failure + GraphQL thread resolution on thread #102
+    github.injectChecksAndResolution({
+      checks: buildDemoChecksWithFailure(),
+      resolutionUpdates: new Map<number, boolean>([[DEMO_THREAD_PKCE_ID, true]]),
+      reason: 'CI failure and thread #102 resolved',
+    });
+
+    const ciFrame = plainFrame(session.getLastFrame());
+    assert.match(ciFrame, /CI: 2 pass, 1 fail/);
+    assert.match(ciFrame, /1 unresolved/);
+    assert.equal(session.getModel().round.unresolvedThreads, 1);
+
+    // 4. Inject new head commit push:
+    //    - Ch1 shifts lines (+12) with identical hunk content -> re-anchors and KEEPS reviewed mark
+    //    - Ch2 modifies PKCE hunk -> RESETS reviewed mark
+    //    - Ch3 (src/audit/prune.ts) vanishes -> flagged as dropped ref instead of crashing
+    //    - Review round flips to updated-since-review with carried-over unresolved thread
+    github.injectPush({
+      headSha: DEMO_HEAD_SHA_V2,
+      files: buildDemoFilesV2(),
+      commit: {
+        sha: DEMO_HEAD_SHA_V2,
+        message: 'fix(oauth): constant-time PKCE and remove prune helper',
+        author: 'mira',
+        committedAt: '2026-12-24T15:05:00.000Z',
+      },
+    });
+
+    const postPushModel = session.getModel();
+    const postPushText = plainFrame(session.getLastFrame());
+    assert.equal(postPushModel.round.state, 'updated-since-review');
+    assert.equal(postPushModel.round.carriedOverThreads, 1);
+    assert.ok(
+      postPushModel.localState.reviewedChapterKeys.includes(ch1Key),
+      'shifted untouched Ch1 keeps reviewed mark',
+    );
+    assert.equal(
+      postPushModel.localState.reviewedChapterKeys.includes(ch2Key),
+      false,
+      'modified Ch2 resets reviewed mark',
+    );
+    assert.equal(postPushModel.story.droppedRefs.length, 1);
+    assert.equal(postPushModel.story.droppedRefs[0]!.file, 'src/audit/prune.ts');
+    assert.match(postPushText, /updated-since-review/);
+    assert.match(postPushText, /1 carried over/);
+    assert.match(postPushText, /1 hunk reference could not be re-anchored/);
+    assert.match(postPushText, /src\/audit\/prune\.ts:1/);
+    assert.match(postPushText, /\[x\] \[HI\] Refresh token rotation/);
+    assert.match(postPushText, /\[ \] \[MD\] PKCE S256 verifier/);
+    assert.match(postPushText, /\[UNRESOLVED · CARRIED OVER\]/);
+
+    // 5. Inject sync failure -> literal error notice while keeping last consistent view intact
+    github.injectSyncFailure('GitHub API 503 Service Unavailable', true);
+    const errorText = plainFrame(session.getLastFrame());
+    assert.match(errorText, /Sync failed: GitHub API 503 Service Unavailable/);
+    assert.match(errorText, /Showing last consistent view\. Press S to retry\./);
+    // Prior consistent state remains visible (not blanked!)
+    assert.match(errorText, /Refresh token rotation and replay detection/);
+    assert.match(errorText, /updated-since-review/);
+    assert.equal(session.getModel().snapshot.pr.headSha, DEMO_HEAD_SHA_V2);
+
+    // 6. Exercise interactive `!` Demo Event Simulator menu (5 -> clean recovery sync clears error)
+    harness.sendKey('!');
+    assert.equal(session.getModel().mode.kind, 'demoEvents');
+    assert.match(plainFrame(session.getLastFrame()), /Demo Live GitHub Event Simulator/);
+    harness.sendKey('5');
+    await flush();
+    assert.equal(session.getModel().mode.kind, 'browsing');
+    assert.equal(session.getModel().syncStatus.state, 'synced');
+
+    session.close();
+    await session.done;
+  });
+});
+
+describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup markers, batched Approve & Request Changes)', () => {
+  it('posts replies and new comments with exact GitHub metadata, deduplicates finding posts, and submits batched reviews with dad celebration', async () => {
+    const bundle = buildDemoFixture();
+    const github = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const engines = createDemoEngines(bundle);
+    const harness = createFakeTuiIO({ cols: 120, rows: 38 });
+
+    const session = await startDadTui({
+      io: harness.io,
+      github,
+      ...engines,
+    });
+
+    // 1. Reply to thread #101 -> requires explicit confirmation before outbound write
+    harness.sendKey('r');
+    harness.sendText('Agreed, make markUsed atomic.');
+    harness.sendKey('\r'); // confirm screen
+    assert.equal(github.postedComments.length, 0, 'must not write to GitHub before explicit confirmation');
+    harness.sendKey('y');
+    await flush();
+
+    assert.equal(github.postedComments.length, 1);
+    assert.deepEqual(
+      {
+        path: github.postedComments[0]!.path,
+        line: github.postedComments[0]!.line,
+        side: github.postedComments[0]!.side,
+        commitId: github.postedComments[0]!.commitId,
+        inReplyToId: github.postedComments[0]!.inReplyToId,
+        body: github.postedComments[0]!.body,
+      },
+      {
+        path: 'src/sessions/refresh.ts',
+        line: 26,
+        side: 'RIGHT',
+        commitId: DEMO_HEAD_SHA_V1,
+        inReplyToId: DEMO_THREAD_REFRESH_ID,
+        body: 'Agreed, make markUsed atomic.',
+      },
+    );
+    // Immediate local thread update without waiting for a poll
+    assert.match(plainFrame(session.getLastFrame()), /@nicknisi: Agreed, make markUsed atomic\./);
+
+    // 2. Post a new line-anchored comment on Chapter 1 hunk
+    harness.sendKey('c');
+    harness.sendText('Also log the familyId when revoking.');
+    harness.sendKey('\r');
+    assert.equal(github.postedComments.length, 1);
+    harness.sendKey('y');
+    await flush();
+
+    assert.equal(github.postedComments.length, 2);
+    assert.equal(github.postedComments[1]!.path, 'src/sessions/refresh.ts');
+    assert.equal(github.postedComments[1]!.line, 18);
+    assert.equal(github.postedComments[1]!.side, 'RIGHT');
+    assert.equal(github.postedComments[1]!.commitId, DEMO_HEAD_SHA_V1);
+    assert.equal(github.postedComments[1]!.inReplyToId, undefined);
+    assert.match(plainFrame(session.getLastFrame()), /@nicknisi: Also log the familyId when revoking\./);
+
+    // 3. Post verified P0 finding inline with marker, then verify deduplication prevents double-posting
+    harness.sendKey('2'); // Findings tab (P0 selected)
+    const p0 = bundle.review.findings[0]!;
+    harness.sendKey('p'); // confirm post finding
+    assert.equal(github.postedComments.length, 2);
+    harness.sendKey('y');
+    await flush();
+
+    assert.equal(github.postedComments.length, 3);
+    assert.ok(github.postedComments[2]!.body.includes(inlineMarker(p0.fingerprint)));
+
+    // Pressing `p` again on the already-open finding must NOT open confirm or double-post
+    harness.sendKey('p');
+    await flush();
+    assert.equal(github.postedComments.length, 3, 'marker dedup must prevent double-posting');
+    assert.equal(session.getModel().mode.kind, 'browsing');
+    assert.match(plainFrame(session.getLastFrame()), new RegExp(`Skipped posting:.*dad:${p0.fingerprint}`));
+
+    // 4. Stage a local draft comment (Ctrl+D -> zero GitHub writes!) and submit an APPROVE review
+    harness.sendKey('1'); // Overview
+    harness.sendKey('c');
+    harness.sendText('Staged note for batch approval');
+    harness.sendKey('\u0004'); // Ctrl+D -> local staged draft only
+    await flush();
+    assert.equal(github.postedComments.length, 3, 'staging draft must not write to GitHub');
+    assert.equal(session.getModel().localState.stagedDrafts.length, 1);
+
+    harness.sendKey('W'); // Open Submit Review (defaults to APPROVE)
+    harness.sendText('Looks solid once the minor note is in.');
+    harness.sendKey('\r'); // Enter confirmation step
+    assert.equal(github.submittedReviews.length, 0, 'review must wait for explicit confirmation');
+    harness.sendKey('y');
+    await flush();
+
+    assert.equal(github.submittedReviews.length, 1);
+    assert.equal(github.submittedReviews[0]!.event, 'APPROVE');
+    assert.equal(github.submittedReviews[0]!.body, 'Looks solid once the minor note is in.');
+    assert.equal(github.submittedReviews[0]!.commitId, DEMO_HEAD_SHA_V1);
+    assert.equal(github.submittedReviews[0]!.comments.length, 1);
+    assert.equal(github.submittedReviews[0]!.comments[0]!.body, 'Staged note for batch approval');
+
+    // Dad's winking approval celebration renders both hero pixel art and winking (◎≈^)!
+    const celebrationText = plainFrame(session.getLastFrame());
+    assert.equal(session.getModel().mode.kind, 'celebration');
+    assert.match(celebrationText, /▀/);
+    assert.match(celebrationText, /\(◎≈\^\)/);
+    assert.match(celebrationText, /Proud of you, champ\. Approved\./);
+
+    // Dismiss celebration, stage another draft, and submit REQUEST_CHANGES review
+    harness.sendKey('\r');
+    assert.equal(session.getModel().mode.kind, 'browsing');
+
+    harness.sendKey('j'); // Chapter 2 (src/oauth/pkce.ts)
+    harness.sendKey('c');
+    harness.sendText('Please use timingSafeEqual here.');
+    harness.sendKey('\u0004');
+    await flush();
+    assert.equal(session.getModel().localState.stagedDrafts.length, 1);
+
+    harness.sendKey('W');
+    harness.sendKey('\t'); // Switch APPROVE -> REQUEST_CHANGES
+    harness.sendText('Needs atomic token rotation before merge.');
+    harness.sendKey('\r');
+    harness.sendKey('y');
+    await flush();
+
+    assert.equal(github.submittedReviews.length, 2);
+    assert.equal(github.submittedReviews[1]!.event, 'REQUEST_CHANGES');
+    assert.equal(github.submittedReviews[1]!.body, 'Needs atomic token rotation before merge.');
+    assert.equal(github.submittedReviews[1]!.comments.length, 1);
+    assert.equal(github.submittedReviews[1]!.comments[0]!.path, 'src/oauth/pkce.ts');
+    assert.equal(github.submittedReviews[1]!.comments[0]!.body, 'Please use timingSafeEqual here.');
+
+    session.close();
+    await session.done;
+  });
+});
+
+describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls', () => {
+  it('runs the CLI with --plain and --no-color producing readable output with zero ANSI escapes', async () => {
+    const { stdout, stderr } = await execFileAsync(process.execPath, [binPath, 'demo', '--plain', '--no-color'], {
+      encoding: 'utf8',
+    });
+    assert.equal(stderr, '');
+    assert.equal(stdout.includes('\u001b'), false, '--no-color output must contain zero ANSI escape sequences');
+    assert.equal(/secondlook/i.test(stdout), false, 'zero leftover secondlook branding');
+    assert.match(stdout, /dad\s+workos\/authkit-node#412/);
+    assert.match(stdout, /## Overview/);
+    assert.match(stdout, /## Chapters \(4\)/);
+    assert.match(stdout, /## Not in the story \(1 uncovered hunk\)/);
+    assert.match(stdout, /## Verified Findings \(4\)/);
+    assert.match(stdout, /## Recap/);
+
+    const logoRes = await execFileAsync(process.execPath, [binPath, 'logo', '--no-color'], {
+      encoding: 'utf8',
+    });
+    assert.equal(logoRes.stderr, '');
+    assert.equal(logoRes.stdout.includes('\u001b'), false);
+    assert.match(logoRes.stdout, /\(◎≈◎\)/);
+    assert.match(logoRes.stdout, /\(◎≈\^\)/);
+  });
+
+  it('strips raw ANSI clear-screen and OSC escapes from untrusted PR titles and comments in TUI frames', async () => {
+    const poisonedBundle = buildDemoFixture({
+      prTitleOverride: '\u001b[2J\u001b[HRotate tokens safely\u001b]0;evil-title\u0007',
+      firstCommentOverride: '\u001b[2J\u001b[31mCheck atomicity\u001b[0m please',
+    });
+    const github = new FakeGitHubSyncAdapter(poisonedBundle.snapshot);
+    const engines = createDemoEngines(poisonedBundle);
+    const harness = createFakeTuiIO({
+      cols: 120,
+      rows: 38,
+      color: false,
+      truecolor: false,
+      altScreen: false,
+    });
+
+    const session = await startDadTui({
+      io: harness.io,
+      github,
+      ...engines,
+    });
+
+    const joined = session.getLastFrame().join('\n');
+    assert.equal(joined.includes('\u001b'), false, 'zero ANSI escapes in --no-color rendered TUI frames');
+    assert.match(joined, /Rotate tokens safely/);
+    assert.match(joined, /Check atomicity please/);
+    assert.equal(joined.includes('evil-title'), false);
+
+    session.close();
+    await session.done;
+  });
+});
