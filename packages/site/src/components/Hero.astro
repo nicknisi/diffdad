@@ -1,15 +1,19 @@
 ---
 import DadMark from './DadMark.astro';
 import InstallPill from './InstallPill.astro';
+import Trailer from './Trailer.astro';
 ---
 
-<section id="top" class="scroll-mt-20 pt-10 pb-14 md:pt-16 md:pb-24">
+<section id="top" class="scroll-mt-20 pt-8 pb-14 md:pt-10 md:pb-24">
   <div class="wrap">
-    <div class="grid grid-cols-1 lg:grid-cols-[1.25fr_auto] gap-8 lg:gap-12 items-end mb-10 md:mb-12">
+    <h1 class="font-serif font-semibold text-[40px] sm:text-[48px] lg:text-[54px] leading-[1.04] tracking-[-0.028em] m-0 mb-6 md:mb-7 text-balance">
+      Your PRs, told as a <em class="italic text-accent">story</em> and checked twice.
+    </h1>
+
+    <Trailer />
+
+    <div class="grid grid-cols-1 lg:grid-cols-[1.25fr_auto] gap-8 lg:gap-12 items-end mt-12 md:mt-16">
       <div class="min-w-0">
-        <h1 class="font-serif font-semibold text-[44px] sm:text-[58px] lg:text-[72px] leading-[1.01] tracking-[-0.028em] m-0 mb-6 text-balance">
-          Your PRs, told as a <em class="italic text-accent">story</em> and checked twice.
-        </h1>
         <p class="text-lg md:text-[20px] text-ink-2 max-w-[64ch] m-0 mb-8 leading-[1.5]">
           <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[0.88em] text-ink">dad</code> is a terminal workbench, configurable PR dashboard, MCP server, and hardened GitHub Action built on pure Node 22+. It pairs risk-ordered PR narratives and verified local session intent with a 3-lens second-look bug verifier and live two-way GitHub reviews.
         </p>
@@ -17,15 +21,19 @@ import InstallPill from './InstallPill.astro';
           <InstallPill cmd="dad demo" variant="accent" />
           <InstallPill cmd="dad owner/repo#123" />
           <a
-            href="#trailer"
+            href="#workbench"
             class="inline-flex items-center gap-2 px-4 py-3 rounded-[10px] font-mono text-sm font-medium no-underline text-ink border border-line bg-card hover:bg-bg-2 transition-colors"
           >
-            <span>Watch the trailer</span>
-            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M7 4.5v15l12-7.5z"></path>
+            <span>Tour every screen</span>
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14"></path>
+              <path d="m13 6 6 6-6 6"></path>
             </svg>
           </a>
         </div>
+        <p class="font-mono text-xs text-muted tabular m-0 mt-6">
+          Node 22+ ESM &middot; 1 runtime dep (<code class="text-ink">yaml</code>) &middot; Zero daemon &middot; Zero HTTP server
+        </p>
       </div>
 
       <div class="hidden lg:flex flex-col items-center gap-3 pb-1">
@@ -33,25 +41,5 @@ import InstallPill from './InstallPill.astro';
         <span class="font-mono text-xs text-muted">Measure twice, merge once.</span>
       </div>
     </div>
-
-    <figure class="m-0">
-      <div class="shot-frame">
-        <img
-          src="/screenshots/overview.webp"
-          alt="Real terminal screenshot of dad reviewing workos/authkit-node#412 in Overview mode, showing pixel-art DadMark header, 2/5 score, risk-ordered semantic chapters, GitHub review thread, and colorized unified diff with multi-line range selection."
-          width="2164"
-          height="1364"
-          fetchpriority="high"
-        />
-      </div>
-      <figcaption class="mt-4 flex flex-wrap items-center justify-between gap-4 text-sm text-muted">
-        <span>
-          Real capture from <code class="font-mono text-ink text-[13px]">dad</code> in a 124x36 truecolor terminal: Overview chapters, verified finding badge, live GitHub thread, and range-selected hunk.
-        </span>
-        <span class="font-mono text-xs tabular">
-          Node 22+ ESM &middot; 1 runtime dep (<code class="text-ink">yaml</code>) &middot; Zero daemon &middot; Zero HTTP server
-        </span>
-      </figcaption>
-    </figure>
   </div>
 </section>

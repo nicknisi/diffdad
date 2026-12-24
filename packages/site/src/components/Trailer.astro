@@ -1,31 +1,51 @@
-<section id="trailer" class="scroll-mt-28 pb-16 md:pb-24">
-  <div class="wrap">
-    <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
-      Now showing in a terminal near you.
-    </h2>
-    <p class="text-lg text-ink-2 max-w-[62ch] m-0 mb-8 leading-[1.55]">
-      The trailer runs 54 seconds and is better with sound.
-    </p>
-    <figure class="m-0">
-      <div class="shot-frame">
-        <video
-          class="block w-full h-auto aspect-video"
-          controls
-          playsinline
-          preload="none"
-          width="1920"
-          height="1080"
-          poster="/trailer/poster.webp"
-          aria-label="Trailer for dad"
-        >
-          <source src="/trailer/dad-trailer.mp4" type="video/mp4" />
-          <track kind="captions" src="/trailer/captions.vtt" srclang="en" label="English" />
-          <a href="/trailer/dad-trailer.mp4">Download the trailer</a>
-        </video>
-      </div>
-      <figcaption class="mt-4 text-sm text-muted max-w-[90ch] leading-[1.6]">
-        The terminal screens are recordings of the real app running <code class="font-mono text-ink text-[13px]">dad demo</code>, which reviews a made-up pull request. The wall of code is the actual diff of <a href="https://github.com/nicknisi/diffdad/pull/88" class="text-ink underline underline-offset-2 hover:text-accent">#88</a>, the pull request that shipped dad. The narrator is a synthetic voice. No critics are quoted because none were asked.
-      </figcaption>
-    </figure>
+<figure id="trailer" class="scroll-mt-24 m-0">
+  <div class="shot-frame relative">
+    <video
+      class="block w-full h-auto aspect-video"
+      controls
+      playsinline
+      preload="none"
+      width="1920"
+      height="1080"
+      poster="/trailer/poster.webp"
+      aria-label="Trailer for dad"
+    >
+      <source src="/trailer/dad-trailer.mp4" type="video/mp4" />
+      <track kind="captions" src="/trailer/captions.vtt" srclang="en" label="English" />
+      <a href="/trailer/dad-trailer.mp4">Download the trailer</a>
+    </video>
+    <button
+      type="button"
+      data-trailer-play
+      hidden
+      class="group absolute inset-0 w-full flex items-end justify-center pb-2 sm:pb-6 bg-transparent border-0 cursor-pointer"
+    >
+      <span class="inline-flex items-center gap-2.5 rounded-[10px] bg-[#ff7a45] px-4 py-2.5 sm:px-5 sm:py-3 font-mono text-sm sm:text-base font-bold text-[#15233f] transition-colors group-hover:bg-[#ff9466]">
+        <svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M6 3.5v17l14-8.5z"></path>
+        </svg>
+        Watch the trailer
+        <span class="font-medium">0:54</span>
+      </span>
+    </button>
   </div>
-</section>
+  <figcaption class="mt-4 text-sm text-muted max-w-[90ch] leading-[1.6]">
+    The terminal screens are recordings of the real app running <code class="font-mono text-ink text-[13px]">dad demo</code>, which reviews a made-up pull request. The wall of code is the actual diff of <a href="https://github.com/nicknisi/diffdad/pull/88" class="text-ink underline underline-offset-2 hover:text-accent">#88</a>, the pull request that shipped dad. The narrator is a synthetic voice. No critics are quoted because none were asked.
+  </figcaption>
+</figure>
+
+<script>
+  // Without this script the native controls are the way in, so the button starts hidden.
+  const play = document.querySelector<HTMLButtonElement>('[data-trailer-play]');
+  const video = document.querySelector<HTMLVideoElement>('#trailer video');
+  if (play && video) {
+    video.controls = false;
+    play.hidden = false;
+    play.addEventListener('click', () => {
+      play.hidden = true;
+      video.controls = true;
+      video.focus();
+      void video.play();
+    });
+  }
+</script>
