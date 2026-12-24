@@ -1,0 +1,160 @@
+---
+const commands: Array<[string, string]> = [
+  ['dad', 'Open the persistent tabbed PR Dashboard TUI (~/.config/dad/config.json)'],
+  ['dad owner/repo#123', 'Review a GitHub PR URL, owner/repo#number, or #number in the TUI'],
+  ['dad local [--base main]', 'Review your current git branch locally with zero GitHub calls'],
+  ['dad demo', 'Launch the offline interactive workbench with simulated live GitHub sync events'],
+  ['dad mcp [--allow-github-writes]', 'Start the stdio JSON-RPC 2.0 MCP server for coding agents'],
+  ['dad threads --pr <ref> --comment', 'Score open CodeRabbit threads with zero LLM calls'],
+  ['dad post inline --state <file> --pr <ref>', 'Publish deduplicated inline comments from a saved review JSON'],
+  ['dad config [--edit]', 'Inspect or edit ~/.config/dad/config.json dashboard tabs and defaults'],
+  ['dad doctor', 'Check Node version, GitHub auth, model backends, config, and XDG paths'],
+  ['dad logo [--accent <name>]', 'Preview all 5 reactive pixel-art DadMark moods and terminal icons'],
+];
+
+const flags: Array<[string, string]> = [
+  ['--plain / --json / --comment', 'Non-interactive text, structured JSON, or GitHub Markdown PR comment output'],
+  ['--no-ai / --quick / --no-tools', 'Deterministic $0 signals, fast 1-lens pass, or diff-only without disk tools'],
+  ['--backend <name> / --model <id>', 'Choose pi, claude, codex, anthropic, or openai (plus --thinking <level>)'],
+  ['--state <path> / --min-score <1-5>', 'Incremental follow-up review cache and CI exit-code score gate'],
+  ['--types <logic,syntax,style>', 'Select finding categories (default: logic only affects the score)'],
+  ['--accent / --ansi16 / --ascii / --no-color', 'Pick one of 7 palettes or degrade cleanly to 16-color, ASCII, or monochrome'],
+];
+
+const backends: Array<[string, string]> = [
+  ['pi CLI', 'Auto-detected first; uses your Pi setup and read-only codebase tools.'],
+  ['Claude CLI', 'Uses your existing Claude subscription via headless claude -p.'],
+  ['Codex CLI', 'Runs through the local OpenAI Codex CLI with read-only permissions.'],
+  ['Anthropic / OpenAI API', 'Direct HTTP via ANTHROPIC_API_KEY or OPENAI_API_KEY (ideal for CI).'],
+  ['Deterministic (--no-ai)', 'Zero LLM spend: path/churn impact signals, heuristic chapters, and full GitHub TUI.'],
+];
+---
+
+<section id="cli" class="scroll-mt-20 bg-bg-2 border-y border-line py-16 md:py-24">
+  <div class="wrap">
+    <div class="max-w-[68ch] mb-12">
+      <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
+        Install once, bring your own backend, drive everything from the CLI.
+      </h2>
+      <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
+        Runs directly on Node 22+ with your existing GitHub CLI auth and coding-agent subscription. No extra accounts, no hosted proxy, and no localhost server to babysit.
+      </p>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-10">
+      <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Build and run from source (Node 22+)</h3>
+        <p class="text-sm text-ink-2 m-0 mb-4">
+          Clone the repo, compile <code class="font-mono text-ink">@diffdad/tui</code> to pure Node ESM, and try the offline demo immediately.
+        </p>
+        <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
+          <div><span class="text-[#7e8da6]">$</span> git clone https://github.com/nicknisi/diffdad &amp;&amp; cd diffdad</div>
+          <div><span class="text-[#7e8da6]">$</span> bun install &amp;&amp; bun run build:tui</div>
+          <div><span class="text-[#7e8da6]">$</span> node packages/tui/dist/bin.js demo</div>
+        </div>
+      </div>
+
+      <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Check your environment</h3>
+        <p class="text-sm text-ink-2 m-0 mb-4">
+          Run <code class="font-mono text-ink">dad doctor</code> to verify Node, GitHub auth, detected AI backends, and your XDG config/state/cache paths.
+        </p>
+        <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
+          <div><span class="text-[#7e8da6]">$</span> dad doctor</div>
+          <div class="text-[#93a3bd]">  GitHub auth:  authenticated (gh auth token)</div>
+          <div class="text-[#93a3bd]">  Auto backend: pi · Config: ~/.config/dad/config.json</div>
+          <div class="text-[#93a3bd]">  State: ~/.local/state/dad/review-state.json</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CLI commands & flags matrix -->
+    <div class="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-6 mb-10">
+      <div class="code-panel p-6 overflow-x-auto">
+        <div class="font-mono text-xs uppercase tracking-[0.08em] text-[#93a3bd] pb-3 mb-4 border-b border-white/10">
+          Commands
+        </div>
+        <div class="flex flex-col gap-2.5 text-[13px] leading-[1.55]">
+          {
+            commands.map(([cmd, desc]) => (
+              <div class="grid grid-cols-1 sm:grid-cols-[245px_1fr] gap-x-4 gap-y-0.5">
+                <code class="text-[#fff6e6] font-semibold">{cmd}</code>
+                <span class="text-[#9fb0c9]">{desc}</span>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+
+      <div class="flex flex-col gap-6 min-w-0">
+        <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+          <h3 class="font-serif text-[22px] font-semibold m-0 mb-4">Key flags</h3>
+          <dl class="m-0 flex flex-col gap-3 text-sm">
+            {
+              flags.map(([flag, desc]) => (
+                <div class="border-t border-line pt-3 first:border-t-0 first:pt-0">
+                  <dt class="font-mono text-[12.5px] font-semibold text-accent mb-0.5">{flag}</dt>
+                  <dd class="m-0 text-ink-2 leading-[1.5]">{desc}</dd>
+                </div>
+              ))
+            }
+          </dl>
+        </div>
+      </div>
+    </div>
+
+    <!-- Backends, GitHub auth, caching -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-12">
+      <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-4">Model backends</h3>
+        <ul class="m-0 p-0 list-none flex flex-col divide-y divide-line">
+          {
+            backends.map(([name, desc]) => (
+              <li class="py-3 first:pt-0 last:pb-0 grid grid-cols-1 sm:grid-cols-[155px_1fr] gap-2 text-sm items-baseline">
+                <span class="font-mono font-semibold text-ink">{name}</span>
+                <span class="text-ink-2 leading-[1.5]">{desc}</span>
+              </li>
+            ))
+          }
+        </ul>
+      </div>
+
+      <div class="bg-card border border-line rounded-2xl p-6 flex flex-col justify-between gap-6 min-w-0">
+        <div>
+          <h3 class="font-serif text-[22px] font-semibold m-0 mb-3">GitHub authentication</h3>
+          <ol class="m-0 pl-5 flex flex-col gap-1.5 text-sm text-ink-2 leading-[1.55]">
+            <li><code class="font-mono text-ink">DIFFDAD_GITHUB_TOKEN</code> environment variable</li>
+            <li><code class="font-mono text-ink">gh auth token</code> from the GitHub CLI</li>
+            <li><code class="font-mono text-ink">GITHUB_TOKEN</code> fallback (stripped before launching AI CLIs)</li>
+          </ol>
+        </div>
+
+        <div class="border-t border-line pt-5">
+          <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">SHA-keyed disk cache &amp; XDG paths</h3>
+          <p class="m-0 text-sm text-ink-2 leading-[1.6]">
+            Reviews, stories, and recaps cache by <code class="font-mono text-xs text-ink">headSha + modelKey</code> in <code class="font-mono text-xs text-ink">~/.cache/dad</code> so reopening the same commit is instant. Pass <code class="font-mono text-xs text-ink">--no-cache</code> to force a fresh pass. Local triage and staged drafts stay separate in <code class="font-mono text-xs text-ink">~/.local/state/dad/review-state.json</code>.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Real `dad logo` pixel-art showcase -->
+    <div>
+      <div class="flex flex-wrap items-baseline justify-between gap-3 mb-4">
+        <h3 class="font-serif text-[24px] font-semibold m-0">Reactive terminal identity</h3>
+        <span class="font-mono text-xs text-muted">
+          22x20 half-block pixel art &middot; steps down cleanly to 16x12, 1-line <code class="text-ink">(◎≈◎)</code>, ANSI-16, and ASCII
+        </span>
+      </div>
+      <div class="shot-frame">
+        <img
+          src="/screenshots/logo.webp"
+          alt="Real terminal output of dad logo displaying all five reactive pixel-art DadMark expressions (calm, reading, blocker, wink with gold sparkle, and error with red X lenses) alongside 1-line reactive terminal icons and 7 accent palettes."
+          width="2164"
+          height="684"
+          loading="lazy"
+        />
+      </div>
+    </div>
+  </div>
+</section>

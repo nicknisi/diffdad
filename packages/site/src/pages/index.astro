@@ -2,12 +2,11 @@
 import '../styles/global.css';
 import Nav from '../components/Nav.astro';
 import Hero from '../components/Hero.astro';
-import StoryExample from '../components/StoryExample.astro';
-import Install from '../components/Install.astro';
-import Usage from '../components/Usage.astro';
-import Features from '../components/Features.astro';
-import CommandCenter from '../components/CommandCenter.astro';
-import ProvidersAndAuth from '../components/ProvidersAndAuth.astro';
+import WorkbenchTour from '../components/WorkbenchTour.astro';
+import DashboardSection from '../components/DashboardSection.astro';
+import ReviewEngine from '../components/ReviewEngine.astro';
+import EcosystemSection from '../components/EcosystemSection.astro';
+import CliAndInstall from '../components/CliAndInstall.astro';
 import Shortcuts from '../components/Shortcuts.astro';
 import CTAStrip from '../components/CTAStrip.astro';
 import Footer from '../components/Footer.astro';
@@ -18,9 +17,6 @@ const defaultFavicon = `data:image/svg+xml,${encodeURIComponent(
   renderDadMarkSVG({ size: 32, bg: ACCENT_BG[DEFAULT_ACCENT], shape: 'circle', showBadge: false }),
 )}`;
 
-// Resolve absolute URLs against the actual host (dev: localhost; preview/prod: the
-// deploy URL via CF_PAGES_URL) so social-preview tools that don't follow relative
-// paths still find the asset.
 const baseUrl = Astro.url;
 const ogImage = new URL('/og.png', baseUrl).href;
 const twitterImage = new URL('/twitter.png', baseUrl).href;
@@ -29,31 +25,34 @@ const twitterImage = new URL('/twitter.png', baseUrl).href;
 <html lang="en" data-accent="dadcore">
   <head>
     <meta charset="utf-8" />
-    <title>diff.dad — your PRs, told as a story</title>
+    <title>diff.dad - Your PRs, told as a story and checked twice</title>
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta
       name="description"
-      content="Turn GitHub PRs into narrated stories. dad reads the whole pull request, groups changes by behavior into chapters, and walks you through them with prose, risk levels, and inline comments."
+      content="dad is a pure Node 22+ terminal PR workbench, configurable PR dashboard, MCP server, Pi extension, and hardened GitHub Action pairing semantic PR stories with a 3-lens second-look bug verifier and live GitHub reviews."
     />
     <link rel="canonical" href="https://diff.dad/" />
 
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://diff.dad/" />
-    <meta property="og:title" content="diff.dad — your PRs, told as a story" />
+    <meta property="og:title" content="diff.dad - Your PRs, told as a story and checked twice" />
     <meta
       property="og:description"
-      content="A storytelling PR reviewer. Semantic chapters, risk levels, inline GitHub comments. brew install dad."
+      content="Terminal PR workbench, configurable dashboard, 3-lens second-look review engine, MCP server, and hardened GitHub Action."
     />
     <meta property="og:image" content={ogImage} />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="diff.dad — your PRs, told as a story" />
+    <meta property="og:image:alt" content="diff.dad - Your PRs, told as a story and checked twice" />
 
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="diff.dad — your PRs, told as a story" />
-    <meta name="twitter:description" content="A storytelling PR reviewer. brew install dad." />
+    <meta name="twitter:title" content="diff.dad - Your PRs, told as a story and checked twice" />
+    <meta
+      name="twitter:description"
+      content="Terminal PR workbench, configurable dashboard, 3-lens second-look review engine, MCP server, and hardened GitHub Action."
+    />
     <meta name="twitter:image" content={twitterImage} />
-    <meta name="twitter:image:alt" content="diff.dad — your PRs, told as a story" />
+    <meta name="twitter:image:alt" content="diff.dad - Your PRs, told as a story and checked twice" />
 
     <link rel="icon" type="image/svg+xml" href={defaultFavicon} />
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32x32.png" />
@@ -81,16 +80,17 @@ const twitterImage = new URL('/twitter.png', baseUrl).href;
     </script>
   </head>
   <body>
-    <div class="wrap"><Nav /></div>
-    <div class="wrap"><Hero /></div>
-    <StoryExample />
-    <Install />
-    <Usage />
-    <Features />
-    <CommandCenter />
-    <ProvidersAndAuth />
-    <Shortcuts />
-    <CTAStrip />
+    <Nav />
+    <main class="overflow-x-clip">
+      <Hero />
+      <WorkbenchTour />
+      <DashboardSection />
+      <ReviewEngine />
+      <EcosystemSection />
+      <CliAndInstall />
+      <Shortcuts />
+      <CTAStrip />
+    </main>
     <Footer />
   </body>
 </html>

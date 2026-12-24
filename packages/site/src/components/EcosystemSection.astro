@@ -1,0 +1,337 @@
+---
+const mcpConfigJson = `{
+  "mcpServers": {
+    "dad": {
+      "command": "dad",
+      "args": ["mcp"]
+      // Add "--allow-github-writes" only if you want
+      // agents to post comments or reviews directly.
+    }
+  }
+}`;
+
+const mcpReadTools = [
+  ['dad_review', 'Runs the 3-lens + second-look review engine on a PR, local branch, or demo (supports quick, noAi, disk cache, and MCP notifications/progress).'],
+  ['dad_story', 'Returns the martini-glass Overview: verdict, TL;DR, risk-ordered semantic chapters with content-hashed chapterKeys, and uncovered hunks.'],
+  ['dad_recap', 'Returns PR Recap (goal, state of play, cited decisions, blockers, mental model, how to help) plus verified local Claude Code, Pi, and Codex session intent.'],
+  ['dad_dashboard', 'Queries built-in or ~/.config/dad/config.json search tabs with local triage and draft counts (zero LLM calls).'],
+  ['dad_pr_state', 'Inspects live PR metadata, CI checks, review-round status, inline review threads with GraphQL node IDs, and local state.'],
+  ['dad_triage', 'Updates local state only (~/.local/state/dad/review-state.json): triage findings, mark chapters reviewed, or stage inline drafts for human review in the TUI.'],
+  ['dad_threads', 'Scores open CodeRabbit review threads on a GitHub PR with zero LLM calls.'],
+];
+
+const mcpWriteTools = [
+  ['dad_post_comment', 'Publishes an inline comment or reply with automatic dad:<fingerprint> dedup marker checks.'],
+  ['dad_submit_review', 'Submits APPROVE, REQUEST_CHANGES, or COMMENT and flushes locally staged drafts in one batch.'],
+  ['dad_resolve_thread', 'Resolves or unresolves a GitHub pull request review thread via GraphQL.'],
+];
+
+const actionYaml = `name: dad review
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: nicknisi/diffdad@main
+        with:
+          pr: \${{ github.event.pull_request.number }}
+          post: summary # summary | inline | none
+          backend: anthropic
+          state-dir: .dad-cache
+        env:
+          ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}`;
+
+const piSnippet = `// Enable in Pi settings.json or package config:
+// "@diffdad/tui" -> registers ./dist/pi.js automatically
+//
+// Slash commands inside Pi:
+//   /dad [target]      Overview + findings report
+//   /review [target]   Verified findings only
+//   /story [target]    Martini-glass semantic chapters
+//   /recap [target]    On-demand PR recap + local traces
+//
+// Plus agent tool: dad_review (usable in Pi fix loops)
+
+// Or embed the pure Node 22+ review engine directly in-process:
+import { review, impactOf, parseDiff } from '@diffdad/tui/review-engine';
+import { DadMcpServer } from '@diffdad/tui/mcp';`;
+---
+
+<section id="ecosystem" class="scroll-mt-20 py-16 md:py-24">
+  <div class="wrap">
+    <div class="max-w-[68ch] mb-10">
+      <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
+        Built for your terminal, your agents, and CI.
+      </h2>
+      <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
+        Because the entire stack runs on pure Node 22+ ESM with zero daemon or web framework overhead, the exact same engine serves humans in the TUI, coding agents over MCP or Pi, and automated GitHub Actions workflows.
+      </p>
+    </div>
+
+    <div data-eco-root>
+      <div
+        role="tablist"
+        aria-label="dad integrations"
+        class="flex flex-wrap gap-2 mb-8 border-b border-line pb-4"
+      >
+        <button
+          type="button"
+          role="tab"
+          id="eco-tab-mcp"
+          aria-selected="true"
+          aria-controls="eco-panel-mcp"
+          tabindex={0}
+          data-eco-tab="mcp"
+          class="rounded-lg px-4 py-2 text-sm font-medium transition-colors cursor-pointer border bg-ink text-on-ink border-ink"
+        >
+          MCP Server (<code class="font-mono text-xs">dad mcp</code>)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="eco-tab-action"
+          aria-selected="false"
+          aria-controls="eco-panel-action"
+          tabindex={-1}
+          data-eco-tab="action"
+          class="rounded-lg px-4 py-2 text-sm font-medium transition-colors cursor-pointer border bg-card text-ink-2 border-line hover:text-ink hover:bg-bg-2"
+        >
+          Hardened GitHub Action
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="eco-tab-pi"
+          aria-selected="false"
+          aria-controls="eco-panel-pi"
+          tabindex={-1}
+          data-eco-tab="pi"
+          class="rounded-lg px-4 py-2 text-sm font-medium transition-colors cursor-pointer border bg-card text-ink-2 border-line hover:text-ink hover:bg-bg-2"
+        >
+          Pi Extension &amp; Node API
+        </button>
+      </div>
+
+      <!-- Panel 1: MCP Server -->
+      <div
+        role="tabpanel"
+        id="eco-panel-mcp"
+        aria-labelledby="eco-tab-mcp"
+        data-eco-panel="mcp"
+        class="tab-panel"
+      >
+        <div class="grid grid-cols-1 lg:grid-cols-[1.1fr_1fr] gap-8 lg:gap-10 items-start mb-8">
+          <div class="min-w-0">
+            <h3 class="font-serif text-[28px] font-semibold leading-[1.15] tracking-[-0.02em] m-0 mb-3">
+              Give Claude Code, Codex, Cursor, Pi, and Riker direct access to dad.
+            </h3>
+            <p class="text-[15.5px] text-ink-2 leading-[1.6] m-0 mb-4">
+              <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">dad mcp</code> speaks newline-delimited and Content-Length JSON-RPC 2.0 over stdio with zero extra dependencies. Agents can review local diffs, read semantic chapters, query your dashboard tabs, and stage local drafts into <code class="font-mono text-[13px] text-ink">~/.local/state/dad/review-state.json</code> for you to inspect and submit in the TUI.
+            </p>
+            <p class="text-[14.5px] text-muted leading-[1.6] m-0">
+              GitHub write tools stay hidden and blocked by default. Pass <code class="font-mono text-ink">--allow-github-writes</code> only when you want an agent to post comments, submit reviews, or resolve GraphQL threads directly. Read-only resources expose <code class="font-mono text-ink">dad://config</code>, <code class="font-mono text-ink">dad://state</code>, and <code class="font-mono text-ink">dad://doctor</code>.
+            </p>
+          </div>
+
+          <div class="code-panel p-5 overflow-x-auto">
+            <div class="flex items-center justify-between gap-2 pb-3 mb-3.5 border-b border-white/10 text-xs text-[#93a3bd]">
+              <span>MCP client configuration</span>
+              <span>stdio JSON-RPC 2.0</span>
+            </div>
+            <pre class="m-0 text-[13px] leading-[1.65] text-[#e6ecf5] font-mono"><code>{mcpConfigJson}</code></pre>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-[1.35fr_1fr] gap-6 items-start">
+          <div class="bg-card border border-line rounded-2xl overflow-hidden min-w-0">
+            <div class="px-5 py-3.5 border-b border-line bg-card-soft flex items-center justify-between gap-2">
+              <span class="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-ink">Default tools (read + local state)</span>
+              <span class="font-mono text-xs text-muted">7 tools</span>
+            </div>
+            <div class="divide-y divide-line">
+              {
+                mcpReadTools.map(([name, desc]) => (
+                  <div class="px-5 py-3.5 grid grid-cols-1 sm:grid-cols-[150px_1fr] gap-2 items-baseline text-sm">
+                    <code class="font-mono font-semibold text-accent">{name}</code>
+                    <span class="text-ink-2 leading-[1.5]">{desc}</span>
+                  </div>
+                ))
+              }
+            </div>
+          </div>
+
+          <div class="bg-card border border-line rounded-2xl overflow-hidden min-w-0">
+            <div class="px-5 py-3.5 border-b border-line bg-card-soft flex items-center justify-between gap-2 flex-wrap">
+              <span class="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-ink">Opt-in GitHub write tools</span>
+              <code class="font-mono text-[11px] text-accent">--allow-github-writes</code>
+            </div>
+            <div class="divide-y divide-line">
+              {
+                mcpWriteTools.map(([name, desc]) => (
+                  <div class="px-5 py-3.5 text-sm">
+                    <code class="font-mono font-semibold text-ink block mb-1">{name}</code>
+                    <span class="text-ink-2 leading-[1.5]">{desc}</span>
+                  </div>
+                ))
+              }
+            </div>
+            <div class="px-5 py-3.5 border-t border-line bg-card-soft text-xs text-muted leading-[1.55]">
+              Human-in-the-loop pattern: let your coding agent run <code class="font-mono text-ink">dad_review</code> and <code class="font-mono text-ink">dad_triage</code> (<code class="font-mono text-ink">stage_draft</code>) in default read-only mode, then open <code class="font-mono text-ink">dad</code> to review and press <kbd class="font-mono text-ink">W</kbd>.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Panel 2: Hardened GitHub Action -->
+      <div
+        role="tabpanel"
+        id="eco-panel-action"
+        aria-labelledby="eco-tab-action"
+        data-eco-panel="action"
+        class="tab-panel"
+        hidden
+      >
+        <div class="grid grid-cols-1 lg:grid-cols-[1fr_1.1fr] gap-8 lg:gap-10 items-start">
+          <div class="min-w-0">
+            <h3 class="font-serif text-[28px] font-semibold leading-[1.15] tracking-[-0.02em] m-0 mb-3">
+              Token-isolated CI reviews with sticky summaries or deduped inline threads.
+            </h3>
+            <p class="text-[15.5px] text-ink-2 leading-[1.6] m-0 mb-6">
+              The root <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">action.yml</code> and <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">action.sh</code> run the exact same review core on <code class="font-mono text-[13.5px]">ubuntu-latest</code> with strict process isolation against untrusted PR branches.
+            </p>
+
+            <dl class="m-0 flex flex-col gap-4 border-t border-line pt-5">
+              <div>
+                <dt class="font-semibold text-[15px] text-ink mb-1">Detached worktree with tokens stripped</dt>
+                <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+                  Checks out <code class="font-mono text-xs">PR_HEAD</code> into a detached git worktree and runs the review under <code class="font-mono text-xs">env -u GH_TOKEN -u GITHUB_TOKEN -u DIFFDAD_GITHUB_TOKEN</code>, then verifies <code class="font-mono text-xs">PR_HEAD</code> and <code class="font-mono text-xs">BASE</code> did not move before publishing.
+                </dd>
+              </div>
+              <div>
+                <dt class="font-semibold text-[15px] text-ink mb-1">Owned sticky comment + deduped inline posting</dt>
+                <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+                  Updates only existing sticky comments authored by <code class="font-mono text-xs">github-actions[bot]</code>. With <code class="font-mono text-xs">post: inline</code>, skips findings already carrying an open <code class="font-mono text-xs">dad:</code> or legacy marker and folds out-of-hunk findings into the summary.
+                </dd>
+              </div>
+              <div>
+                <dt class="font-semibold text-[15px] text-ink mb-1">Incremental state-dir and zero-LLM CodeRabbit scoring</dt>
+                <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+                  Pass <code class="font-mono text-xs">state-dir</code> to reuse unchanged file results across pushes, or set <code class="font-mono text-xs">source: coderabbit</code> to score open CodeRabbit review threads with zero LLM calls.
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="code-panel p-5 md:p-6 overflow-x-auto">
+            <div class="flex items-center justify-between gap-2 pb-3 mb-4 border-b border-white/10 text-xs text-[#93a3bd]">
+              <span>.github/workflows/dad-review.yml</span>
+              <span>post: summary | inline | none</span>
+            </div>
+            <pre class="m-0 text-[13px] leading-[1.66] text-[#e6ecf5] font-mono"><code>{actionYaml}</code></pre>
+          </div>
+        </div>
+      </div>
+
+      <!-- Panel 3: Pi Extension & Node Library -->
+      <div
+        role="tabpanel"
+        id="eco-panel-pi"
+        aria-labelledby="eco-tab-pi"
+        data-eco-panel="pi"
+        class="tab-panel"
+        hidden
+      >
+        <div class="grid grid-cols-1 lg:grid-cols-[1fr_1.15fr] gap-8 lg:gap-10 items-start">
+          <div class="min-w-0">
+            <h3 class="font-serif text-[28px] font-semibold leading-[1.15] tracking-[-0.02em] m-0 mb-3">
+              Native Pi extension and embeddable pure-Node review core.
+            </h3>
+            <p class="text-[15.5px] text-ink-2 leading-[1.6] m-0 mb-5">
+              Because <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">@diffdad/tui</code> ships compiled Node 22+ ESM modules with zero Bun APIs and zero web frameworks, it loads directly inside Pi and embeds cleanly in other Node tools.
+            </p>
+            <dl class="m-0 flex flex-col gap-4 border-t border-line pt-5">
+              <div>
+                <dt class="font-semibold text-[15px] text-ink mb-1">Four Pi slash commands + agent tool</dt>
+                <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+                  Installs <code class="font-mono text-xs">/dad</code>, <code class="font-mono text-xs">/review</code>, <code class="font-mono text-xs">/story</code>, and <code class="font-mono text-xs">/recap</code> alongside the <code class="font-mono text-xs">dad_review</code> tool for automated pre-push fix loops.
+                </dd>
+              </div>
+              <div>
+                <dt class="font-semibold text-[15px] text-ink mb-1">Direct subpath exports</dt>
+                <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+                  Import <code class="font-mono text-xs">@diffdad/tui/review-engine</code> for the host-free 3-lens + verifier core, <code class="font-mono text-xs">@diffdad/tui/mcp</code> for programmatic MCP hosting, or <code class="font-mono text-xs">@diffdad/tui/pi</code> for Pi registration.
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="code-panel p-5 md:p-6 overflow-x-auto">
+            <div class="flex items-center justify-between gap-2 pb-3 mb-4 border-b border-white/10 text-xs text-[#93a3bd]">
+              <span>Pi extension &amp; Node 22+ imports</span>
+              <span>ESM &middot; zero Bun APIs</span>
+            </div>
+            <pre class="m-0 text-[13px] leading-[1.66] text-[#e6ecf5] font-mono"><code>{piSnippet}</code></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-eco-root]').forEach((root) => {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[data-eco-tab]')];
+    const panels = [...root.querySelectorAll<HTMLElement>('[data-eco-panel]')];
+
+    const select = (id: string, focusTab = false) => {
+      tabs.forEach((tab) => {
+        const active = tab.dataset.ecoTab === id;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        tab.classList.toggle('bg-ink', active);
+        tab.classList.toggle('text-on-ink', active);
+        tab.classList.toggle('border-ink', active);
+        tab.classList.toggle('bg-card', !active);
+        tab.classList.toggle('text-ink-2', !active);
+        tab.classList.toggle('border-line', !active);
+        if (active && focusTab) tab.focus();
+      });
+      panels.forEach((panel) => {
+        const active = panel.dataset.ecoPanel === id;
+        panel.hidden = !active;
+        panel.classList.remove('is-entering');
+        if (active) {
+          void panel.offsetWidth;
+          panel.classList.add('is-entering');
+        }
+      });
+    };
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => {
+        const id = tab.dataset.ecoTab;
+        if (id) select(id);
+      });
+      tab.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+          const id = next?.dataset.ecoTab;
+          if (id) select(id, true);
+        }
+      });
+    });
+  });
+</script>

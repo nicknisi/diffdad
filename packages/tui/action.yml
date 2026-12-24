@@ -1,0 +1,79 @@
+name: dad
+description: Review a pull request with dad (pure Node >= 22) in a token-free detached worktree and post a Markdown confidence score + walkthrough summary or deduplicated inline review threads
+inputs:
+  source:
+    description: Where the score comes from. review runs dad's full multi-lens + verifier review. coderabbit scores open CodeRabbit threads on the PR with zero LLM calls
+    default: review
+  post:
+    description: How to post results to the PR. summary updates one github-actions[bot] sticky comment. inline posts marker-deduplicated inline hunk comments plus a summary (review mode only). none prints without posting
+    default: summary
+  pr:
+    description: The pull request number, for events that do not carry one
+    default: ${{ github.event.pull_request.number }}
+  base:
+    description: Pin the current PR base tip by SHA or local ref. PR reviews default to the live base; CodeRabbit needs no base
+    default: ''
+  backend:
+    description: Model backend (auto, pi, claude, codex, anthropic, or openai). Empty auto-detects installed CLIs then ANTHROPIC_API_KEY / OPENAI_API_KEY
+    default: ''
+  model:
+    description: Model for the review sessions (backend default if empty)
+    default: ''
+  thinking:
+    description: Thinking level for CLI review sessions
+    default: ''
+  quick:
+    description: Use one general logic reviewer instead of three specialist lenses. Blocking findings still get verified
+    default: 'false'
+  no-tools:
+    description: Review from the diff without read/grep/find codebase tools. Requires backend pi, claude, anthropic, or openai
+    default: 'false'
+  no-ai:
+    description: Run zero-LLM deterministic review (free impact signals + heuristic walkthrough)
+    default: 'false'
+  types:
+    description: Finding types to look for (logic, syntax, style, or all; default is logic)
+    default: ''
+  min-score:
+    description: Fail the job when the 1-to-5 score is below this number. Empty never fails it
+    default: ''
+  impact:
+    description: How much is at stake if the change is wrong. signals is free, model adds one rubric session
+    default: signals
+  context:
+    description: What the pull request is meant to do (sets reviewer scope and Alignment rubric when impact is model). Defaults to the PR title and description
+    default: ''
+  command:
+    description: Optional trusted absolute executable or "node /absolute/path/to/dist/bin.js" (bans bun and package managers)
+    default: ''
+  state-dir:
+    description: Where incremental review state (pr-N.json) is kept between runs so new pushes review only what moved
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        SOURCE: ${{ inputs.source }}
+        POST: ${{ inputs.post }}
+        PR: ${{ inputs.pr }}
+        BASE: ${{ inputs.base }}
+        EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        BACKEND: ${{ inputs.backend }}
+        MODEL: ${{ inputs.model }}
+        THINKING: ${{ inputs.thinking }}
+        QUICK: ${{ inputs.quick }}
+        NO_TOOLS: ${{ inputs.no-tools }}
+        NO_AI: ${{ inputs.no-ai }}
+        TYPES: ${{ inputs.types }}
+        MIN_SCORE: ${{ inputs.min-score }}
+        IMPACT: ${{ inputs.impact }}
+        CONTEXT: ${{ inputs.context }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        PR_BODY: ${{ github.event.pull_request.body }}
+        COMMAND: ${{ inputs.command }}
+        STATE_DIR: ${{ inputs.state-dir }}
+      run: bash "$GITHUB_ACTION_PATH/action.sh"

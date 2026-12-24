@@ -1,0 +1,39 @@
+{
+  "name": "@diffdad/tui",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Combined dad CLI, interactive terminal workbench, Pi extension, and GitHub Action (Node >= 22 ESM, zero-dependency core)",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "dad": "./dist/bin.js",
+    "dad-tui": "./dist/bin.js"
+  },
+  "exports": {
+    ".": "./dist/index.js",
+    "./mcp": "./dist/mcp.js",
+    "./pi": "./dist/pi.js",
+    "./review-engine": "./dist/review-engine/core.js"
+  },
+  "dependencies": {
+    "yaml": "^2.8.4"
+  },
+  "pi": {
+    "extensions": [
+      "./dist/pi.js"
+    ]
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "action.sh"
+  ],
+  "scripts": {
+    "build": "../../node_modules/.bin/tsc -p ./tsconfig.build.json",
+    "demo": "node ./src/bin.ts demo",
+    "test": "node --test ./src/*.test.ts",
+    "typecheck": "../../node_modules/.bin/tsc --noEmit -p ./tsconfig.json"
+  }
+}

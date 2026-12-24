@@ -1,0 +1,133 @@
+---
+const pipelineSteps = [
+  {
+    step: '1',
+    name: 'Base-commit rules & diff signals',
+    detail:
+      'Loads .greptile/rules.md, .coderabbit.yaml, AGENTS.md, CLAUDE.md, and REVIEW.md exclusively from the PR base commit so a pull request cannot edit the rules reviewing it. Computes deterministic path and churn impact signals at zero LLM cost.',
+  },
+  {
+    step: '2',
+    name: '3 specialist lenses + gapAgenda',
+    detail:
+      'Fans out across general, edge-cases, and integration lenses with read-only codebase tools (read, grep, find) and AST caller impact. A follow-up gapAgenda sweep inspects uncovered ranges and cross-file workflows. Pass --quick for a single fast lens.',
+  },
+  {
+    step: '3',
+    name: 'Independent second look (2 readings)',
+    detail:
+      'Every candidate blocking finding goes through two calibrated verification passes checking actual surrounding code and store contracts. Unverified speculation is downgraded or dropped with a recorded reason instead of waking you up.',
+  },
+  {
+    step: '4',
+    name: 'Calibrated score + semantic story',
+    detail:
+      'Overlap folding merges duplicate hits across lenses, computes the Greptile-calibrated 1-to-5 Confidence Score, caches results by head SHA + model key in ~/.cache/dad, and hands off to the story planner without duplicating findings.',
+  },
+];
+
+const scoreRubric = [
+  { score: '5 / 5', label: 'Ready to merge', rule: 'Zero verified logic findings across all reviewed files.', tone: 'text-plus' },
+  { score: '4 / 5', label: 'Minor polish', rule: 'Only P2 suggestions or notes; no confirmed behavioral blockers.', tone: 'text-plus' },
+  { score: '3 / 5', label: 'Review with care', rule: 'One confirmed P1 bug or elevated blast-radius change.', tone: 'text-accent' },
+  { score: '2 / 5', label: 'Needs fixes', rule: 'One confirmed P0 blocker or two or more P1 defects.', tone: 'text-minus' },
+  { score: '1 / 5', label: 'Hard stop', rule: 'Multiple confirmed P0 security, data-loss, or correctness bugs.', tone: 'text-minus' },
+];
+
+const guardrails = [
+  {
+    boundary: 'Subprocess token isolation',
+    rule: 'DIFFDAD_GITHUB_TOKEN, GH_TOKEN, and GITHUB_TOKEN are stripped from every AI CLI subprocess and detached CI worktree review.',
+  },
+  {
+    boundary: 'Cross-repo cwd safety guard',
+    rule: 'Local disk tools (read, grep, find) disable automatically whenever a remote GitHub PR owner/repo does not match the current git checkout.',
+  },
+  {
+    boundary: 'Terminal escape sanitization',
+    rule: 'All untrusted PR titles, comments, diffs, and model text are stripped of ANSI CSI, OSC, and control escapes before a single frame renders.',
+  },
+  {
+    boundary: 'Local state != GitHub state',
+    rule: 'Finding triage, reviewed chapters, and staged drafts live in ~/.local/state/dad/review-state.json. Zero GitHub writes occur without explicit confirmation.',
+  },
+];
+---
+
+<section id="engine" class="scroll-mt-20 bg-bg-2 border-y border-line py-16 md:py-24">
+  <div class="wrap">
+    <div class="max-w-[68ch] mb-12">
+      <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
+        Storytelling comprehension, backed by a second-look review engine.
+      </h2>
+      <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
+        Most AI reviewers either dump noisy line comments or write vague summaries that miss real bugs. <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[0.9em]">dad</code> keeps PR storytelling and verified defect detection strictly separate so every finding earns its badge.
+      </p>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-[1.25fr_1fr] gap-8 lg:gap-12 items-start mb-12">
+      <div class="min-w-0">
+        <h3 class="font-serif text-[24px] font-semibold m-0 mb-5">Four-stage review pipeline</h3>
+        <ol class="m-0 p-0 list-none flex flex-col divide-y divide-line border-y border-line">
+          {
+            pipelineSteps.map((s) => (
+              <li class="py-5 grid grid-cols-[36px_1fr] gap-4 items-start">
+                <span class="inline-flex items-center justify-center w-8 h-8 rounded-full bg-card border border-line font-mono text-xs font-semibold text-accent tabular">
+                  {s.step}
+                </span>
+                <div>
+                  <h4 class="font-semibold text-[16px] text-ink m-0 mb-1.5">{s.name}</h4>
+                  <p class="m-0 text-[14.5px] text-ink-2 leading-[1.6]">{s.detail}</p>
+                </div>
+              </li>
+            ))
+          }
+        </ol>
+      </div>
+
+      <div class="min-w-0">
+        <h3 class="font-serif text-[24px] font-semibold m-0 mb-5">Confidence Score calibration</h3>
+        <div class="bg-card border border-line rounded-2xl overflow-x-auto">
+          <table class="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr class="border-b border-line bg-card-soft font-mono text-[11px] uppercase tracking-[0.06em] text-muted">
+                <th class="py-3 px-4 font-semibold">Score</th>
+                <th class="py-3 px-4 font-semibold">Meaning</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-line">
+              {
+                scoreRubric.map((r) => (
+                  <tr>
+                    <td class="py-3 px-4 align-top whitespace-nowrap">
+                      <div class:list={['font-mono font-bold tabular', r.tone]}>{r.score}</div>
+                      <div class="text-xs text-muted mt-0.5">{r.label}</div>
+                    </td>
+                    <td class="py-3 px-4 text-ink-2 leading-[1.5]">{r.rule}</td>
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+        <p class="text-[13.5px] text-muted mt-3.5 mb-0 leading-[1.55]">
+          Only verified <code class="font-mono text-ink">logic</code> findings affect the score by default. Add <code class="font-mono text-ink">--types syntax,style</code> when you also want style or syntax notes, or <code class="font-mono text-ink">--min-score 4</code> in CI to fail builds on blocking regressions.
+        </p>
+      </div>
+    </div>
+
+    <div class="bg-card border border-line rounded-2xl p-6 md:p-8">
+      <h3 class="font-serif text-[24px] font-semibold m-0 mb-5">Hard boundaries built into the core</h3>
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-5">
+        {
+          guardrails.map((g) => (
+            <div class="border-t border-line pt-4 first:border-t-0 first:pt-0 md:[&:nth-child(2)]:border-t-0 md:[&:nth-child(2)]:pt-0">
+              <div class="font-semibold text-[15px] text-ink mb-1">{g.boundary}</div>
+              <p class="m-0 text-sm text-ink-2 leading-[1.55]">{g.rule}</p>
+            </div>
+          ))
+        }
+      </div>
+    </div>
+  </div>
+</section>
