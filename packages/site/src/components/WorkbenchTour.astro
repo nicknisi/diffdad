@@ -1,0 +1,291 @@
+---
+interface TourScreen {
+  id: string;
+  keyHint: string;
+  label: string;
+  image: string;
+  alt: string;
+  heading: string;
+  summary: string;
+  bullets: Array<{ title: string; detail: string }>;
+}
+
+const screens: TourScreen[] = [
+  {
+    id: 'overview',
+    keyHint: '1',
+    label: 'Overview & Chapters',
+    image: '/screenshots/overview.webp',
+    alt: 'Real dad TUI screenshot in Overview mode displaying risk-ordered semantic chapters, chapter narrative, verified finding pill, GitHub thread, and colorized unified diff with multi-line range cursor.',
+    heading: 'Start with the plot, then drop into the hunks.',
+    summary:
+      'Overview gives you a 30-second read of the entire pull request: verdict, 1-to-5 confidence score, impact band, CI check runs, and semantic chapters ordered highest-risk first.',
+    bullets: [
+      {
+        title: 'Content-hashed chapter anchoring',
+        detail:
+          'Reviewed marks are keyed by SHA-256 hashes of member hunk contents, never list indices. Reordered chapters or shifted line numbers stay reviewed; edited code resets cleanly.',
+      },
+      {
+        title: 'Zero silent hunk drops',
+        detail:
+          'Any diff hunk the story planner missed lands in a dedicated "Not in the story" section. Lockfiles and generated code collapse by default, but auto-escalate open if they hold an open P0/P1 finding.',
+      },
+      {
+        title: 'Line cursor, multi-line ranges, and All Files',
+        detail:
+          'Step diff lines with [ and ], anchor a multi-line range with V, press c to comment (or Ctrl+G for $EDITOR), or hit F to flip between semantic chapters and the full raw file tree.',
+      },
+    ],
+  },
+  {
+    id: 'findings',
+    keyHint: '2',
+    label: 'Verified Findings',
+    image: '/screenshots/findings.webp',
+    alt: 'Real dad TUI screenshot in Findings mode showing DadMark in blocker mood, P0/P1/P2 verified findings list, local triage status, suggested fix, verification evidence, and diff context.',
+    heading: 'One verified findings channel, never duplicated noise.',
+    summary:
+      'Every bug finding comes from the absorbed 3-lens + second-look review engine. Blocking defects carry explicit verification evidence, a suggested fix, inline diff context, and a stable fingerprint.',
+    bullets: [
+      {
+        title: 'Local triage stays strictly local',
+        detail:
+          'Press d (dismiss), a (addressed), or u (reopen) to track your review in ~/.local/state/dad/review-state.json without sending a single API write to GitHub.',
+      },
+      {
+        title: 'Deduplicated GitHub posting',
+        detail:
+          'Press p to publish a finding inline with a confirmation gate. Each comment carries a dad:<fingerprint> marker so neither humans nor CI ever double-post an open thread.',
+      },
+      {
+        title: 'Unanchored findings stay visible',
+        detail:
+          'Cross-file or missing-migration findings without a single diff line stay right in the Findings list marked [unanchored] and fold cleanly into PR summaries instead of vanishing.',
+      },
+    ],
+  },
+  {
+    id: 'recap',
+    keyHint: '3',
+    label: 'PR Recap & Traces',
+    image: '/screenshots/recap.webp',
+    alt: 'Real dad TUI screenshot in Recap mode showing Goal, State of Play, Cited Decisions, Mental Model, How to Help, and Verified Local Session Intent.',
+    heading: 'Orient in 30 seconds, including why the author built it.',
+    summary:
+      'Generated on demand when you press 3, Recap distills the PR description, commits, force-pushes, linked issues, and review discussion into six concrete blocks.',
+    bullets: [
+      {
+        title: 'Goal, state of play, and cited decisions',
+        detail:
+          'Separates done vs in-progress vs pending work and ties architectural choices directly to their source (PR description, commit SHA, linked issue, or review comment).',
+      },
+      {
+        title: 'Mental model and how to help',
+        detail:
+          'Maps core files, external touchpoints, a one-line dataflow sketch, and the exact open questions where a reviewer unblocks the author fastest.',
+      },
+      {
+        title: 'Verified local agent session intent',
+        detail:
+          'Optionally reads local Claude Code, Pi, and Codex transcripts on disk using strict branch, repo, and touched-file identity rungs, quoting only verbatim prompts verified in the transcript.',
+      },
+    ],
+  },
+  {
+    id: 'submit',
+    keyHint: 'W',
+    label: 'Batched GitHub Review',
+    image: '/screenshots/submit.webp',
+    alt: 'Real dad TUI screenshot showing Submit GitHub Review modal with verdict selector (APPROVE, REQUEST_CHANGES, COMMENT), batched staged local drafts, review summary, and explicit confirmation gate.',
+    heading: 'Stage drafts calmly. Publish only when you confirm.',
+    summary:
+      'Every outbound GitHub write (new inline comment, reply, GraphQL thread resolve, or full review) pauses on an explicit confirmation step showing the exact target, commit SHA, and comment count.',
+    bullets: [
+      {
+        title: 'Batched reviews with multi-line ranges',
+        detail:
+          'Stage comments locally across multiple chapters with Ctrl+D, edit summaries in $EDITOR via Ctrl+G, then press W to submit APPROVE, REQUEST_CHANGES, or COMMENT in one atomic GitHub review.',
+      },
+      {
+        title: 'Live background sync and reply conflicts',
+        detail:
+          'ETag-based polling tracks incoming comments, CI failures, GraphQL resolutions, and new pushes. If someone replies to the thread while you are drafting, dad alerts you inline without losing a character of your draft.',
+      },
+      {
+        title: 'Direct GraphQL thread resolution',
+        detail:
+          'Press x on any active GitHub thread to resolve or unresolve it via GraphQL reviewThreads mutations, keeping review-round status accurate across pushes.',
+      },
+    ],
+  },
+  {
+    id: 'loading',
+    keyHint: 'S',
+    label: 'Live Progress Screen',
+    image: '/screenshots/loading.webp',
+    alt: 'Real dad TUI screenshot of the immediate frame-0 Reading PR loading screen with animated pixel-art DadMark, glowing paprika comet rail, and live review-engine stage durations.',
+    heading: 'Zero blank terminals while models work.',
+    summary:
+      'Picking a PR from the dashboard or CLI enters the alternate screen on frame 0 with an animated DadMark reading card, live stage timings from the review engine, and OSC 9;4 terminal tab progress.',
+    bullets: [
+      {
+        title: 'Real-time per-stage checklist',
+        detail:
+          'Streams live events as dad fetches GitHub metadata, reads base-commit repo rules, fans out across 3 specialist lenses, runs second-look verification, and writes chapters.',
+      },
+      {
+        title: 'Instant cancel back to dashboard',
+        detail:
+          'Press q or Esc at any point mid-review to cancel immediately and snap back to your dashboard cursor without waiting on an in-flight LLM call.',
+      },
+      {
+        title: 'Actionable error recovery',
+        detail:
+          'If GitHub or a model backend errors out, the card stays inside the TUI with literal error details and lets you press r to retry or q to return.',
+      },
+    ],
+  },
+];
+const DEFAULT_TAB = 'findings';
+---
+
+<section id="workbench" class="scroll-mt-20 bg-bg-2 border-y border-line py-16 md:py-24">
+  <div class="wrap">
+    <div class="max-w-[68ch] mb-10">
+      <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
+        Five real views inside one terminal workbench.
+      </h2>
+      <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
+        Every screenshot below was captured directly from the compiled Node 22+ renderer. Switch tabs to see how comprehension, verified defect finding, and live GitHub collaboration stay cleanly separated.
+      </p>
+    </div>
+
+    <div data-tour-root>
+      <div
+        role="tablist"
+        aria-label="dad TUI workbench screens"
+        class="flex flex-wrap gap-2 mb-7 border-b border-line pb-4"
+      >
+        {
+          screens.map((s) => {
+            const isDefault = s.id === DEFAULT_TAB;
+            return (
+              <button
+                type="button"
+                role="tab"
+                id={`tour-tab-${s.id}`}
+                aria-selected={isDefault ? 'true' : 'false'}
+                aria-controls={`tour-panel-${s.id}`}
+                tabindex={isDefault ? 0 : -1}
+                data-tour-tab={s.id}
+                class:list={[
+                  'inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium transition-colors cursor-pointer border',
+                  isDefault
+                    ? 'bg-ink text-on-ink border-ink'
+                    : 'bg-card text-ink-2 border-line hover:text-ink hover:bg-bg',
+                ]}
+              >
+                <kbd class="font-mono text-[11px] px-1.5 py-0.5 rounded bg-current/12">{s.keyHint}</kbd>
+                <span>{s.label}</span>
+              </button>
+            );
+          })
+        }
+      </div>
+
+      {
+        screens.map((s) => {
+          const isDefault = s.id === DEFAULT_TAB;
+          return (
+            <div
+              role="tabpanel"
+              id={`tour-panel-${s.id}`}
+              aria-labelledby={`tour-tab-${s.id}`}
+              data-tour-panel={s.id}
+              class="tab-panel"
+              hidden={!isDefault}
+            >
+              <div class="grid grid-cols-1 xl:grid-cols-[1.55fr_1fr] gap-8 lg:gap-10 items-start">
+                <div class="shot-frame min-w-0">
+                  <img
+                    src={s.image}
+                    alt={s.alt}
+                    width="2164"
+                    height="1364"
+                    loading={isDefault ? 'eager' : 'lazy'}
+                  />
+                </div>
+
+                <div class="pt-1 min-w-0">
+                  <h3 class="font-serif text-[28px] md:text-[32px] font-semibold leading-[1.15] tracking-[-0.02em] m-0 mb-3.5 text-balance">
+                    {s.heading}
+                  </h3>
+                  <p class="text-[15.5px] text-ink-2 leading-[1.6] m-0 mb-6">
+                    {s.summary}
+                  </p>
+
+                  <dl class="m-0 flex flex-col gap-5 border-t border-line pt-5">
+                    {s.bullets.map((b) => (
+                      <div>
+                        <dt class="font-semibold text-[15px] text-ink mb-1">{b.title}</dt>
+                        <dd class="m-0 text-[14.5px] text-ink-2 leading-[1.55]">{b.detail}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              </div>
+            </div>
+          );
+        })
+      }
+    </div>
+  </div>
+</section>
+
+<script>
+  document.querySelectorAll<HTMLElement>('[data-tour-root]').forEach((root) => {
+    const tabs = [...root.querySelectorAll<HTMLButtonElement>('[data-tour-tab]')];
+    const panels = [...root.querySelectorAll<HTMLElement>('[data-tour-panel]')];
+
+    const select = (id: string, focusTab = false) => {
+      tabs.forEach((tab) => {
+        const active = tab.dataset.tourTab === id;
+        tab.setAttribute('aria-selected', String(active));
+        tab.tabIndex = active ? 0 : -1;
+        tab.classList.toggle('bg-ink', active);
+        tab.classList.toggle('text-on-ink', active);
+        tab.classList.toggle('border-ink', active);
+        tab.classList.toggle('bg-card', !active);
+        tab.classList.toggle('text-ink-2', !active);
+        tab.classList.toggle('border-line', !active);
+        if (active && focusTab) tab.focus();
+      });
+
+      panels.forEach((panel) => {
+        const active = panel.dataset.tourPanel === id;
+        panel.hidden = !active;
+        panel.classList.remove('is-entering');
+        if (active) {
+          void panel.offsetWidth;
+          panel.classList.add('is-entering');
+        }
+      });
+    };
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => {
+        const id = tab.dataset.tourTab;
+        if (id) select(id);
+      });
+      tab.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          const next = tabs[(idx + (e.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length];
+          const id = next?.dataset.tourTab;
+          if (id) select(id, true);
+        }
+      });
+    });
+  });
+</script>

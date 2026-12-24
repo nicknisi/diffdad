@@ -1,41 +1,88 @@
 ---
-const rows: Array<[string, string]> = [
-  ['j / k', 'Next / previous chapter'],
-  ['r', 'Toggle reviewed on current chapter'],
-  ['c', 'Open comment composer on hovered line'],
-  ['?', 'Show shortcuts help'],
-  ['Esc', 'Close open panels'],
+const dashboardKeys: Array<[string[], string]> = [
+  [['1-9', 'Tab'], 'Switch built-in and custom filter tabs'],
+  [['j', 'k'], 'Move PR selection down or up'],
+  [['Enter'], 'Open selected PR in the review workbench'],
+  [['/'], 'Fuzzy filter PRs in the active tab'],
+  [['a'], 'Jump directly to any PR URL or owner/repo#123'],
+  [['l'], 'Review current local git branch (zero GitHub calls)'],
+  [['r'], 'Force refresh active tab from GitHub Search API'],
+  [['o'], 'Open selected PR in your default browser'],
+  [['e'], 'Edit ~/.config/dad/config.json in $EDITOR and hot-reload'],
+  [['D'], 'Launch offline demo workbench'],
+  [['t'], 'Cycle all 7 warm dad accent palettes'],
+  [['q'], 'Quit dashboard'],
+];
+
+const workbenchKeys: Array<[string[], string]> = [
+  [['1', '2', '3'], 'Switch tabs: Overview, Verified Findings, PR Recap'],
+  [['j', 'k'], 'Move chapter, file, or finding selection'],
+  [['J', 'K'], 'Scroll active detail pane down or up'],
+  [['[', ']'], 'Step the diff line cursor inside Overview hunks'],
+  [['V'], 'Toggle same-hunk multi-line range selection'],
+  [['F'], 'Flip Overview between semantic chapters and All Files raw diff'],
+  [['v', 'Space'], 'Mark current chapter reviewed locally (content-hashed)'],
+  [['d', 'a', 'u'], 'Triage finding locally: dismiss, addressed, or reopen'],
+  [['c'], 'Compose inline comment on line/range (Ctrl+D stage, Ctrl+G $EDITOR)'],
+  [['r', 'x'], 'Reply to active GitHub thread / resolve or unresolve via GraphQL'],
+  [['p'], 'Publish verified finding to GitHub (deduped via dad: marker)'],
+  [['W'], 'Submit batched GitHub review (APPROVE / REQUEST_CHANGES / COMMENT)'],
+  [['S'], 'Sync live GitHub state (comments, CI checks, head pushes) now'],
+  [['q', 'Q'], 'Return to dashboard (q) or quit dad completely (Q)'],
 ];
 ---
 
-<section class="py-16">
+<section id="shortcuts" class="scroll-mt-20 py-16 md:py-24">
   <div class="wrap">
-    <div class="section-eye">// keyboard</div>
-    <h2 class="font-serif font-semibold text-[44px] leading-[1.1] tracking-[-0.02em] m-0 mb-[18px] text-balance">
-      Drive it from the <em class="italic text-accent-2">home row.</em>
-    </h2>
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-y-[10px] gap-x-7">
-      {
-        rows.map((r, i) => (
-          <div
-            class:list={[
-              'grid grid-cols-[max-content_1fr] gap-[18px] items-center py-2',
-              i >= 2 && 'border-t border-line md:border-t',
-              i < 2 && 'md:border-t-0',
-            ]}
-          >
-            <div class="inline-flex gap-1">
-              {r[0].split(' / ').map((k, j) => (
-                <>
-                  {j > 0 && <span class="text-muted px-1">or</span>}
-                  <kbd class="font-mono bg-card border border-line border-b-2 rounded-md px-2 py-[3px] text-xs text-ink">{k}</kbd>
-                </>
-              ))}
-            </div>
-            <div class="text-sm text-ink-2">{r[1]}</div>
-          </div>
-        ))
-      }
+    <div class="max-w-[68ch] mb-10">
+      <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
+        Drive every review from the home row.
+      </h2>
+      <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
+        Press <kbd class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-sm text-ink">?</kbd> anywhere inside the dashboard or workbench to open the in-app keymap overlay.
+      </p>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-8 lg:gap-10">
+      <div class="min-w-0">
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-4">PR Dashboard</h3>
+        <div class="bg-card border border-line rounded-2xl divide-y divide-line">
+          {
+            dashboardKeys.map(([keys, desc]) => (
+              <div class="px-4 py-3 grid grid-cols-[118px_1fr] gap-4 items-center text-sm">
+                <div class="flex flex-wrap gap-1.5">
+                  {keys.map((k) => (
+                    <kbd class="font-mono bg-bg border border-line rounded-md px-2 py-0.5 text-xs font-medium text-ink">
+                      {k}
+                    </kbd>
+                  ))}
+                </div>
+                <div class="text-ink-2 leading-[1.45]">{desc}</div>
+              </div>
+            ))
+          }
+        </div>
+      </div>
+
+      <div class="min-w-0">
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-4">PR Workbench</h3>
+        <div class="bg-card border border-line rounded-2xl divide-y divide-line">
+          {
+            workbenchKeys.map(([keys, desc]) => (
+              <div class="px-4 py-3 grid grid-cols-[118px_1fr] gap-4 items-center text-sm">
+                <div class="flex flex-wrap gap-1.5">
+                  {keys.map((k) => (
+                    <kbd class="font-mono bg-bg border border-line rounded-md px-2 py-0.5 text-xs font-medium text-ink">
+                      {k}
+                    </kbd>
+                  ))}
+                </div>
+                <div class="text-ink-2 leading-[1.45]">{desc}</div>
+              </div>
+            ))
+          }
+        </div>
+      </div>
     </div>
   </div>
 </section>

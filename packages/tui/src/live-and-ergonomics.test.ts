@@ -893,3 +893,124 @@ describe('A4: CLI modes, Pi extension, GitHub Action security guard, and compile
     assert.ok(story.chapters.some((c) => c.suppress === true));
   });
 });
+
+describe('Loading screen: immediate frame 0, live ProgressEvents, instant q cancel, and [r] retry', () => {
+  it('paints loading screen before fetch/review settle, streams stage progress, supports q cancel, and retries on error', async () => {
+    const bundle = buildDemoFixture();
+    const demoEngines = createDemoEngines(bundle);
+
+    // 1. Immediate frame 0 + streamed review-engine stages + clean handoff
+    let releaseReview!: () => void;
+    const reviewGate = new Promise<void>((r) => {
+      releaseReview = r;
+    });
+    const loadingFrames: string[] = [];
+    const harness1 = createTestHarness(120, 38);
+    const startPromise = startDadTui({
+      io: harness1.io,
+      github: new FakeGitHubSyncAdapter(bundle.snapshot),
+      reviewEngine: {
+        async runReview(snap, onProgress) {
+          onProgress?.({ stage: 'review', label: 'reviewing 3 files across 3 lenses', state: 'start' });
+          await reviewGate;
+          onProgress?.({ stage: 'verify', label: 'checking 2 findings (second look)', state: 'start' });
+          onProgress?.({ stage: 'verify', label: 'verified 2 findings', state: 'done' });
+          return demoEngines.reviewEngine.runReview(snap);
+        },
+      },
+      storyEngine: demoEngines.storyEngine,
+      recapEngine: demoEngines.recapEngine,
+      targetLabel: 'workos/authkit-node#412',
+      targetTitle: bundle.snapshot.pr.title,
+      backendNote: 'pi (claude-sonnet-4-6)',
+      returnToDashboard: true,
+      onLoadingFrame: (lines) => {
+        loadingFrames.push(stripAnsi(lines.join('\n')));
+      },
+    });
+
+    try {
+      // Wait a tick so fetchSnapshot completes and reviewGate is suspended mid-review.
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(loadingFrames.length >= 2, 'must render loading frames before review resolves');
+      const midLoading = loadingFrames[loadingFrames.length - 1]!;
+      assert.match(midLoading, /Reading PR/);
+      assert.match(midLoading, /workos\/authkit-node#412/);
+      assert.match(midLoading, /pi \(claude-sonnet-4-6\)/);
+      assert.match(midLoading, /reviewing 3 files across 3 lenses/);
+      assert.match(midLoading, /q\/Esc cancel/);
+    } finally {
+      releaseReview();
+    }
+    const session1 = await startPromise;
+    assert.match(loadingFrames.join('\n'), /verified 2 findings/);
+    assert.match(stripAnsi(session1.getLastFrame().join('\n')), /Overview/);
+    session1.close();
+    await session1.done;
+
+    // 2. Instant q cancellation mid-flight during a never-resolving LLM review -> exitReason: 'back'
+    const harness2 = createTestHarness(120, 38);
+    const cancelFrames: string[] = [];
+    const cancelSessionPromise = startDadTui({
+      io: harness2.io,
+      github: new FakeGitHubSyncAdapter(bundle.snapshot),
+      reviewEngine: {
+        runReview: () => new Promise(() => {}),
+      },
+      storyEngine: demoEngines.storyEngine,
+      recapEngine: demoEngines.recapEngine,
+      targetLabel: 'acme/authkit#412',
+      returnToDashboard: true,
+      onLoadingFrame: (lines) => {
+        cancelFrames.push(stripAnsi(lines.join('\n')));
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(cancelFrames.length >= 1);
+    harness2.sendKey('q');
+    const cancelledSession = await cancelSessionPromise;
+    const cancelOutcome = await cancelledSession.done;
+    assert.equal(cancelOutcome.exitReason, 'back');
+
+    // 3. Error recovery: attempt 1 fails -> Load Failed screen -> pressing `r` retries and succeeds
+    let attempts = 0;
+    const harness3 = createTestHarness(120, 38);
+    const errFrames: string[] = [];
+    const retryPromise = startDadTui({
+      io: harness3.io,
+      github: {
+        viewerLogin: 'nicknisi',
+        async fetchSnapshot() {
+          attempts += 1;
+          if (attempts === 1) throw new Error('GitHub API 502 Bad Gateway');
+          return bundle.snapshot;
+        },
+        postComment: async () => {
+          throw new Error('unused');
+        },
+        submitReview: async () => {
+          throw new Error('unused');
+        },
+      },
+      reviewEngine: demoEngines.reviewEngine,
+      storyEngine: demoEngines.storyEngine,
+      recapEngine: demoEngines.recapEngine,
+      targetLabel: 'acme/authkit#412',
+      returnToDashboard: true,
+      onLoadingFrame: (lines) => {
+        errFrames.push(stripAnsi(lines.join('\n')));
+      },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const failedFrame = errFrames[errFrames.length - 1] ?? '';
+    assert.match(failedFrame, /Load Failed/);
+    assert.match(failedFrame, /GitHub API 502 Bad Gateway/);
+    assert.match(failedFrame, /Press r to retry/);
+    harness3.sendKey('r');
+    const recoveredSession = await retryPromise;
+    assert.equal(attempts, 2);
+    assert.match(stripAnsi(recoveredSession.getLastFrame().join('\n')), /Overview/);
+    recoveredSession.close();
+    await recoveredSession.done;
+  });
+});

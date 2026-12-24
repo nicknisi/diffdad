@@ -13,6 +13,7 @@
   },
   "exports": {
     ".": "./dist/index.js",
+    "./mcp": "./dist/mcp.js",
     "./pi": "./dist/pi.js",
     "./review-engine": "./dist/review-engine/core.js"
   },

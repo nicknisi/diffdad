@@ -3,40 +3,56 @@ import DadMark from './DadMark.astro';
 import InstallPill from './InstallPill.astro';
 ---
 
-<section class="grid grid-cols-1 md:grid-cols-[1.15fr_1fr] gap-16 items-center py-14 pb-20 md:pt-14 md:pb-20">
-  <div>
-    <div class="font-mono text-[13px] text-muted tracking-[0.04em] mb-[22px] inline-flex items-center gap-[10px]">
-      <span class="bg-ink text-on-ink px-[10px] py-[3px] rounded-full text-[11px] font-semibold tracking-[0.06em] uppercase">v0.6.1</span>
-      <span>// hold my coffee, I'll explain this PR</span>
-    </div>
-    <h1 class="font-serif font-semibold text-[56px] md:text-[76px] leading-[1.0] tracking-[-0.025em] m-0 mb-6 text-balance">
-      Your PRs, told as a <em class="not-italic italic text-accent-2 font-semibold">story</em> — not a wall of diffs.
-    </h1>
-    <p class="text-xl text-ink-2 max-w-[540px] m-0 mb-9 leading-[1.45]">
-      <code class="font-mono bg-card border border-line px-[6px] py-[2px] rounded text-base">dad</code> reads the whole pull request, groups changes by behavior into chapters, and walks you through them with prose, risk levels, and inline comments. Think of it as a code review with a <i>thicker mustache</i>.
-    </p>
-    <div class="flex gap-3 items-center flex-wrap">
-      <InstallPill cmd="brew install nicknisi/formulae/dad" />
-      <a
-        href="#story"
-        class="inline-flex items-center gap-2 px-[18px] py-3 rounded-[10px] font-mono text-sm no-underline text-ink border border-ink hover:bg-ink hover:text-on-ink transition-colors"
-      >
-        See an example →
-      </a>
-    </div>
-  </div>
+<section id="top" class="scroll-mt-20 pt-10 pb-14 md:pt-16 md:pb-24">
+  <div class="wrap">
+    <div class="grid grid-cols-1 lg:grid-cols-[1.25fr_auto] gap-8 lg:gap-12 items-end mb-10 md:mb-12">
+      <div class="min-w-0">
+        <h1 class="font-serif font-semibold text-[44px] sm:text-[58px] lg:text-[72px] leading-[1.01] tracking-[-0.028em] m-0 mb-6 text-balance">
+          Your PRs, told as a <em class="italic text-accent">story</em> and checked twice.
+        </h1>
+        <p class="text-lg md:text-[20px] text-ink-2 max-w-[64ch] m-0 mb-8 leading-[1.5]">
+          <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[0.88em] text-ink">dad</code> is a terminal workbench, configurable PR dashboard, MCP server, and hardened GitHub Action built on pure Node 22+. It pairs risk-ordered PR narratives and verified local session intent with a 3-lens second-look bug verifier and live two-way GitHub reviews.
+        </p>
+        <div class="flex gap-3 items-center flex-wrap">
+          <InstallPill cmd="dad demo" variant="accent" />
+          <InstallPill cmd="dad owner/repo#123" />
+          <a
+            href="#workbench"
+            class="inline-flex items-center gap-2 px-4 py-3 rounded-[10px] font-mono text-sm font-medium no-underline text-ink border border-line bg-card hover:bg-bg-2 transition-colors"
+          >
+            <span>Tour every screen</span>
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14"></path>
+              <path d="m13 6 6 6-6 6"></path>
+            </svg>
+          </a>
+        </div>
+      </div>
 
-  <div class="hero-illo relative flex items-center justify-center">
-    <div class="relative z-[2]">
-      <DadMark size={360} showBadge={false} />
+      <div class="hidden lg:flex flex-col items-center gap-3 pb-1">
+        <DadMark size={164} showBadge={false} />
+        <span class="font-mono text-xs text-muted">Measure twice, merge once.</span>
+      </div>
     </div>
-    <div class="absolute z-[3] bg-card border border-line rounded-2xl px-[14px] py-3 font-serif text-sm leading-[1.35] max-w-[210px] shadow-soft top-[-10px] right-[-56px] rotate-2">
-      <div class="font-mono text-[10px] text-muted uppercase tracking-[0.08em] mb-1">Chapter 1 · low risk</div>
-      Once upon a refactor, <i>CartService</i> learned to forget — quietly, on checkout.
-    </div>
-    <div class="absolute z-[3] bg-card border border-line rounded-2xl px-[14px] py-3 font-serif text-sm leading-[1.35] max-w-[210px] shadow-soft bottom-[-10px] left-[-56px] -rotate-3">
-      <div class="font-mono text-[10px] text-muted uppercase tracking-[0.08em] mb-1">Chapter 3 · ⚠ medium</div>
-      But the cleanup task still fires hourly. We've got duplicate work, kiddo.
-    </div>
+
+    <figure class="m-0">
+      <div class="shot-frame">
+        <img
+          src="/screenshots/overview.webp"
+          alt="Real terminal screenshot of dad reviewing workos/authkit-node#412 in Overview mode, showing pixel-art DadMark header, 2/5 score, risk-ordered semantic chapters, GitHub review thread, and colorized unified diff with multi-line range selection."
+          width="2164"
+          height="1364"
+          fetchpriority="high"
+        />
+      </div>
+      <figcaption class="mt-4 flex flex-wrap items-center justify-between gap-4 text-sm text-muted">
+        <span>
+          Real capture from <code class="font-mono text-ink text-[13px]">dad</code> in a 124x36 truecolor terminal: Overview chapters, verified finding badge, live GitHub thread, and range-selected hunk.
+        </span>
+        <span class="font-mono text-xs tabular">
+          Node 22+ ESM &middot; 1 runtime dep (<code class="text-ink">yaml</code>) &middot; Zero daemon &middot; Zero HTTP server
+        </span>
+      </figcaption>
+    </figure>
   </div>
 </section>

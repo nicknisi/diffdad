@@ -1,0 +1,90 @@
+---
+const configSnippet = `{
+  // ~/.config/dad/config.json (supports // comments)
+  "accent": "dadcore",
+  "backend": "auto",       // pi | claude | codex | api
+  "pollSeconds": 30,
+  "includeDefaults": true, // Needs Review, Assigned, Repo
+
+  // Custom tabs using GitHub PR search syntax
+  "filters": [
+    {
+      "title": "Security PRs",
+      "query": "is:pr is:open label:security org:workos"
+    },
+    {
+      "title": "Ready to Merge",
+      "query": "is:pr is:open review:approved -is:draft"
+    }
+  ]
+}`;
+---
+
+<section id="dashboard" class="scroll-mt-20 py-16 md:py-24">
+  <div class="wrap">
+    <div class="max-w-[68ch] mb-10">
+      <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
+        Run <code class="font-mono text-[0.82em] font-semibold text-accent">dad</code> bare to open your PR dashboard.
+      </h2>
+      <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
+        No background daemon and no browser tab. Bare <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[0.9em]">dad</code> launches a persistent tabbed terminal dashboard powered by GitHub's native search syntax, with zero LLM spend until you press <kbd class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-xs text-ink">Enter</kbd> on a PR.
+      </p>
+    </div>
+
+    <div class="shot-frame mb-10">
+      <img
+        src="/screenshots/dashboard.webp"
+        alt="Real terminal screenshot of the dad PR Dashboard TUI showing built-in Needs Review, Assigned, and This Repo tabs alongside custom Security PRs and Ready to Merge filters, local progress badges, and live PR description preview."
+        width="2164"
+        height="1364"
+        loading="lazy"
+      />
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-[1.05fr_1fr] gap-8 lg:gap-10 items-start">
+      <div class="min-w-0">
+        <h3 class="font-serif text-[26px] font-semibold leading-[1.2] tracking-[-0.015em] m-0 mb-3">
+          Configure custom tabs in <code class="font-mono text-[0.82em]">~/.config/dad/config.json</code>
+        </h3>
+        <p class="text-[15px] text-ink-2 leading-[1.6] m-0 mb-5">
+          Press <kbd class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-xs text-ink">e</kbd> inside the dashboard (or run <code class="font-mono text-[13.5px] text-ink">dad config --edit</code>) to open the JSONC file in <code class="font-mono text-[13.5px] text-ink">$EDITOR</code>. On save, dad hot-reloads your tabs without losing your place.
+        </p>
+
+        <dl class="m-0 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-5 border-t border-line pt-5">
+          <div>
+            <dt class="font-semibold text-[15px] text-ink mb-1">Lazy per-tab fetching</dt>
+            <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+              Only fetches the active tab on demand, caches switches in memory, and surfaces GitHub's Search API <code class="font-mono text-xs">X-RateLimit-Remaining</code> header right in the banner.
+            </dd>
+          </div>
+          <div>
+            <dt class="font-semibold text-[15px] text-ink mb-1">Zero-LLM local progress badges</dt>
+            <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+              Reads <code class="font-mono text-xs">~/.local/state/dad/review-state.json</code> locally to badge rows with reviewed chapters, triaged findings, and staged draft counts before opening a PR.
+            </dd>
+          </div>
+          <div>
+            <dt class="font-semibold text-[15px] text-ink mb-1">Return-to-dashboard loop</dt>
+            <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+              Open any PR with <kbd class="font-mono text-xs bg-card border border-line px-1 py-0.5 rounded">Enter</kbd>, review your current git branch with <kbd class="font-mono text-xs bg-card border border-line px-1 py-0.5 rounded">l</kbd>, jump to any URL with <kbd class="font-mono text-xs bg-card border border-line px-1 py-0.5 rounded">a</kbd>, and press <kbd class="font-mono text-xs bg-card border border-line px-1 py-0.5 rounded">q</kbd> to return cleanly to your cursor.
+            </dd>
+          </div>
+          <div>
+            <dt class="font-semibold text-[15px] text-ink mb-1">Fuzzy filter and offline fallback</dt>
+            <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
+              Hit <kbd class="font-mono text-xs bg-card border border-line px-1 py-0.5 rounded">/</kbd> to filter PRs by title, author, repo, or label. Without a GitHub token, the dashboard degrades cleanly so you can still launch <code class="font-mono text-xs">local</code> or <code class="font-mono text-xs">demo</code>.
+            </dd>
+          </div>
+        </dl>
+      </div>
+
+      <div class="code-panel p-5 md:p-6 overflow-x-auto">
+        <div class="flex items-center justify-between gap-2 pb-3 mb-4 border-b border-white/10 text-xs text-[#93a3bd]">
+          <span>~/.config/dad/config.json</span>
+          <span>JSONC &middot; hot-reloads on save</span>
+        </div>
+        <pre class="m-0 text-[13px] leading-[1.68] text-[#e6ecf5] font-mono"><code>{configSnippet}</code></pre>
+      </div>
+    </div>
+  </div>
+</section>

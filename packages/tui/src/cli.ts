@@ -24,6 +24,7 @@ import {
 } from './ci-publish.ts';
 import { buildDashboardSections, ensureStarterConfig, loadDadConfig, type DashboardSection } from './config.ts';
 import { createDashboardMemory, runDashboard } from './dashboard.ts';
+import { runDadMcpStdio } from './mcp.ts';
 import { parsePrRef, synthesizeUnifiedDiff, type ParsedPrRef } from './diff-parser.ts';
 import {
   HeuristicReviewEngine,
@@ -66,6 +67,7 @@ Usage:
   dad demo [options]                                Launch offline PR demo with simulated live GitHub events
   dad threads --pr <ref> [--comment] [--min-score]  Score open CodeRabbit review threads (zero LLM calls)
   dad post inline --state <file> --base <ref> --pr <ref>  Publish deduplicated inline comments from a saved review state
+  dad mcp [--allow-github-writes]                   Start the stdio MCP server for Claude Code, Codex, Cursor, Pi, and Riker
   dad config [--edit]                               Show or edit ~/.config/dad/config.json dashboard filters and defaults
   dad doctor                                        Check GitHub auth, model backends, config, and XDG paths
   dad logo [options]                                Preview the pixel-art DadMark and reactive terminal icons
@@ -396,6 +398,7 @@ export async function runCli(
         local: { type: 'boolean', default: false },
         quick: { type: 'boolean', default: false },
         'no-tools': { type: 'boolean', default: false },
+        'allow-github-writes': { type: 'boolean', default: false },
         impact: { type: 'string', default: 'signals' },
         state: { type: 'string' },
         context: { type: 'string' },
@@ -733,12 +736,28 @@ export async function runCli(
       accentId: activeAccent,
       demoMode: true,
       returnToDashboard,
+      targetLabel: 'workos/authkit-node#412 (demo)',
+      backendNote: 'offline fixture',
       preloadRecap: false,
     });
     const outcome = await session.done;
     if (!returnToDashboard) runtime.stdout(`${DAD_COPY.tagline}\n`);
     return { code: 0, exitReason: outcome.exitReason };
   };
+
+  // 3d. `dad mcp [--allow-github-writes]` (stdio JSON-RPC 2.0 MCP server)
+  if (subcommand === 'mcp') {
+    return runDadMcpStdio({
+      cwd,
+      env: runtime.env,
+      allowGithubWrites: Boolean(parsed.values['allow-github-writes']),
+      defaultBackend: backendChoice,
+      ...(effectiveModel ? { defaultModel: effectiveModel } : {}),
+      ...(effectiveThinking ? { defaultThinking: effectiveThinking } : {}),
+      defaultNoAi: Boolean(parsed.values['no-ai']),
+      ...(runtime.fetch ? { fetch: runtime.fetch } : {}),
+    });
+  }
 
   // 4. `dad demo`
   if (subcommand === 'demo') {
@@ -751,6 +770,7 @@ export async function runCli(
     livePollMs: number,
     returnToDashboard = false,
     activeAccent: AccentId = accentId,
+    targetMeta?: { readonly label: string; readonly title?: string },
   ): Promise<{ readonly code: number; readonly exitReason: 'back' | 'quit' }> => {
     const priorResult = statePath ? await loadPriorCoreResult(statePath) : undefined;
     let capturedCoreResult: ReviewCoreResult | undefined;
@@ -815,6 +835,9 @@ export async function runCli(
       accentId: activeAccent,
       demoMode: false,
       returnToDashboard,
+      ...(targetMeta?.label ? { targetLabel: targetMeta.label } : {}),
+      ...(targetMeta?.title ? { targetTitle: targetMeta.title } : {}),
+      backendNote: engines.note,
       preloadRecap: false,
       pollIntervalMs: livePollMs,
     });
@@ -834,7 +857,11 @@ export async function runCli(
       ...(typeof parsed.values.base === 'string' ? { base: parsed.values.base } : {}),
       includeWorkingTree: !(asComment || Boolean(statePath)),
     });
-    return (await runTarget(github, new FileStateStore(defaultStatePath(runtime.env)), 0, false)).code;
+    return (
+      await runTarget(github, new FileStateStore(defaultStatePath(runtime.env)), 0, false, accentId, {
+        label: `local branch${typeof parsed.values.base === 'string' ? ` (vs ${parsed.values.base})` : ''}`,
+      })
+    ).code;
   }
 
   // 6. Explicit PR reference: `dad <url | owner/repo#123 | #123 | 123>`
@@ -865,7 +892,11 @@ export async function runCli(
       number: targetPr.number,
       ...(runtime.fetch ? { fetch: runtime.fetch } : {}),
     });
-    return (await runTarget(github, new FileStateStore(defaultStatePath(runtime.env)), pollIntervalMs, false)).code;
+    return (
+      await runTarget(github, new FileStateStore(defaultStatePath(runtime.env)), pollIntervalMs, false, accentId, {
+        label: `${targetPr.owner}/${targetPr.repo}#${targetPr.number}`,
+      })
+    ).code;
   }
 
   // 7. Bare `dad`: non-TTY/plain falls back to demo report; TTY opens the persistent tabbed Dashboard TUI.
@@ -923,7 +954,9 @@ export async function runCli(
         cwd,
         ...(typeof parsed.values.base === 'string' ? { base: parsed.values.base } : {}),
       });
-      res = await runTarget(localAdapter, stateStore, 0, true, activeAccent);
+      res = await runTarget(localAdapter, stateStore, 0, true, activeAccent, {
+        label: `local branch${typeof parsed.values.base === 'string' ? ` (vs ${parsed.values.base})` : ''}`,
+      });
     } else {
       if (!token) {
         runtime.stderr('dad: GitHub token required to open remote PR.\n');
@@ -936,7 +969,10 @@ export async function runCli(
         number: choice.pr.number,
         ...(runtime.fetch ? { fetch: runtime.fetch } : {}),
       });
-      res = await runTarget(ghAdapter, stateStore, pollIntervalMs, true, activeAccent);
+      res = await runTarget(ghAdapter, stateStore, pollIntervalMs, true, activeAccent, {
+        label: `${choice.pr.owner}/${choice.pr.repo}#${choice.pr.number}`,
+        ...(choice.title ? { title: choice.title } : {}),
+      });
     }
 
     if (res.exitReason === 'quit') {

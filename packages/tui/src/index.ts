@@ -13,6 +13,7 @@ export * from './github-sync.ts';
 export * from './hash.ts';
 export * from './local-trace.ts';
 export * from './machine.ts';
+export * from './mcp.ts';
 export * from './pi.ts';
 export * from './pixel-art.ts';
 export * from './plain.ts';

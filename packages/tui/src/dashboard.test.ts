@@ -327,7 +327,8 @@ describe('Persistent tabbed Dashboard TUI', () => {
       // 2nd screen: Demo PR workbench -> press `q` to return to Dashboard
       // 3rd screen: Dashboard again -> press `q` to exit cleanly!
       let screenIndex = 0;
-      const seenScreens: string[] = [];
+      const firstScreens: string[] = [];
+      const lastScreens: string[] = [];
       let stdout = '';
       const code = await runCli([], {
         stdout: (c) => {
@@ -341,26 +342,30 @@ describe('Persistent tabbed Dashboard TUI', () => {
           screenIndex += 1;
           const idx = screenIndex;
           let handler: ((k: string) => void) | null = null;
+          let sentKey = false;
           return {
             color: true,
             truecolor: true,
             ascii: false,
             altScreen: false,
             write(chunk: string) {
-              if (!seenScreens[idx - 1]) seenScreens[idx - 1] = stripAnsi(chunk);
+              const plain = stripAnsi(chunk);
+              if (!firstScreens[idx - 1]) firstScreens[idx - 1] = plain;
+              lastScreens[idx - 1] = plain;
             },
             size: () => ({ cols: 120, rows: 38 }),
             onKey(h) {
               handler = h;
-              // Drive the transition cleanly on the next tick.
+              // Drive the transition once the settled screen registers its key handler.
               setTimeout(() => {
-                if (!handler) return;
+                if (!handler || sentKey) return;
+                sentKey = true;
                 if (idx === 1)
                   handler('D'); // Dashboard -> Demo PR workbench
                 else if (idx === 2)
                   handler('q'); // Demo PR workbench -> Back to Dashboard
                 else if (idx === 3) handler('q'); // Dashboard -> Quit
-              }, 20);
+              }, 30);
               return () => {
                 handler = null;
               };
@@ -370,9 +375,10 @@ describe('Persistent tabbed Dashboard TUI', () => {
       });
       assert.equal(code, 0);
       assert.equal(screenIndex, 3, 'must visit Dashboard -> PR Workbench -> Dashboard before quitting');
-      assert.match(seenScreens[0] ?? '', /PR Dashboard/);
-      assert.match(seenScreens[1] ?? '', /q back · Q quit/);
-      assert.match(seenScreens[2] ?? '', /PR Dashboard/);
+      assert.match(firstScreens[0] ?? '', /PR Dashboard/);
+      assert.match(firstScreens[1] ?? '', /Reading PR/);
+      assert.match(lastScreens[1] ?? '', /q back · Q quit/);
+      assert.match(lastScreens[2] ?? '', /PR Dashboard/);
       assert.match(stdout, /Measure twice, merge once/);
     } finally {
       rmSync(dir, { recursive: true, force: true });

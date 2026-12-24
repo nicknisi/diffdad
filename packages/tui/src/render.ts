@@ -1295,3 +1295,223 @@ export function renderFrame(model: RenderModel): string[] {
 
   return [...headerLines, ...banners, ...paddedBody, rule(cols, s), footer];
 }
+
+const LOADING_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+const LOADING_ASCII_SPINNER = ['|', '/', '-', '\\'] as const;
+
+export interface LoadingStageEntry {
+  readonly stage: string;
+  readonly label: string;
+  readonly state: 'start' | 'done' | 'fail';
+  readonly startedAt: number;
+  readonly endedAt?: number;
+}
+
+export interface LoadingRenderModel {
+  readonly cols: number;
+  readonly rows: number;
+  readonly targetLabel: string;
+  readonly targetTitle?: string;
+  readonly backendNote?: string;
+  readonly startedAt: number;
+  readonly nowMs: number;
+  readonly tick: number;
+  readonly stages: readonly LoadingStageEntry[];
+  readonly error?: string;
+  readonly returnToDashboard?: boolean;
+  readonly style: StyleKit;
+}
+
+function formatElapsedShort(ms: number): string {
+  const safe = Math.max(0, ms);
+  if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`;
+  const secs = Math.floor(safe / 1000);
+  return `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
+}
+
+function renderCometRail(width: number, tick: number, s: StyleKit): string {
+  const len = Math.max(8, width);
+  const pos = (1 - Math.cos(tick * 0.14)) / 2;
+  const center = pos * (len - 1);
+  if (s.ascii || !s.color) {
+    let raw = '';
+    for (let i = 0; i < len; i++) {
+      const d = Math.abs(i - center);
+      raw += d < 1.2 ? '=' : d < 2.6 ? '-' : '.';
+    }
+    return s.color ? s.accentFg(raw) : raw;
+  }
+  if (!s.truecolor) {
+    let out = '';
+    for (let i = 0; i < len; i++) {
+      const d = Math.abs(i - center);
+      out += d < 1.8 ? s.accentBold('━') : s.border('─');
+    }
+    return out;
+  }
+  const [ar, ag, ab] = s.accent.rgb;
+  const peak: readonly [number, number, number] = [255, 246, 230];
+  const base: readonly [number, number, number] = [66, 76, 94];
+  const mix = (
+    a: readonly [number, number, number],
+    b: readonly [number, number, number],
+    t: number,
+  ): readonly [number, number, number] => [
+    Math.round(a[0] + (b[0] - a[0]) * t),
+    Math.round(a[1] + (b[1] - a[1]) * t),
+    Math.round(a[2] + (b[2] - a[2]) * t),
+  ];
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    const d = Math.abs(i - center);
+    if (d < 1.3) {
+      const c = mix(peak, [ar, ag, ab], d / 1.3);
+      out += `\u001b[38;2;${c[0]};${c[1]};${c[2]}m━`;
+    } else if (d < 3.4) {
+      const c = mix([ar, ag, ab], base, (d - 1.3) / 2.1);
+      out += `\u001b[38;2;${c[0]};${c[1]};${c[2]}m${d < 2.4 ? '━' : '╸'}`;
+    } else {
+      out += `\u001b[38;2;${base[0]};${base[1]};${base[2]}m─`;
+    }
+  }
+  return `${out}\u001b[0m`;
+}
+
+/**
+ * Render an immediate, live-animated `dad` loading / progress screen while fetching PR data,
+ * running the multi-lens review engine + second look, and writing narrative chapters.
+ */
+export function renderLoadingFrame(model: LoadingRenderModel): string[] {
+  const { cols, rows, style: s } = model;
+  const isErr = Boolean(model.error);
+  const mood: DadMood = isErr ? 'error' : 'reading';
+  const eyeTick = Math.floor(model.tick / 10);
+  const face = dadFaceInline(mood, s.ascii, eyeTick);
+  const spinnerPool = s.ascii ? LOADING_ASCII_SPINNER : LOADING_SPINNER_FRAMES;
+  const spin = spinnerPool[model.tick % spinnerPool.length] ?? '*';
+  const elapsed = formatElapsedShort(model.nowMs - model.startedAt);
+  const safeTarget = sanitizeOneLine(model.targetLabel);
+  const safeTitle = model.targetTitle ? sanitizeOneLine(model.targetTitle) : '';
+  const safeBackend = model.backendNote ? sanitizeOneLine(model.backendNote) : '';
+  const dadPhrase = DAD_COPY.loadingFrames[Math.floor(model.tick / 35) % DAD_COPY.loadingFrames.length]!;
+
+  // Top bar (compact so centered card has generous breathing room)
+  const topLeft = `${s.accentBold(`${face} dad`)}  ${s.bold(safeTarget)}${safeTitle ? `  ${s.dim(safeTitle)}` : ''}`;
+  const topRight = isErr
+    ? s.err(`✗ load failed · ${elapsed}`)
+    : `${s.accentBold(`${spin} reading...`)}  ${s.dim(elapsed)}`;
+  const headerLines: string[] = [fitStyled(`${topLeft}   ${topRight}`, cols), rule(cols, s)];
+
+  const footerText = isErr
+    ? `r retry · t accent · ${model.returnToDashboard ? 'q/Esc back to dashboard · Q quit' : 'q/Esc quit'}`
+    : `t accent (${s.accent.name}) · ${model.returnToDashboard ? 'q/Esc cancel (back to dashboard) · Q quit' : 'q/Esc cancel'}`;
+  const footer = fitStyled(s.dim(footerText), cols);
+
+  const bodyHeight = Math.max(6, rows - headerLines.length - 2);
+  const cardW = Math.max(40, Math.min(cols - 4, 94));
+  const innerW = Math.max(24, cardW - 4);
+  const useHeroArt = s.color && !s.ascii && cols >= 82 && bodyHeight >= 16;
+  const useHeaderArt = !useHeroArt && s.color && !s.ascii && cols >= 62 && bodyHeight >= 11;
+
+  const contentLines: string[] = [];
+
+  if (useHeroArt || useHeaderArt) {
+    const art = renderDadPixelArt({
+      mood,
+      size: useHeroArt ? 'hero' : 'header',
+      color: s.color,
+      truecolor: s.truecolor,
+      ascii: s.ascii,
+      accent: s.accent,
+      tick: eyeTick,
+    });
+    const artW = useHeroArt ? 22 : 16;
+    const textW = Math.max(20, innerW - artW - 3);
+    const rightCol: string[] = [
+      '',
+      isErr
+        ? s.err(s.bold(`Could not load ${safeTarget}`))
+        : `${s.accentBold(spin)} ${s.bold(`Reviewing ${safeTarget}`)}  ${s.dim(elapsed)}`,
+      ...(safeTitle ? [s.dim(safeTitle)] : []),
+      ...(safeBackend ? [s.dim(`Engine: ${safeBackend}`)] : []),
+      '',
+      isErr ? s.warn('Press r to retry, or q to go back.') : s.dim(dadPhrase),
+      '',
+      ...(isErr ? [] : [renderCometRail(Math.min(textW, 44), model.tick, s)]),
+    ];
+    const rowCount = Math.max(art.length, rightCol.length);
+    const emptyArt = ' '.repeat(artW);
+    for (let i = 0; i < rowCount; i++) {
+      const left = art[i] ?? emptyArt;
+      const right = rightCol[i] ? fitStyled(rightCol[i]!, textW) : '';
+      contentLines.push(right ? `${left}   ${right}` : left);
+    }
+  } else {
+    contentLines.push(
+      isErr
+        ? s.err(s.bold(`${face} Could not load ${safeTarget}`))
+        : `${s.accentBold(`${face} ${spin}`)} ${s.bold(`Reviewing ${safeTarget}`)}  ${s.dim(elapsed)}`,
+    );
+    if (safeTitle) contentLines.push(s.dim(safeTitle));
+    if (safeBackend) contentLines.push(s.dim(`Engine: ${safeBackend}`));
+    contentLines.push(isErr ? s.warn('Press r to retry, or q to go back.') : s.dim(dadPhrase));
+    if (!isErr) contentLines.push(renderCometRail(Math.min(innerW, 44), model.tick, s));
+  }
+
+  contentLines.push('');
+
+  if (model.stages.length === 0) {
+    contentLines.push(`  ${s.accentBold(spin)} ${s.dim('preparing pull request and review pipeline...')}`);
+  } else {
+    const maxStages = Math.max(3, bodyHeight - contentLines.length - (isErr ? 5 : 3));
+    for (const entry of model.stages.slice(-maxStages)) {
+      const dur = formatElapsedShort((entry.endedAt ?? model.nowMs) - entry.startedAt);
+      const icon =
+        entry.state === 'done'
+          ? s.ok(s.ascii ? '+' : '✓')
+          : entry.state === 'fail'
+            ? s.err(s.ascii ? 'x' : '✗')
+            : s.accentBold(spin);
+      const label = sanitizeOneLine(entry.label);
+      const styledLabel =
+        entry.state === 'start' ? s.bold(label) : entry.state === 'fail' ? s.err(label) : s.dim(label);
+      contentLines.push(fitStyled(`  ${icon} ${styledLabel}  ${s.dim(dur)}`, innerW));
+    }
+  }
+
+  if (model.error) {
+    contentLines.push('');
+    for (const errLine of wrapPlain(sanitizeOneLine(model.error), Math.max(20, innerW - 2)).slice(0, 3)) {
+      contentLines.push(`  ${s.err(errLine)}`);
+    }
+  }
+
+  const hBar = s.ascii ? '-' : '─';
+  const vBar = s.ascii ? '|' : '│';
+  const tl = s.ascii ? '+' : '╭';
+  const tr = s.ascii ? '+' : '╮';
+  const bl = s.ascii ? '+' : '╰';
+  const br = s.ascii ? '+' : '╯';
+  const cardTitle = isErr ? ' Load Failed ' : ' Reading PR ';
+  const rightTag = ` ${elapsed} `;
+  const topLeftSeg = `${hBar}${cardTitle}`;
+  const topRightSeg = `${rightTag}${hBar}`;
+  const midDash = Math.max(1, cardW - 2 - topLeftSeg.length - topRightSeg.length);
+
+  const cardLines: string[] = [
+    `${s.accentFg(`${tl}${hBar}`)}${s.accentBold(cardTitle)}${s.accentFg(hBar.repeat(midDash))}${s.dim(rightTag)}${s.accentFg(`${hBar}${tr}`)}`,
+    ...contentLines
+      .slice(0, Math.max(3, bodyHeight - 2))
+      .map((line) => `${s.accentFg(vBar)} ${fitStyled(line, innerW)} ${s.accentFg(vBar)}`),
+    s.accentFg(`${bl}${hBar.repeat(Math.max(0, cardW - 2))}${br}`),
+  ];
+
+  const topPad = Math.max(0, Math.floor((bodyHeight - cardLines.length) / 2));
+  const leftPad = ' '.repeat(Math.max(0, Math.floor((cols - cardW) / 2)));
+  const body: string[] = [];
+  for (let i = 0; i < topPad; i++) body.push('');
+  for (const row of cardLines) body.push(fitStyled(`${leftPad}${row}`, cols));
+  while (body.length < bodyHeight) body.push('');
+
+  return [...headerLines, ...body.slice(0, bodyHeight), rule(cols, s), footer];
+}

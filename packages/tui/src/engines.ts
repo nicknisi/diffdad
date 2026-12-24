@@ -1,6 +1,12 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { GitHubSyncAdapter, RecapEngineAdapter, ReviewEngineAdapter, StoryEngineAdapter } from './adapters.ts';
+import type {
+  GitHubSyncAdapter,
+  ProgressEvent,
+  RecapEngineAdapter,
+  ReviewEngineAdapter,
+  StoryEngineAdapter,
+} from './adapters.ts';
 import { extractJsonObject, type BackendChoice, type ModelHost } from './backends.ts';
 import type { ReviewDiskCache } from './cache.ts';
 import { synthesizeUnifiedDiff } from './diff-parser.ts';
@@ -123,7 +129,8 @@ export class HeuristicReviewEngine implements ReviewEngineAdapter {
     this.#onCoreResult = options.onCoreResult;
   }
 
-  async runReview(snapshot: PrSnapshot): Promise<ReviewResult> {
+  async runReview(snapshot: PrSnapshot, onProgress?: (event: ProgressEvent) => void): Promise<ReviewResult> {
+    onProgress?.({ stage: 'review', label: 'computing deterministic diff impact signals', state: 'start' });
     const impact = computeImpactSignals(snapshot);
     const coreResult: ReviewCoreResult = {
       version: 1,
@@ -144,6 +151,11 @@ export class HeuristicReviewEngine implements ReviewEngineAdapter {
       usage: { ms: 0, runs: 0, tokens: 0, usd: 0 },
     };
     this.#onCoreResult?.(coreResult);
+    onProgress?.({
+      stage: 'review',
+      label: `deterministic signals ready (impact ${impact.level}/5 ${impact.band})`,
+      state: 'done',
+    });
     return {
       head: snapshot.pr.headSha,
       score: 5,
@@ -225,7 +237,11 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
     );
   }
 
-  async runReview(snapshot: PrSnapshot): Promise<ReviewResult> {
+  async runReview(snapshot: PrSnapshot, onProgress?: (event: ProgressEvent) => void): Promise<ReviewResult> {
+    const emitProgress = (event: ReviewProgressEvent): void => {
+      this.#options.onProgress?.(event);
+      onProgress?.(event);
+    };
     const fallbackImpact = computeImpactSignals(snapshot);
     const rawDiff = snapshot.rawDiff ?? synthesizeUnifiedDiff(snapshot.files);
     if (!rawDiff.trim()) {
@@ -248,6 +264,7 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
         usage: { ms: 0, runs: 0, tokens: 0, usd: 0 },
       };
       this.#options.onCoreResult?.(emptyCore);
+      emitProgress({ stage: 'review', label: 'empty diff (5/5)', state: 'done' });
       return {
         head: snapshot.pr.headSha,
         score: 5,
@@ -262,9 +279,15 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
     const localToolsOk = await this.#canUseLocalRepoTools(snapshot, cwd);
     const tools: readonly ReviewTool[] = localToolsOk ? ['read', 'grep', 'find'] : [];
 
+    emitProgress({
+      stage: 'rules',
+      label: `loading repo rules and reviewing ${snapshot.files.length} file${snapshot.files.length === 1 ? '' : 's'} (${this.#options.quick ? 'quick' : '3 lenses + second look'})`,
+      state: 'start',
+    });
+
     const host: ReviewCoreHost = this.#options.reviewHost ?? {
       tools,
-      ...(this.#options.onProgress ? { progress: this.#options.onProgress } : {}),
+      progress: emitProgress,
       readBase: async (path: string): Promise<string | undefined> => {
         if (snapshot.source === 'local' || localToolsOk) {
           const local = await readLocalGitBaseFile(cwd, snapshot.pr.base, path);
@@ -308,6 +331,11 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
       },
       host,
     );
+    emitProgress({
+      stage: 'rules',
+      label: `reviewed ${result.coverage.reviewed}/${result.coverage.files} file${result.coverage.files === 1 ? '' : 's'} · score ${result.score}/5 (${result.findings.length} finding${result.findings.length === 1 ? '' : 's'})`,
+      state: 'done',
+    });
     this.#priorByPr.set(prKey, result);
     this.#options.onCoreResult?.(result);
 
@@ -423,8 +451,18 @@ export function buildHeuristicStory(snapshot: PrSnapshot, review: ReviewResult):
 }
 
 export class HeuristicStoryEngine implements StoryEngineAdapter {
-  async generateStory(snapshot: PrSnapshot, review: ReviewResult): Promise<StoryDocument> {
-    return buildHeuristicStory(snapshot, review);
+  async generateStory(
+    snapshot: PrSnapshot,
+    review: ReviewResult,
+    onProgress?: (event: ProgressEvent) => void,
+  ): Promise<StoryDocument> {
+    const story = buildHeuristicStory(snapshot, review);
+    onProgress?.({
+      stage: 'story',
+      label: `organized ${story.chapters.length} chapter${story.chapters.length === 1 ? '' : 's'} (deterministic)`,
+      state: 'done',
+    });
+    return story;
   }
 }
 
@@ -442,8 +480,17 @@ export class LiveStoryEngine implements StoryEngineAdapter {
     this.#cwd = options.cwd ?? process.cwd();
   }
 
-  async generateStory(snapshot: PrSnapshot, review: ReviewResult): Promise<StoryDocument> {
+  async generateStory(
+    snapshot: PrSnapshot,
+    review: ReviewResult,
+    onProgress?: (event: ProgressEvent) => void,
+  ): Promise<StoryDocument> {
     if (snapshot.files.length === 0) return buildHeuristicStory(snapshot, review);
+    onProgress?.({
+      stage: 'story',
+      label: `writing narrative chapters across ${snapshot.files.length} file${snapshot.files.length === 1 ? '' : 's'}`,
+      state: 'start',
+    });
 
     const hunkCatalog = snapshot.files.map((f) => ({
       file: f.file,
@@ -491,7 +538,13 @@ export class LiveStoryEngine implements StoryEngineAdapter {
       }>(reply.text);
 
       if (!parsed || !Array.isArray(parsed.chapters) || parsed.chapters.length === 0) {
-        return buildHeuristicStory(snapshot, review);
+        const fb = buildHeuristicStory(snapshot, review);
+        onProgress?.({
+          stage: 'story',
+          label: `used deterministic chapters (${fb.chapters.length})`,
+          state: 'done',
+        });
+        return fb;
       }
 
       const fileMap = new Map(snapshot.files.map((f) => [normalizePath(f.file), f]));
@@ -524,12 +577,25 @@ export class LiveStoryEngine implements StoryEngineAdapter {
         });
       });
 
-      if (chapters.length === 0) return buildHeuristicStory(snapshot, review);
+      if (chapters.length === 0) {
+        const fb = buildHeuristicStory(snapshot, review);
+        onProgress?.({
+          stage: 'story',
+          label: `used deterministic chapters (${fb.chapters.length})`,
+          state: 'done',
+        });
+        return fb;
+      }
       const verdict: Verdict =
         parsed.verdict === 'safe' || parsed.verdict === 'caution' || parsed.verdict === 'risky'
           ? parsed.verdict
           : verdictFromReview(review);
 
+      onProgress?.({
+        stage: 'story',
+        label: `wrote ${chapters.length} narrative chapter${chapters.length === 1 ? '' : 's'}`,
+        state: 'done',
+      });
       return {
         prTitle: snapshot.pr.title,
         tldr: parsed.tldr?.trim() || `${snapshot.pr.title} (score ${review.score}/5).`,
@@ -539,7 +605,13 @@ export class LiveStoryEngine implements StoryEngineAdapter {
         droppedRefs: [],
       };
     } catch {
-      return buildHeuristicStory(snapshot, review);
+      const fb = buildHeuristicStory(snapshot, review);
+      onProgress?.({
+        stage: 'story',
+        label: `story model unavailable; organized ${fb.chapters.length} deterministic chapters`,
+        state: 'fail',
+      });
+      return fb;
     }
   }
 }
@@ -710,19 +782,33 @@ export function withDiskCache(options: {
   const { cache, modelKey, reviewEngine, storyEngine, recapEngine } = options;
   return {
     reviewEngine: {
-      async runReview(snapshot) {
+      async runReview(snapshot, onProgress) {
         const hit = await cache.get<ReviewResult>(snapshot, 'review', modelKey);
-        if (hit) return hit;
-        const fresh = await reviewEngine.runReview(snapshot);
+        if (hit) {
+          onProgress?.({
+            stage: 'review',
+            label: `loaded cached review (${hit.score}/5, ${hit.findings.length} finding${hit.findings.length === 1 ? '' : 's'})`,
+            state: 'done',
+          });
+          return hit;
+        }
+        const fresh = await reviewEngine.runReview(snapshot, onProgress);
         await cache.set(snapshot, 'review', modelKey, fresh).catch(() => {});
         return fresh;
       },
     },
     storyEngine: {
-      async generateStory(snapshot, review) {
+      async generateStory(snapshot, review, onProgress) {
         const hit = await cache.get<StoryDocument>(snapshot, 'story', modelKey);
-        if (hit) return hit;
-        const fresh = await storyEngine.generateStory(snapshot, review);
+        if (hit) {
+          onProgress?.({
+            stage: 'story',
+            label: `loaded cached story (${hit.chapters.length} chapter${hit.chapters.length === 1 ? '' : 's'})`,
+            state: 'done',
+          });
+          return hit;
+        }
+        const fresh = await storyEngine.generateStory(snapshot, review, onProgress);
         await cache.set(snapshot, 'story', modelKey, fresh).catch(() => {});
         return fresh;
       },

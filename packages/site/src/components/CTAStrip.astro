@@ -3,30 +3,35 @@ import DadMark from './DadMark.astro';
 import InstallPill from './InstallPill.astro';
 ---
 
-<div class="wrap">
-  <div class="my-10 mb-20 bg-ink rounded-[22px] px-14 py-12 text-on-ink grid grid-cols-1 md:grid-cols-[1.4fr_1fr] gap-10 items-center relative overflow-hidden">
-    <div>
-      <h3 class="font-serif text-[40px] leading-[1.1] font-semibold m-0 mb-3 tracking-[-0.02em]">
-        Try it on your <em class="text-accent italic">next</em> PR.
-      </h3>
-      <p class="text-on-ink opacity-80 m-0 mb-[22px] text-base max-w-[480px]">
-        One brew install, your existing Claude subscription, and a fresh pot of coffee. Dad'll take
-        it from here.
-      </p>
-      <div class="flex gap-3 flex-wrap">
-        <InstallPill cmd="brew install nicknisi/formulae/dad" variant="accent" />
-        <a
-          href="https://github.com/nicknisi/diffdad"
-          target="_blank"
-          rel="noreferrer"
-          class="inline-flex items-center gap-2 px-[18px] py-3 rounded-[10px] font-mono text-sm no-underline text-on-ink border border-on-ink hover:bg-on-ink hover:text-ink transition-colors"
-        >
-          View on GitHub →
-        </a>
+<section class="py-14 md:py-20">
+  <div class="wrap">
+    <div class="bg-ink rounded-[22px] px-7 py-10 md:px-14 md:py-12 text-on-ink grid grid-cols-1 md:grid-cols-[1.4fr_auto] gap-8 items-center">
+      <div>
+        <h2 class="font-serif text-[34px] md:text-[42px] leading-[1.08] font-semibold m-0 mb-3 tracking-[-0.022em] text-balance">
+          Take it for a lap offline first.
+        </h2>
+        <p class="m-0 mb-7 text-base md:text-[17px] opacity-85 max-w-[52ch] leading-[1.55]">
+          <code class="font-mono bg-white/12 px-1.5 py-0.5 rounded text-[0.9em]">dad demo</code> boots the complete workbench with realistic PR fixtures, simulated live reply conflicts, head push re-anchoring, and zero GitHub token or API key required.
+        </p>
+        <div class="flex gap-3 flex-wrap items-center">
+          <InstallPill cmd="dad demo" variant="accent" />
+          <a
+            href="https://github.com/nicknisi/diffdad"
+            target="_blank"
+            rel="noreferrer"
+            class="inline-flex items-center gap-2 px-4 py-3 rounded-[10px] font-mono text-sm font-medium no-underline text-on-ink border border-current/40 hover:bg-on-ink hover:text-ink transition-colors"
+          >
+            <span>Read source on GitHub</span>
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M7 17 17 7"></path>
+              <path d="M7 7h10v10"></path>
+            </svg>
+          </a>
+        </div>
+      </div>
+      <div class="flex justify-center md:justify-end">
+        <DadMark size={188} showWink={true} showBadge={false} />
       </div>
     </div>
-    <div class="flex justify-center">
-      <DadMark size={220} showWink={true} showBadge={false} />
-    </div>
   </div>
-</div>
+</section>

@@ -87,14 +87,28 @@ export function defaultCacheDir(env: Readonly<Record<string, string | undefined>
   return join(base, 'dad');
 }
 
-/** Pluggable verified-findings review engine (e.g. `@nicknisi/secondlook` host-free core). */
+/** Real-time stage progress event emitted while fetching, reviewing, verifying, or writing story chapters. */
+export interface ProgressEvent {
+  /** Stage key, e.g. `github`, `review`, `verify`, `impact`, `story`. */
+  readonly stage: string;
+  /** Short human label while running, or summary when done/failed. */
+  readonly label: string;
+  /** `start` begins or updates a stage; `done` finishes it; `fail` marks it failed. */
+  readonly state: 'start' | 'done' | 'fail';
+}
+
+/** Pluggable verified-findings review engine (e.g. absorbed Greptile-grade review core). */
 export interface ReviewEngineAdapter {
-  runReview(snapshot: PrSnapshot): Promise<ReviewResult>;
+  runReview(snapshot: PrSnapshot, onProgress?: (event: ProgressEvent) => void): Promise<ReviewResult>;
 }
 
 /** Pluggable PR comprehension / narrative planner-writer engine. */
 export interface StoryEngineAdapter {
-  generateStory(snapshot: PrSnapshot, review: ReviewResult): Promise<StoryDocument>;
+  generateStory(
+    snapshot: PrSnapshot,
+    review: ReviewResult,
+    onProgress?: (event: ProgressEvent) => void,
+  ): Promise<StoryDocument>;
 }
 
 /** Pluggable on-demand Recap + verified local session intent engine. */

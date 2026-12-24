@@ -6,11 +6,12 @@ import type {
   GitHubSyncAdapter,
   InboundSyncEvent,
   LocalStateStore,
+  ProgressEvent,
   RecapEngineAdapter,
   ReviewEngineAdapter,
   StoryEngineAdapter,
 } from './adapters.ts';
-import { FakeGitHubSyncAdapter, MemoryStateStore } from './adapters.ts';
+import { EMPTY_LOCAL_STATE, FakeGitHubSyncAdapter, MemoryStateStore } from './adapters.ts';
 import { createStyleKit, DAD_COPY, nextAccentId } from './brand.ts';
 import {
   buildDemoChecksWithFailure,
@@ -40,6 +41,8 @@ import {
   filteredFindings,
   openFindingMarkers,
   renderFrame,
+  renderLoadingFrame,
+  type LoadingStageEntry,
   type RenderModel,
 } from './render.ts';
 import { buildInlineThreads, deriveReviewRound } from './review-round.ts';
@@ -70,6 +73,9 @@ const SHOW_CURSOR = '\u001b[?25h';
 const SYNC_START = '\u001b[?2026h';
 const SYNC_END = '\u001b[?2026l';
 const HOME_CLEAR = '\u001b[H\u001b[2J';
+const OSC_PROGRESS_INDETERMINATE = '\u001b]9;4;3;0\u0007';
+const OSC_PROGRESS_CLEAR = '\u001b]9;4;0;0\u0007';
+const LOADING_TICK_MS = 65;
 
 export interface TuiIO {
   write(chunk: string): void;
@@ -100,12 +106,20 @@ export interface RunDadTuiOptions {
   readonly demoMode?: boolean;
   /** When true, pressing `q` returns to the dashboard (`exitReason: 'back'`) and `Q` quits completely. */
   readonly returnToDashboard?: boolean;
+  /** Optional label shown immediately on the loading screen before PR metadata arrives (e.g. `owner/repo#42`). */
+  readonly targetLabel?: string;
+  /** Optional PR title shown immediately on the loading screen (e.g. when opened from the Dashboard). */
+  readonly targetTitle?: string;
+  /** Optional backend summary shown on the loading screen (e.g. `pi (claude-sonnet-4-6)`). */
+  readonly backendNote?: string;
   /** Preload Recap instead of waiting for tab entry (default false: generated on demand). */
   readonly preloadRecap?: boolean;
   /** Optional periodic polling interval in ms (disabled when 0 or omitted). */
   readonly pollIntervalMs?: number;
   /** Optional hook receiving every rendered frame (lines) for deterministic test inspection. */
   readonly onFrame?: (lines: readonly string[], model: RenderModel) => void;
+  /** Optional hook receiving every rendered loading screen frame for deterministic testing. */
+  readonly onLoadingFrame?: (lines: readonly string[]) => void;
   /** Optional custom `$EDITOR` runner (defaults to spawning `$VISUAL` / `$EDITOR` / `vi`). */
   readonly openEditor?: (initialText: string, headerComment: string) => Promise<string | null>;
 }
@@ -172,28 +186,368 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     initialTab = 'overview',
     demoMode = false,
     returnToDashboard = false,
+    targetLabel: initialTargetLabel,
+    targetTitle: initialTargetTitle,
+    backendNote,
     preloadRecap = false,
     pollIntervalMs = 0,
     onFrame,
+    onLoadingFrame,
     openEditor,
   } = options;
 
   let accentId: AccentId = options.accentId ?? 'dadcore';
-  let snapshot = await github.fetchSnapshot();
-  const prKey = `${snapshot.pr.owner}/${snapshot.pr.repo}#${snapshot.pr.number}`;
-  let localState: LocalReviewState = await stateStore.load(prKey);
-  let review: ReviewResult = await reviewEngine.runReview(snapshot);
-  let story: StoryDocument = await storyEngine.generateStory(snapshot, review);
-  const initialNarratedSha = story.narratedSha;
-  let lastNarratedSha: string | null = initialNarratedSha;
+  const useAltScreen = io.altScreen ?? io.color;
+  const now = io.now ?? (() => Date.now());
+  const schedule = io.setInterval ?? ((fn: () => void, ms: number) => globalThis.setInterval(fn, ms));
+  const unschedule =
+    io.clearInterval ?? ((id: ReturnType<typeof globalThis.setInterval>) => globalThis.clearInterval(id));
 
+  // Enter alt-screen and paint an animated loading screen IMMEDIATELY before any network/LLM awaits.
+  if (useAltScreen) {
+    io.write(`${ALT_ENTER}${HIDE_CURSOR}${OSC_PROGRESS_INDETERMINATE}`);
+  }
+
+  let loadingTargetLabel = initialTargetLabel ?? (demoMode ? 'demo PR' : 'pull request');
+  let loadingTargetTitle = initialTargetTitle;
+  let loadStartedAt = now();
+  let loadTick = 0;
+  let loadStages: LoadingStageEntry[] = [];
+  let loadError: string | undefined;
+  let lastLoadingFrame: readonly string[] = [];
+  let loadCancelled = false;
+  let cancelExitReason: 'back' | 'quit' = returnToDashboard ? 'back' : 'quit';
+  let loadTimer: ReturnType<typeof globalThis.setInterval> | undefined;
+  let resolveCancel!: () => void;
+  const cancelPromise = new Promise<'cancelled'>((resolve) => {
+    resolveCancel = () => resolve('cancelled');
+  });
+  let resolveRetryOrCancel: ((action: 'retry' | 'cancel') => void) | null = null;
+
+  const stopLoadTimer = (): void => {
+    if (loadTimer !== undefined) {
+      unschedule(loadTimer);
+      loadTimer = undefined;
+    }
+  };
+
+  const renderLoading = (): void => {
+    if (loadCancelled) return;
+    const { cols, rows } = io.size();
+    const lines = renderLoadingFrame({
+      cols: Math.max(40, cols),
+      rows: Math.max(12, rows),
+      targetLabel: loadingTargetLabel,
+      ...(loadingTargetTitle ? { targetTitle: loadingTargetTitle } : {}),
+      ...(backendNote ? { backendNote } : {}),
+      startedAt: loadStartedAt,
+      nowMs: now(),
+      tick: loadTick,
+      stages: loadStages,
+      ...(loadError ? { error: loadError } : {}),
+      returnToDashboard,
+      style: createStyleKit({
+        color: io.color,
+        truecolor: io.truecolor,
+        ascii: io.ascii ?? false,
+        accentId,
+      }),
+    });
+    lastLoadingFrame = lines;
+    onLoadingFrame?.(lines);
+    const body = lines.join('\n');
+    if (useAltScreen) {
+      io.write(`${SYNC_START}${HOME_CLEAR}${body}${SYNC_END}`);
+    } else {
+      io.write(`${body}\n`);
+    }
+  };
+
+  const pushProgress = (event: ProgressEvent): void => {
+    if (loadCancelled) return;
+    const at = now();
+    const existingIdx = loadStages.findIndex((s) => s.stage === event.stage && s.state === 'start');
+    if (existingIdx >= 0) {
+      const prev = loadStages[existingIdx]!;
+      loadStages = [
+        ...loadStages.slice(0, existingIdx),
+        {
+          stage: event.stage,
+          label: event.label,
+          state: event.state,
+          startedAt: prev.startedAt,
+          ...(event.state !== 'start' ? { endedAt: at } : {}),
+        },
+        ...loadStages.slice(existingIdx + 1),
+      ];
+    } else {
+      loadStages = [
+        ...loadStages,
+        {
+          stage: event.stage,
+          label: event.label,
+          state: event.state,
+          startedAt: at,
+          ...(event.state !== 'start' ? { endedAt: at } : {}),
+        },
+      ];
+    }
+    renderLoading();
+  };
+
+  const triggerCancel = (reason: 'back' | 'quit'): void => {
+    if (loadCancelled) return;
+    loadCancelled = true;
+    cancelExitReason = reason;
+    stopLoadTimer();
+    resolveCancel();
+    if (resolveRetryOrCancel) {
+      const fn = resolveRetryOrCancel;
+      resolveRetryOrCancel = null;
+      fn('cancel');
+    }
+  };
+
+  const startLoadTimer = (): void => {
+    stopLoadTimer();
+    loadTimer = schedule(() => {
+      if (loadCancelled || loadError) return;
+      loadTick += 1;
+      renderLoading();
+    }, LOADING_TICK_MS);
+    (loadTimer as unknown as { unref?: () => void })?.unref?.();
+  };
+
+  const unsubLoadKey = io.onKey((key) => {
+    if (key === '\u0003' || key === 'Q') {
+      triggerCancel('quit');
+      return;
+    }
+    if (key === 'q' || key === '\u001b') {
+      triggerCancel(returnToDashboard ? 'back' : 'quit');
+      return;
+    }
+    if (key === 't') {
+      accentId = nextAccentId(accentId);
+      renderLoading();
+      return;
+    }
+    if ((key === 'r' || key === '\r' || key === '\n') && loadError && resolveRetryOrCancel) {
+      const fn = resolveRetryOrCancel;
+      resolveRetryOrCancel = null;
+      fn('retry');
+    }
+  });
+  const unsubLoadResize = io.onResize?.(() => renderLoading());
+
+  const raceCancel = async <T>(promise: Promise<T>): Promise<T | null> => {
+    // Prevent unhandled rejection if user cancels while background fetch/LLM work is still running.
+    promise.catch(() => {});
+    const winner = await Promise.race([
+      promise.then((value) => ({ cancelled: false as const, value })),
+      cancelPromise.then(() => ({ cancelled: true as const })),
+    ]);
+    return winner.cancelled ? null : winner.value;
+  };
+
+  let snapshot!: PrSnapshot;
+  let prKey = '';
+  let localState: LocalReviewState = EMPTY_LOCAL_STATE;
+  let review!: ReviewResult;
+  let story!: StoryDocument;
   let recap: RecapDocument | null = null;
   let traces: readonly TraceSessionSummary[] = [];
-  if (preloadRecap) {
-    const generated = await recapEngine.generateRecap(snapshot);
-    recap = generated.recap;
-    traces = generated.traces;
+
+  const cleanupLoading = (exitAltScreen: boolean): void => {
+    stopLoadTimer();
+    unsubLoadKey();
+    unsubLoadResize?.();
+    if (useAltScreen) {
+      io.write(exitAltScreen ? `${OSC_PROGRESS_CLEAR}${SHOW_CURSOR}${ALT_EXIT}` : OSC_PROGRESS_CLEAR);
+    }
+  };
+
+  while (!loadCancelled) {
+    loadStartedAt = now();
+    loadTick = 0;
+    loadStages = [];
+    loadError = undefined;
+    if (useAltScreen) io.write(OSC_PROGRESS_INDETERMINATE);
+    startLoadTimer();
+    pushProgress({
+      stage: 'github',
+      label: `fetching ${loadingTargetLabel} metadata, diff, and threads`,
+      state: 'start',
+    });
+
+    try {
+      const fetched = await raceCancel(github.fetchSnapshot());
+      if (loadCancelled || !fetched) break;
+      snapshot = fetched;
+      prKey = `${snapshot.pr.owner}/${snapshot.pr.repo}#${snapshot.pr.number}`;
+      loadingTargetLabel = prKey;
+      loadingTargetTitle = snapshot.pr.title;
+      pushProgress({
+        stage: 'github',
+        label: `fetched ${prKey} (${snapshot.files.length} file${snapshot.files.length === 1 ? '' : 's'}, +${snapshot.pr.additions}/-${snapshot.pr.deletions})`,
+        state: 'done',
+      });
+
+      const loadedLocal = await raceCancel(stateStore.load(prKey));
+      if (loadCancelled || !loadedLocal) break;
+      localState = loadedLocal;
+
+      pushProgress({ stage: 'review', label: 'running verified review engine', state: 'start' });
+      const rev = await raceCancel(reviewEngine.runReview(snapshot, pushProgress));
+      if (loadCancelled || !rev) break;
+      review = rev;
+      if (loadStages.some((st) => st.stage === 'review' && st.state === 'start')) {
+        pushProgress({
+          stage: 'review',
+          label: `review complete · score ${review.score}/5 (${review.findings.length} finding${review.findings.length === 1 ? '' : 's'})`,
+          state: 'done',
+        });
+      }
+
+      pushProgress({ stage: 'story', label: 'writing PR overview and narrative chapters', state: 'start' });
+      const st = await raceCancel(storyEngine.generateStory(snapshot, review, pushProgress));
+      if (loadCancelled || !st) break;
+      story = st;
+      if (loadStages.some((entry) => entry.stage === 'story' && entry.state === 'start')) {
+        pushProgress({
+          stage: 'story',
+          label: `organized ${story.chapters.length} chapter${story.chapters.length === 1 ? '' : 's'}`,
+          state: 'done',
+        });
+      }
+
+      if (preloadRecap) {
+        pushProgress({ stage: 'recap', label: 'building PR recap and checking local traces', state: 'start' });
+        const generated = await raceCancel(recapEngine.generateRecap(snapshot));
+        if (loadCancelled || !generated) break;
+        recap = generated.recap;
+        traces = generated.traces;
+        pushProgress({ stage: 'recap', label: 'recap ready', state: 'done' });
+      }
+      break;
+    } catch (err) {
+      if (loadCancelled) break;
+      stopLoadTimer();
+      if (useAltScreen) io.write(OSC_PROGRESS_CLEAR);
+      const msg = err instanceof Error ? err.message : String(err);
+      const activeStage = [...loadStages].reverse().find((s) => s.state === 'start');
+      if (activeStage) {
+        pushProgress({ stage: activeStage.stage, label: `${activeStage.stage} failed: ${msg}`, state: 'fail' });
+      }
+      loadError = msg;
+      renderLoading();
+      const decision = await new Promise<'retry' | 'cancel'>((resolve) => {
+        if (loadCancelled) {
+          resolve('cancel');
+          return;
+        }
+        resolveRetryOrCancel = resolve;
+      });
+      if (decision === 'cancel' || loadCancelled) {
+        loadCancelled = true;
+        break;
+      }
+    }
   }
+
+  if (loadCancelled) {
+    cleanupLoading(true);
+    const emptySnapshot: PrSnapshot = snapshot ?? {
+      source: 'github',
+      pr: {
+        owner: '',
+        repo: '',
+        number: 0,
+        title: loadingTargetTitle ?? '',
+        body: '',
+        author: '',
+        base: 'main',
+        branch: '',
+        headSha: '',
+        url: '',
+        state: 'open',
+        draft: false,
+        additions: 0,
+        deletions: 0,
+        changedFiles: 0,
+      },
+      files: [],
+      comments: [],
+      reviews: [],
+      checks: [],
+      commits: [],
+      resolutionByCommentId: {},
+      fetchedAt: new Date(now()).toISOString(),
+    };
+    const emptyStory: StoryDocument = story ?? {
+      prTitle: emptySnapshot.pr.title,
+      tldr: '',
+      verdict: 'caution',
+      chapters: [],
+      narratedSha: '',
+      droppedRefs: [],
+    };
+    const emptyRound: ReviewRound = { state: 'awaiting-review', unresolvedThreads: 0, carriedOverThreads: 0 };
+    const cancelledSync: SyncStatus = { state: 'synced', lastSyncedAt: new Date(now()).toISOString() };
+    const outcome: DadTuiOutcome = {
+      exitReason: cancelExitReason,
+      localState,
+      snapshot: emptySnapshot,
+      story: emptyStory,
+      round: emptyRound,
+      syncStatus: cancelledSync,
+      lastFrame: lastLoadingFrame,
+    };
+    const emptyReview: ReviewResult = review ?? {
+      head: '',
+      score: 5,
+      impact: { level: 1, band: 'low', by: 'signals', reasons: [] },
+      findings: [],
+      sources: [],
+    };
+    return {
+      done: Promise.resolve(outcome),
+      getModel: () => ({
+        cols: Math.max(40, io.size().cols),
+        rows: Math.max(12, io.size().rows),
+        mode: { kind: 'closed' },
+        activeTab: initialTab,
+        snapshot: emptySnapshot,
+        review: emptyReview,
+        story: emptyStory,
+        recap: null,
+        traces: [],
+        threads: [],
+        round: emptyRound,
+        localState,
+        syncStatus: cancelledSync,
+        manualCollapseOverrides: new Map(),
+        chapterCursor: 0,
+        findingCursor: 0,
+        findingFilter: 'all',
+        detailScroll: 0,
+        statusMessage: null,
+        conflictNotice: null,
+        demoMode,
+        returnToDashboard,
+        style: createStyleKit({ color: io.color, truecolor: io.truecolor, ascii: io.ascii ?? false, accentId }),
+      }),
+      getLastFrame: () => lastLoadingFrame,
+      syncNow: async () => {},
+      close: () => {},
+    };
+  }
+
+  // Hand off seamlessly from the loading screen to the live workbench inside the same alt-screen.
+  cleanupLoading(false);
+
+  const initialNarratedSha = story.narratedSha;
+  let lastNarratedSha: string | null = initialNarratedSha;
 
   let threads: InlineThread[] = [];
   let round: ReviewRound = { state: 'awaiting-review', unresolvedThreads: 0, carriedOverThreads: 0 };
@@ -244,8 +598,6 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   const done = new Promise<DadTuiOutcome>((resolve) => {
     resolveDone = resolve;
   });
-
-  const useAltScreen = io.altScreen ?? io.color;
 
   const buildModel = (): RenderModel => {
     const { cols, rows } = io.size();
@@ -544,7 +896,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       pollTimer = undefined;
     }
     if (useAltScreen) {
-      io.write(`${SHOW_CURSOR}${ALT_EXIT}`);
+      io.write(`${OSC_PROGRESS_CLEAR}${SHOW_CURSOR}${ALT_EXIT}`);
     }
     resolveDone({
       exitReason,
@@ -1283,9 +1635,6 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
   };
 
-  if (useAltScreen) {
-    io.write(`${ALT_ENTER}${HIDE_CURSOR}`);
-  }
   unsubKey = io.onKey(handleKey);
   unsubResize = io.onResize?.(() => render());
   unsubSync = github.subscribe?.((event: InboundSyncEvent) => {
