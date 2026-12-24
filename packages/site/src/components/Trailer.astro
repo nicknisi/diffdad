@@ -1,0 +1,31 @@
+<section id="trailer" class="scroll-mt-28 pb-16 md:pb-24">
+  <div class="wrap">
+    <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
+      Now showing in a terminal near you.
+    </h2>
+    <p class="text-lg text-ink-2 max-w-[62ch] m-0 mb-8 leading-[1.55]">
+      The trailer runs 54 seconds and is better with sound.
+    </p>
+    <figure class="m-0">
+      <div class="shot-frame">
+        <video
+          class="block w-full h-auto aspect-video"
+          controls
+          playsinline
+          preload="none"
+          width="1920"
+          height="1080"
+          poster="/trailer/poster.webp"
+          aria-label="Trailer for dad"
+        >
+          <source src="/trailer/dad-trailer.mp4" type="video/mp4" />
+          <track kind="captions" src="/trailer/captions.vtt" srclang="en" label="English" />
+          <a href="/trailer/dad-trailer.mp4">Download the trailer</a>
+        </video>
+      </div>
+      <figcaption class="mt-4 text-sm text-muted max-w-[90ch] leading-[1.6]">
+        The terminal screens are recordings of the real app running <code class="font-mono text-ink text-[13px]">dad demo</code>, which reviews a made-up pull request. The wall of code is the actual diff of <a href="https://github.com/nicknisi/diffdad/pull/88" class="text-ink underline underline-offset-2 hover:text-accent">#88</a>, the pull request that shipped dad. The narrator is a synthetic voice. No critics are quoted because none were asked.
+      </figcaption>
+    </figure>
+  </div>
+</section>
