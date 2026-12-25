@@ -1,0 +1,160 @@
+---
+/*
+ * Dad, from the trailer, keeping you company down the page. He is decoration: he loads only once
+ * the trailer is off screen, on wide screens with a mouse, and never with reduced motion or Save-Data.
+ */
+---
+
+<aside
+  id="dad-guide"
+  hidden
+  aria-label="Dad"
+  class="group fixed right-3 bottom-3 z-20 flex flex-col items-end gap-1 pointer-events-none"
+>
+  <p
+    data-bubble
+    class="m-0 max-w-[132px] min-[1600px]:max-w-[184px] rounded-[14px] rounded-br-[4px] border border-line bg-card px-3 py-2 text-[13px] leading-[1.4] text-ink shadow-soft opacity-0 translate-y-1 transition duration-200"
+  >
+  </p>
+  <div class="relative pointer-events-auto">
+    <button
+      type="button"
+      data-dad
+      aria-label="Ask dad for a joke"
+      class="block size-[132px] min-[1600px]:size-[184px] cursor-grab active:cursor-grabbing touch-none rounded-full border-0 bg-transparent p-0"
+    >
+      <canvas class="block size-full" aria-hidden="true"></canvas>
+    </button>
+    <button
+      type="button"
+      data-dismiss
+      aria-label="Send dad away"
+      title="Send dad away"
+      class="absolute top-0 right-0 grid size-6 cursor-pointer place-items-center rounded-full border border-line bg-card text-muted opacity-0 transition-opacity hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
+    >
+      <svg class="size-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+        <path d="M6 6l12 12M18 6L6 18"></path>
+      </svg>
+    </button>
+  </div>
+  <p class="sr-only" role="status" data-status></p>
+</aside>
+
+<script>
+  import type { Guide } from '../lib/dad-guide';
+
+  const SECTIONS: Record<string, { say: string; mood?: Parameters<Guide['mood']>[0]; wink?: boolean }> = {
+    workbench: { say: "Reading the diff so you don't have to.", mood: { brows: 0.5 } },
+    dashboard: { say: 'They keep burying me in pull requests. I pull through.', mood: { pile: 1, brows: 1 } },
+    engine: { say: 'Not on my branch.', mood: { shades: 1 } },
+    ecosystem: { say: 'They sent robots. I gave them chores.', mood: { brows: 1 } },
+    cli: { say: 'Before I post anything, I ask. Comment sense.' },
+    shortcuts: { say: "No mouse needed. But since you're here...", wink: true },
+  };
+  const JOKES = [
+    "I'm not mad. I'm just diff-appointed.",
+    'Why did the commit go to therapy? Too many unresolved conflicts.',
+    'I only trust branches with good roots.',
+    "Who touched the lockfile? I'll wait.",
+    'Measure twice. Merge once. Ask who left the lights on.',
+    'I used to hate rebasing. Then I moved on.',
+  ];
+
+  const root = document.querySelector<HTMLElement>('#dad-guide');
+  const trailer = document.querySelector('#trailer');
+  const wanted =
+    matchMedia('(min-width: 1280px) and (hover: hover) and (pointer: fine)').matches &&
+    !matchMedia('(prefers-reduced-motion: reduce)').matches &&
+    !(navigator as Navigator & { connection?: { saveData?: boolean } }).connection?.saveData &&
+    !sessionStorage.getItem('diffdad.guide-away');
+
+  if (root && trailer && wanted) {
+    const arrival = new IntersectionObserver(([entry]) => {
+      if (!entry || entry.isIntersecting || entry.boundingClientRect.top > 0) return;
+      arrival.disconnect();
+      // No WebGL or no model: the page simply goes on without him.
+      start(root, trailer).catch(() => root.remove());
+    });
+    arrival.observe(trailer);
+  }
+
+  async function start(root: HTMLElement, trailer: Element) {
+    const { createGuide } = await import('../lib/dad-guide');
+    const button = root.querySelector<HTMLButtonElement>('[data-dad]')!;
+    const bubble = root.querySelector<HTMLElement>('[data-bubble]')!;
+    const status = root.querySelector<HTMLElement>('[data-status]')!;
+    root.hidden = false;
+    const dad = await createGuide(root.querySelector('canvas')!);
+
+    let quiet = 0;
+    const say = (text: string) => {
+      bubble.textContent = text;
+      bubble.classList.remove('opacity-0', 'translate-y-1');
+      clearTimeout(quiet);
+      quiet = window.setTimeout(() => bubble.classList.add('opacity-0', 'translate-y-1'), 4200);
+    };
+
+    const told = new Set<string>();
+    const reading = new IntersectionObserver(
+      (entries) => {
+        for (const { isIntersecting, target } of entries) {
+          const section = SECTIONS[target.id];
+          if (!isIntersecting || !section) continue;
+          dad.mood({ shades: 0, brows: 0, pile: 0, ...section.mood });
+          if (told.has(target.id)) continue;
+          told.add(target.id);
+          say(section.say);
+          if (section.wink) setTimeout(() => dad.blink('R'), 1600);
+        }
+      },
+      { rootMargin: '-45% 0px -45% 0px' },
+    );
+    for (const id of Object.keys(SECTIONS)) {
+      const section = document.getElementById(id);
+      if (section) reading.observe(section);
+    }
+    // The trailer is the showcase, so he steps out while it is on screen.
+    new IntersectionObserver(([entry]) => {
+      root.hidden = entry?.isIntersecting ?? false;
+    }).observe(trailer);
+
+    addEventListener(
+      'pointermove',
+      (e) => {
+        const box = button.getBoundingClientRect();
+        const reach = (d: number) => Math.max(-1, Math.min(1, d / 520));
+        dad.lookAt(reach(e.clientX - box.x - box.width / 2), -reach(e.clientY - box.y - box.height / 2));
+      },
+      { passive: true },
+    );
+    setInterval(() => root.hidden || document.hidden || dad.blink(), 5200);
+
+    let dragged = 0;
+    let joke = 0;
+    button.addEventListener('pointerdown', (e) => {
+      dragged = 0;
+      button.setPointerCapture(e.pointerId);
+    });
+    button.addEventListener('pointermove', (e) => {
+      if (!button.hasPointerCapture(e.pointerId)) return;
+      dragged += Math.abs(e.movementX) + Math.abs(e.movementY);
+      if (dragged > 5) dad.spin(e.movementX, e.movementY);
+    });
+    button.addEventListener('lostpointercapture', () => dad.release());
+    button.addEventListener('click', (e) => {
+      // `detail` is 0 for the keyboard, which cannot drag.
+      if (e.detail && dragged > 5) return;
+      const text = JOKES[joke++ % JOKES.length]!;
+      say(text);
+      status.textContent = text;
+      dad.nod();
+      dad.blink();
+      // Hear him out and he puts the sunglasses on.
+      if (joke === JOKES.length) dad.mood({ shades: 1 });
+    });
+    root.querySelector('[data-dismiss]')!.addEventListener('click', () => {
+      sessionStorage.setItem('diffdad.guide-away', '1');
+      root.remove();
+    });
+  }
+</script>
