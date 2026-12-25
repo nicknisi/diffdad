@@ -1,0 +1,49 @@
+---
+const id = 'km7qevrU__8';
+---
+
+<figure id="trailer" class="scroll-mt-24 m-0">
+  <div class="shot-frame relative aspect-video">
+    <!-- A plain link until it is clicked, so YouTube loads nothing before then and it works without JavaScript. -->
+    <a
+      href={`https://youtu.be/${id}`}
+      data-trailer={id}
+      class="group absolute inset-0 flex items-end justify-end p-2.5 sm:p-6 no-underline focus-visible:outline-none"
+    >
+      <img
+        src="/trailer/poster.webp"
+        width="1600"
+        height="900"
+        alt=""
+        fetchpriority="high"
+        class="absolute inset-0 w-full h-full object-cover"
+      />
+      <span class="relative inline-flex items-center gap-1.5 sm:gap-2.5 rounded-[10px] bg-[#15233f] px-2.5 py-2 sm:px-5 sm:py-3 font-mono text-xs sm:text-base font-bold text-[#fff6e6] transition-colors group-hover:bg-[#24375e] group-focus-visible:outline-4 group-focus-visible:outline-offset-2 group-focus-visible:outline-[#fff6e6]">
+        <svg class="w-3 h-3 sm:w-4 sm:h-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <path d="M6 3.5v17l14-8.5z"></path>
+        </svg>
+        <span>Watch<span class="sr-only sm:not-sr-only"> the trailer</span></span>
+        <span class="font-medium">1:30</span>
+      </span>
+    </a>
+  </div>
+  <figcaption class="mt-4 text-sm text-muted max-w-[90ch] leading-[1.6]">
+    The terminal screens are recordings of the real app. The pull request he reviews is made up, from <code class="font-mono text-ink text-[13px]">dad demo</code>, but the giant diff at the start and the pull requests that bury him are real. The voices are synthetic. dad reads the <code class="font-mono text-ink text-[13px]">.greptile</code> rules in your repo, but Greptile is a separate product and isn't affiliated with it. Explosions are not a feature.
+  </figcaption>
+</figure>
+
+<script>
+  const link = document.querySelector<HTMLAnchorElement>('[data-trailer]');
+  link?.addEventListener('click', (e) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    const player = document.createElement('iframe');
+    player.src = `https://www.youtube-nocookie.com/embed/${link.dataset.trailer}?autoplay=1&rel=0`;
+    player.title = 'Trailer for dad';
+    player.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
+    player.referrerPolicy = 'strict-origin-when-cross-origin';
+    player.className = 'absolute inset-0 w-full h-full border-0';
+    link.replaceWith(player);
+    player.focus();
+  });
+</script>
