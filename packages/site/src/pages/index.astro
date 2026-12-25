@@ -10,6 +10,7 @@ import CliAndInstall from '../components/CliAndInstall.astro';
 import Shortcuts from '../components/Shortcuts.astro';
 import CTAStrip from '../components/CTAStrip.astro';
 import Footer from '../components/Footer.astro';
+import DadGuide from '../components/DadGuide.astro';
 import { renderDadMarkSVG, ACCENT_BG } from '../lib/dad-mark';
 import { DEFAULT_ACCENT } from '../lib/accents';
 
@@ -92,5 +93,6 @@ const twitterImage = new URL('/twitter.png', baseUrl).href;
       <CTAStrip />
     </main>
     <Footer />
+    <DadGuide />
   </body>
 </html>
