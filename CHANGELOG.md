@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/nicknisi/diffdad/compare/v0.18.0...v0.19.0) (2026-12-25)
+
+
+### Features
+
+* **tui:** add dad TUI workbench, dashboard, absorbed review core, Pi extension, and CI action ([#88](https://github.com/nicknisi/diffdad/issues/88)) ([c061c70](https://github.com/nicknisi/diffdad/commit/c061c701073efef8a1c12fa82df031f2c54eee01))
+
 ## [0.18.0](https://github.com/nicknisi/diffdad/compare/v0.17.0...v0.18.0) (2026-09-12)
 
 
