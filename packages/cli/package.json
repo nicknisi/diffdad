@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@diffdad/contracts": "workspace:*",
+    "@diffdad/tui": "workspace:*",
     "@ai-sdk/amazon-bedrock": "^2",
     "@ai-sdk/anthropic": "^1",
     "@ai-sdk/openai": "^1",
