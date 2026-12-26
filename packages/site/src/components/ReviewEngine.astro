@@ -4,7 +4,7 @@ const pipelineSteps = [
     step: '1',
     name: 'Base-commit rules & diff signals',
     detail:
-      'Loads .greptile/rules.md, .coderabbit.yaml, AGENTS.md, CLAUDE.md, and REVIEW.md exclusively from the PR base commit so a pull request cannot edit the rules reviewing it. Computes deterministic path and churn impact signals at zero LLM cost.',
+      'Loads .greptile/rules.md, .coderabbit.yaml, .claude/rules, .github/instructions, AGENTS.md, CLAUDE.md, REVIEW.md, and BUGBOT.md (plus one-level @imports) exclusively from the PR base commit so a pull request cannot edit the rules reviewing it. Strips pure import-reorder/formatting noise and separates Reading Effort from Blast-Radius Risk at zero LLM cost.',
   },
   {
     step: '2',

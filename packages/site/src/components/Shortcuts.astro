@@ -15,20 +15,23 @@ const dashboardKeys: Array<[string[], string]> = [
 ];
 
 const workbenchKeys: Array<[string[], string]> = [
-  [['1', '2', '3'], 'Switch tabs: Overview, Verified Findings, PR Recap'],
+  [['1', '2', '3'], 'Switch tabs: Overview, Verified Findings, PR Recap (works while Recap loads)'],
+  [['/', ':'], 'Open the Jump & Command Palette across chapters, files, findings, and actions'],
   [['j', 'k'], 'Move chapter, file, or finding selection'],
   [['J', 'K'], 'Scroll active detail pane down or up'],
+  [['n'], 'Jump to the next unreviewed or updated ([~]) chapter'],
+  [['{', '}'], 'Step through open findings inline on the Overview tab'],
   [['[', ']'], 'Step the diff line cursor inside Overview hunks'],
   [['V'], 'Toggle same-hunk multi-line range selection'],
-  [['F'], 'Flip Overview between semantic chapters and All Files raw diff'],
+  [['z', 'F'], 'Toggle full-width Focus mode (z) or All Files raw diff view (F)'],
   [['v', 'Space'], 'Mark current chapter reviewed locally (content-hashed)'],
   [['d', 'a', 'u'], 'Triage finding locally: dismiss, addressed, or reopen'],
-  [['c'], 'Compose inline comment on line/range (Ctrl+D stage, Ctrl+G $EDITOR)'],
+  [['B', 'L'], 'Batch-stage open P0/P1 blockers (B) or toggle the Verification Ledger (L)'],
+  [['c', 'e'], 'Compose inline comment (Ctrl+D stage, Ctrl+G $EDITOR) or unfold long threads (e)'],
   [['r', 'x'], 'Reply to active GitHub thread / resolve or unresolve via GraphQL'],
-  [['p'], 'Publish verified finding to GitHub (deduped via dad: marker)'],
-  [['W'], 'Submit batched GitHub review (APPROVE / REQUEST_CHANGES / COMMENT)'],
-  [['S'], 'Sync live GitHub state (comments, CI checks, head pushes) now'],
-  [['q', 'Q'], 'Return to dashboard (q) or quit dad completely (Q)'],
+  [['p', 'W'], 'Post verified finding inline (p, deduped) or submit batched GitHub review (W)'],
+  [['S', 'R'], 'Sync live GitHub state now (S) or apply a buffered head push update (R)'],
+  [['Esc', 'q', 'Q'], 'Cancel Recap or unwind one layer (Esc); return to dashboard (q) or quit (Q)'],
 ];
 ---
 
