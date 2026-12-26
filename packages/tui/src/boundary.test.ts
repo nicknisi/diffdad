@@ -19,6 +19,12 @@ function collectSources(dir: string, prefix = ''): string[] {
   return out;
 }
 
+const IMPORT_SPEC_RE = /\b(?:from\s+|import\s*\(\s*|import\s+)['"]([^'"]+)['"]/g;
+
+function extractImports(content: string): string[] {
+  return [...content.matchAll(IMPORT_SPEC_RE)].map((m) => m[1]!);
+}
+
 describe('packages/tui Node >= 22 pure ESM boundary', () => {
   const nonTestSources = collectSources(srcDir);
 
@@ -31,8 +37,7 @@ describe('packages/tui Node >= 22 pure ESM boundary', () => {
 
     for (const file of nonTestSources) {
       const content = readFileSync(join(srcDir, file), 'utf8');
-      const imports = [...content.matchAll(/\bfrom\s+'([^']+)'/g)].map((m) => m[1]!);
-      for (const spec of imports) {
+      for (const spec of extractImports(content)) {
         if (spec === 'yaml' && file === 'review-engine/rules.ts') continue;
         assert.match(spec, /^(\.\.?\/|node:)/, `${file} must not import external or Bun specifier "${spec}"`);
       }
@@ -53,6 +58,45 @@ describe('packages/tui Node >= 22 pure ESM boundary', () => {
       const content = readFileSync(join(srcDir, file), 'utf8');
       for (const pattern of forbidden) {
         assert.equal(pattern.test(content), false, `${file} matched forbidden pattern ${pattern}`);
+      }
+    }
+  });
+
+  it('keeps review-engine/ host-free and prevents pure core modules from importing interactive/I/O entrypoints', () => {
+    const engineFiles = nonTestSources.filter((file) => file.startsWith('review-engine/'));
+    assert.ok(engineFiles.length >= 6, 'expected review-engine modules to be scanned');
+    for (const file of engineFiles) {
+      const content = readFileSync(join(srcDir, file), 'utf8');
+      for (const spec of extractImports(content)) {
+        if (spec === 'yaml' && file === 'review-engine/rules.ts') continue;
+        assert.match(spec, /^(\.\/|node:)/, `${file} must not import outside review-engine/ ("${spec}")`);
+      }
+    }
+
+    const pureModules = [
+      'hash.ts',
+      'diff-parser.ts',
+      'reanchor.ts',
+      'review-round.ts',
+      'machine.ts',
+      'effort.ts',
+      'diff-noise.ts',
+      'sanitize.ts',
+    ];
+    const forbiddenUpward = new Set([
+      './tui.ts',
+      './cli.ts',
+      './mcp.ts',
+      './github-sync.ts',
+      './dashboard.ts',
+      './render.ts',
+      './plain.ts',
+    ]);
+    for (const file of pureModules) {
+      if (!nonTestSources.includes(file)) continue;
+      const content = readFileSync(join(srcDir, file), 'utf8');
+      for (const spec of extractImports(content)) {
+        assert.equal(forbiddenUpward.has(spec), false, `pure module ${file} must not import upward module "${spec}"`);
       }
     }
   });

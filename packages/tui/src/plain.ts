@@ -82,8 +82,9 @@ export function formatPlainReview(input: PlainRenderInput): string {
 
   if (includeOverview) {
     lines.push(s.bold('## Overview'));
+    const effortText = review.effort ? `  |  Effort: ~${review.effort.minutes}m (${review.effort.level})` : '';
     lines.push(
-      `Verdict: ${s.verdict(story.verdict, story.verdict.toUpperCase())}  |  Score: ${review.score}/5  |  Impact: ${review.impact.band} (${review.impact.level}/5)`,
+      `Verdict: ${s.verdict(story.verdict, story.verdict.toUpperCase())}  |  Score: ${review.score}/5  |  Impact: ${review.impact.band} (${review.impact.level}/5)${effortText}`,
     );
     lines.push(
       `Round: ${round.state} (${round.unresolvedThreads} unresolved${round.carriedOverThreads > 0 ? `, ${round.carriedOverThreads} carried over` : ''})`,

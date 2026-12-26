@@ -1,6 +1,6 @@
-import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { delimiter, join } from 'node:path';
+import { piReply, runBackendSession, sanitizedEnv, type SpawnProcess } from './review-engine/backends.ts';
 
 export type Backend = 'pi' | 'claude' | 'codex' | 'anthropic' | 'openai';
 export type BackendChoice = Backend | 'auto';
@@ -9,12 +9,11 @@ export const BACKENDS: readonly Backend[] = ['pi', 'claude', 'codex', 'anthropic
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-6';
 export const DEFAULT_OPENAI_MODEL = 'gpt-5.4';
 
-const SESSION_TIMEOUT_MS = 5 * 60_000;
-
 export interface BackendRuntime {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetch?: typeof globalThis.fetch;
   readonly hasCommand?: (cmd: string) => boolean;
+  readonly spawn?: SpawnProcess;
 }
 
 export interface ModelRequest {
@@ -71,8 +70,8 @@ export function resolveBackend(choice: BackendChoice = 'auto', runtime: BackendR
     if (choice === 'anthropic' && !env['ANTHROPIC_API_KEY']?.trim()) {
       throw new Error('Backend "anthropic" requires ANTHROPIC_API_KEY.');
     }
-    if (choice === 'openai' && !env['OPENAI_API_KEY']?.trim()) {
-      throw new Error('Backend "openai" requires OPENAI_API_KEY.');
+    if (choice === 'openai' && !env['OPENAI_API_KEY']?.trim() && !env['OPENAI_BASE_URL']?.trim()) {
+      throw new Error('Backend "openai" requires OPENAI_API_KEY (or OPENAI_BASE_URL for local endpoints).');
     }
     if ((choice === 'pi' || choice === 'claude' || choice === 'codex') && !has(choice)) {
       throw new Error(`Backend "${choice}" CLI was not found on PATH.`);
@@ -84,7 +83,7 @@ export function resolveBackend(choice: BackendChoice = 'auto', runtime: BackendR
     if (has(cli)) return cli;
   }
   if (env['ANTHROPIC_API_KEY']?.trim()) return 'anthropic';
-  if (env['OPENAI_API_KEY']?.trim()) return 'openai';
+  if (env['OPENAI_API_KEY']?.trim() || env['OPENAI_BASE_URL']?.trim()) return 'openai';
   throw new Error(
     'No model backend found. Install pi, claude, or codex, or set ANTHROPIC_API_KEY / OPENAI_API_KEY (or pass --no-ai).',
   );
@@ -92,110 +91,13 @@ export function resolveBackend(choice: BackendChoice = 'auto', runtime: BackendR
 
 /** Defense-in-depth: never leak GitHub tokens into model CLI subprocesses. */
 export function sanitizedSubprocessEnv(base: Readonly<Record<string, string | undefined>>): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { ...base };
-  delete out['DIFFDAD_GITHUB_TOKEN'];
-  delete out['GH_TOKEN'];
-  delete out['GITHUB_TOKEN'];
-  return out;
-}
-
-function spawnPromptCli(
-  command: 'pi' | 'claude' | 'codex',
-  args: readonly string[],
-  cwd: string,
-  stdinText: string,
-  env: Readonly<Record<string, string | undefined>>,
-  signal?: AbortSignal,
-): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new Error('model call aborted'));
-      return;
-    }
-    const useGroup = process.platform !== 'win32';
-    const child = spawn(command, [...args], {
-      cwd,
-      timeout: SESSION_TIMEOUT_MS,
-      env: sanitizedSubprocessEnv(env),
-      detached: useGroup,
-    });
-    let stdout = '';
-    let stderr = '';
-    const killTree = (): void => {
-      if (useGroup && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-          return;
-        } catch {
-          // Fall through to direct child kill.
-        }
-      }
-      child.kill('SIGKILL');
-    };
-    const onAbort = (): void => killTree();
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
-    });
-    child.on('error', (err) => {
-      signal?.removeEventListener('abort', onAbort);
-      reject(err);
-    });
-    child.on('close', (code) => {
-      signal?.removeEventListener('abort', onAbort);
-      if (code === 0) {
-        resolve(stdout);
-      } else {
-        reject(new Error(`${command} exited with code ${code ?? 'signal'}: ${stderr.slice(0, 300)}`));
-      }
-    });
-    child.stdin.end(stdinText);
-  });
+  return sanitizedEnv(base as NodeJS.ProcessEnv);
 }
 
 /** Extract assistant reply text from `pi -p --mode json` JSONL stdout. */
 export function parsePiJsonReply(stdout: string): { readonly text: string; readonly model?: string } {
-  let text = '';
-  let model: string | undefined;
-  let failure: string | undefined;
-  for (const line of stdout.split('\n')) {
-    if (!line.startsWith('{')) continue;
-    let ev: {
-      readonly type?: string;
-      readonly message?: {
-        readonly role?: string;
-        readonly stopReason?: string;
-        readonly errorMessage?: string;
-        readonly model?: string;
-        readonly content?: readonly { readonly type?: string; readonly text?: string }[];
-      };
-    };
-    try {
-      ev = JSON.parse(line) as typeof ev;
-    } catch {
-      continue;
-    }
-    if (ev.type !== 'message_end' || ev.message?.role !== 'assistant') continue;
-    failure = ev.message.stopReason === 'error' ? (ev.message.errorMessage ?? 'pi stopped with error') : undefined;
-    if (failure) continue;
-    const joined = (ev.message.content ?? [])
-      .filter((p) => p.type === 'text')
-      .map((p) => p.text ?? '')
-      .join('');
-    if (joined.trim()) {
-      text = joined;
-      if (ev.message.model) model = ev.message.model;
-    }
-  }
-  if (failure) throw new Error(failure);
-  if (!text.trim()) throw new Error('pi returned an empty response');
-  return { text, ...(model ? { model } : {}) };
+  const reply = piReply(stdout);
+  return { text: reply.text, ...(reply.reportedModel ? { model: reply.reportedModel } : {}) };
 }
 
 /** Parse a fenced or raw JSON object out of a model response. */
@@ -257,66 +159,24 @@ export function createModelHost(
       const cwd = req.cwd ?? process.cwd();
       const fullPrompt = req.system ? `${req.system}\n\n${req.prompt}` : req.prompt;
 
-      if (backend === 'pi') {
-        const args = [
-          '-p',
-          '--mode',
-          'json',
-          '--no-session',
-          '--no-extensions',
-          '--no-skills',
-          '--no-prompt-templates',
-          '--no-context-files',
-          '--system-prompt',
-          '',
-          '--append-system-prompt',
-          '',
-          '--no-mcp',
-          '--no-approve',
-          '--no-tools',
-          ...(model ? ['--model', model] : []),
-          ...(thinking ? ['--thinking', thinking] : []),
-        ];
-        const stdout = await spawnPromptCli('pi', args, cwd, fullPrompt, env, req.signal);
-        const parsed = parsePiJsonReply(stdout);
-        return { text: parsed.text, backend, ...(parsed.model ? { model: parsed.model } : {}) };
-      }
-
-      if (backend === 'claude') {
-        const args = [
-          '-p',
-          '--output-format',
-          'json',
-          '--no-session-persistence',
-          '--tools',
-          '',
-          ...(model ? ['--model', model] : []),
-        ];
-        const stdout = await spawnPromptCli('claude', args, cwd, fullPrompt, env, req.signal);
-        try {
-          const json = JSON.parse(stdout) as { readonly result?: string; readonly is_error?: boolean };
-          if (json.is_error) throw new Error(json.result || 'claude returned an error');
-          if (typeof json.result === 'string' && json.result.trim()) {
-            return { text: json.result, backend, ...(model ? { model } : {}) };
-          }
-        } catch {
-          if (stdout.trim()) return { text: stdout.trim(), backend, ...(model ? { model } : {}) };
-        }
-        throw new Error('claude returned an empty response');
-      }
-
-      if (backend === 'codex') {
-        const args = [
-          'exec',
-          '--skip-git-repo-check',
-          '--sandbox',
-          'read-only',
-          ...(model ? ['--model', model] : []),
-          '-',
-        ];
-        const stdout = await spawnPromptCli('codex', args, cwd, fullPrompt, env, req.signal);
-        if (!stdout.trim()) throw new Error('codex returned an empty response');
-        return { text: stdout.trim(), backend, ...(model ? { model } : {}) };
+      if (backend === 'pi' || backend === 'claude' || backend === 'codex') {
+        const reply = await runBackendSession(
+          {
+            prompt: fullPrompt,
+            tools: [],
+            cwd,
+            model,
+            thinking,
+            backend,
+            ...(req.signal ? { signal: req.signal } : {}),
+          },
+          {
+            env: env as NodeJS.ProcessEnv,
+            hasCommand: runtime.hasCommand ?? (() => true),
+            ...(runtime.spawn ? { spawn: runtime.spawn } : {}),
+          },
+        );
+        return { text: reply.text, backend, ...(reply.reportedModel ? { model: reply.reportedModel } : {}) };
       }
 
       if (backend === 'anthropic') {

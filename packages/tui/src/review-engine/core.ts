@@ -16,7 +16,28 @@ export {
   type CommentOptions,
   type TextOptions,
 } from './format.ts';
-export { loadRules, inScope, ignores, type DocRef, type FileRules, type Rule } from './rules.ts';
+export {
+  CLAUDE_DISALLOWED_GUIDELINE_PATTERNS,
+  findForbiddenRuleHits,
+  ignores,
+  inScope,
+  isGuidelineFile,
+  loadRules,
+  type DocRef,
+  type FileRules,
+  type GuidelineBlock,
+  type ProseEntry,
+  type Rule,
+  type RulePreHint,
+} from './rules.ts';
+export {
+  createDismissalRecord,
+  escapeXmlText,
+  formatDismissedBeforeBlock,
+  summarizeDismissals,
+  type CreateDismissalInput,
+  type DismissalRecord,
+} from './learned.ts';
 export {
   parseDiff,
   annotateDiff,

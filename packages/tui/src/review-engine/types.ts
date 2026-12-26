@@ -1,3 +1,5 @@
+import type { DismissalRecord } from './learned.ts';
+
 /** Read-only tools a host may grant a review session. */
 export type Tool = 'read' | 'grep' | 'find' | 'ast_search';
 
@@ -53,6 +55,8 @@ export interface Host {
   }>;
   /** A file as it was at the base commit, so a change can't edit the rules it is reviewed against. */
   readBase(path: string): Promise<string | undefined>;
+  /** Optional base-commit tree listing (for discovering scoped .claude/rules and .github/instructions files). */
+  listBase?(): Promise<readonly string[]>;
   /** Read-only tools this host grants its review sessions. May be empty. */
   tools: readonly Tool[];
   /** Optional status updates as stages start and finish (for example to drive a terminal spinner). */
@@ -225,4 +229,10 @@ export interface Input {
   skipRules?: readonly string[];
   /** Largest diff, in characters, sent to one session. Files are never split. */
   unitChars?: number;
+  /** Optional annotation attached to the `<diff>` wrapper (e.g. omitted noise hunks). */
+  diffNote?: string;
+  /** Optional repo-wide caller / observable-reader / SQL-migration context block. */
+  repoContext?: string;
+  /** Prior locally dismissed proposals in this repository, used as a soft noise-reduction prior. */
+  dismissals?: readonly DismissalRecord[];
 }
