@@ -1,4 +1,4 @@
-import { DAD_COPY, dadFaceInline, dadPortrait, type DadMood, type StyleKit } from './brand.ts';
+import { DAD_COPY, dadFaceInline, type DadMood, type StyleKit } from './brand.ts';
 import { extractInlineMarkers, normalizePath } from './hash.ts';
 import type { DadTuiMode } from './machine.ts';
 import { renderDadPixelArt } from './pixel-art.ts';
@@ -603,7 +603,6 @@ function renderChapterDetailLines(model: RenderModel, width: number, uncovered: 
 function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSummary: boolean): string[] {
   const { cols, snapshot, review, story, localState, style: s } = model;
   const wide = cols >= 100;
-  const mood = moodFor(model);
   const uncovered = computeUncoveredHunks(snapshot.files, story.chapters);
   const lines: string[] = [];
 
@@ -616,9 +615,7 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
     const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
 
     if (wide) {
-      const portrait = dadPortrait(mood, s.ascii);
-      const rightWidth = cols - 14;
-      const tldrLines = wrapPlain(story.tldr, rightWidth);
+      const tldrLines = wrapPlain(story.tldr, cols);
       const checksLine = snapshot.checks
         .map((c) => {
           const icon = c.conclusion === 'success' ? s.ok('✓') : c.conclusion === 'failure' ? s.err('✗') : s.warn('…');
@@ -626,16 +623,11 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
         })
         .join('  ');
 
+      lines.push(fitStyled(`${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${openCount} open findings`, cols));
+      lines.push(fitStyled(tldrLines[0] ?? '', cols));
       lines.push(
         fitStyled(
-          `${s.accentBold(portrait[0])}  ${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${openCount} open findings`,
-          cols,
-        ),
-      );
-      lines.push(fitStyled(`${s.accentBold(portrait[1])}  ${tldrLines[0] ?? ''}`, cols));
-      lines.push(
-        fitStyled(
-          `${s.accentBold(portrait[2])}  ${tldrLines[1] ? `${tldrLines[1]}  ` : ''}${s.dim(DAD_COPY.tagline)}  ·  ${checksLine}`,
+          `${tldrLines[1] ? `${tldrLines[1]}  ` : ''}${s.dim(DAD_COPY.tagline)}${checksLine ? `  ·  ${checksLine}` : ''}`,
           cols,
         ),
       );
@@ -928,7 +920,10 @@ function renderRecapTab(model: RenderModel, bodyHeight: number): string[] {
   return lines;
 }
 
-function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
+const LOADING_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
+const LOADING_ASCII_SPINNER = ['|', '/', '-', '\\'] as const;
+
+function renderModalLines(model: RenderModel, bodyHeight: number, headerHasSummary: boolean): string[] {
   const { mode, cols, snapshot, localState, style: s } = model;
   const lines: string[] = [];
   const boxW = Math.max(24, Math.min(cols - 2, 86));
@@ -1031,32 +1026,15 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
     }
     pushBox('Submit GitHub Review', inner);
   } else if (mode.kind === 'celebration') {
-    const useHero = s.color && !s.ascii && bodyHeight >= 15 && cols >= 64;
-    const art = renderDadPixelArt({
-      mood: 'wink',
-      size: useHero ? 'hero' : 'mini',
-      color: s.color,
-      truecolor: s.truecolor,
-      ascii: s.ascii,
-      accent: s.accent,
-    });
-    const textCol: string[] = [
+    const inner: string[] = [
       '',
-      `${s.accentBold(dadFaceInline('wink', s.ascii))}  ${s.ok(s.bold(mode.message))}`,
+      s.ok(s.bold(mode.message)),
       '',
       sanitizeOneLine(mode.detail),
-      s.dim(DAD_COPY.tagline),
+      ...(!headerHasSummary ? [s.dim(DAD_COPY.tagline)] : []),
       '',
       s.dim('Press Enter or Esc to return to the PR.'),
     ];
-    const rowCount = Math.max(art.length, textCol.length);
-    const padArt = ' '.repeat(useHero ? 22 : s.color && !s.ascii ? 16 : 10);
-    const inner: string[] = [];
-    for (let i = 0; i < rowCount; i++) {
-      const left = art[i] ?? padArt;
-      const right = textCol[i] ?? '';
-      inner.push(right ? `${left}   ${right}` : left);
-    }
     pushBox('Review Approved', inner);
   } else if (mode.kind === 'demoEvents') {
     const inner: string[] = [
@@ -1072,22 +1050,13 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
     ];
     pushBox('Demo Live GitHub Event Simulator', inner);
   } else if (mode.kind === 'loading') {
-    const useHero = s.color && !s.ascii && bodyHeight >= 15 && cols >= 64;
-    const art = renderDadPixelArt({
-      mood: 'reading',
-      size: useHero ? 'hero' : 'mini',
-      color: s.color,
-      truecolor: s.truecolor,
-      ascii: s.ascii,
-      accent: s.accent,
-      tick: mode.tick,
-    });
-    const msg = DAD_COPY.loadingFrames[mode.tick % DAD_COPY.loadingFrames.length]!;
-    const textCol: string[] = ['', s.bold(sanitizeOneLine(mode.label)), '', s.dim(msg)];
-    const inner: string[] = [];
-    for (let i = 0; i < Math.max(art.length, textCol.length); i++) {
-      inner.push(`${art[i] ?? ''}   ${textCol[i] ?? ''}`.trimEnd());
-    }
+    const loadingFrames = headerHasSummary
+      ? DAD_COPY.loadingFrames.filter((f) => !f.startsWith('Measure twice'))
+      : DAD_COPY.loadingFrames;
+    const msg = loadingFrames[mode.tick % loadingFrames.length]!;
+    const spinnerPool = s.ascii ? LOADING_ASCII_SPINNER : LOADING_SPINNER_FRAMES;
+    const spin = spinnerPool[mode.tick % spinnerPool.length] ?? '*';
+    const inner: string[] = ['', `${s.accentBold(spin)} ${s.bold(sanitizeOneLine(mode.label))}`, '', s.dim(msg)];
     pushBox('Working on it...', inner);
   } else if (mode.kind === 'help') {
     const inner: string[] = [
@@ -1170,7 +1139,7 @@ export function renderFrame(model: RenderModel): string[] {
       .join('  ');
 
     const rightRows: readonly string[] = [
-      `${s.accentBold(`${face} dad`)}  ${s.bold(prRef)}  ${s.dim(`[${sha}]`)}`,
+      `${s.accentBold('dad')}  ${s.bold(prRef)}  ${s.dim(`[${sha}]`)}`,
       s.bold(sanitizeOneLine(snapshot.pr.title)),
       `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
       `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
@@ -1209,7 +1178,7 @@ export function renderFrame(model: RenderModel): string[] {
       .join('  ');
 
     const rightRows: readonly string[] = [
-      `${s.accentBold(`${face} dad`)}  ${s.bold(prRef)}  ${sanitizeOneLine(snapshot.pr.title)}  ${s.dim(`[${sha}]`)}`,
+      `${s.accentBold('dad')}  ${s.bold(prRef)}  ${sanitizeOneLine(snapshot.pr.title)}  ${s.dim(`[${sha}]`)}`,
       `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
       `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
       `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${reviewedCount}/${model.story.chapters.length} chapters reviewed`,
@@ -1283,7 +1252,7 @@ export function renderFrame(model: RenderModel): string[] {
 
   const body =
     model.mode.kind !== 'browsing'
-      ? renderModalLines(model, bodyHeight)
+      ? renderModalLines(model, bodyHeight, usePixelHeader)
       : model.activeTab === 'overview'
         ? renderOverviewTab(model, bodyHeight, usePixelHeader)
         : model.activeTab === 'findings'
@@ -1295,9 +1264,6 @@ export function renderFrame(model: RenderModel): string[] {
 
   return [...headerLines, ...banners, ...paddedBody, rule(cols, s), footer];
 }
-
-const LOADING_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
-const LOADING_ASCII_SPINNER = ['|', '/', '-', '\\'] as const;
 
 export interface LoadingStageEntry {
   readonly stage: string;
@@ -1395,27 +1361,25 @@ export function renderLoadingFrame(model: LoadingRenderModel): string[] {
   const safeBackend = model.backendNote ? sanitizeOneLine(model.backendNote) : '';
   const dadPhrase = DAD_COPY.loadingFrames[Math.floor(model.tick / 35) % DAD_COPY.loadingFrames.length]!;
 
-  // Top bar (compact so centered card has generous breathing room)
-  const topLeft = `${s.accentBold(`${face} dad`)}  ${s.bold(safeTarget)}${safeTitle ? `  ${s.dim(safeTitle)}` : ''}`;
-  const topRight = isErr
-    ? s.err(`✗ load failed · ${elapsed}`)
-    : `${s.accentBold(`${spin} reading...`)}  ${s.dim(elapsed)}`;
-  const headerLines: string[] = [fitStyled(`${topLeft}   ${topRight}`, cols), rule(cols, s)];
+  const bodyHeight = Math.max(6, rows - 4);
+  const cardW = Math.max(40, Math.min(cols - 4, 94));
+  const innerW = Math.max(24, cardW - 4);
+  const useHeroArt = s.color && !s.ascii && cols >= 82 && bodyHeight >= 16;
+  const useHeaderArt = !useHeroArt && s.color && !s.ascii && cols >= 62 && bodyHeight >= 11;
+  const useCardArt = useHeroArt || useHeaderArt;
+
+  // Compact top chrome; card carries the mascot, PR details, spinner, and elapsed timer without repeating them.
+  const topLeft = useCardArt ? s.accentBold('dad') : s.accentBold(`${face} dad`);
+  const headerLines: string[] = [fitStyled(topLeft, cols), rule(cols, s)];
 
   const footerText = isErr
     ? `r retry · t accent · ${model.returnToDashboard ? 'q/Esc back to dashboard · Q quit' : 'q/Esc quit'}`
     : `t accent (${s.accent.name}) · ${model.returnToDashboard ? 'q/Esc cancel (back to dashboard) · Q quit' : 'q/Esc cancel'}`;
   const footer = fitStyled(s.dim(footerText), cols);
 
-  const bodyHeight = Math.max(6, rows - headerLines.length - 2);
-  const cardW = Math.max(40, Math.min(cols - 4, 94));
-  const innerW = Math.max(24, cardW - 4);
-  const useHeroArt = s.color && !s.ascii && cols >= 82 && bodyHeight >= 16;
-  const useHeaderArt = !useHeroArt && s.color && !s.ascii && cols >= 62 && bodyHeight >= 11;
-
   const contentLines: string[] = [];
 
-  if (useHeroArt || useHeaderArt) {
+  if (useCardArt) {
     const art = renderDadPixelArt({
       mood,
       size: useHeroArt ? 'hero' : 'header',
@@ -1431,7 +1395,7 @@ export function renderLoadingFrame(model: LoadingRenderModel): string[] {
       '',
       isErr
         ? s.err(s.bold(`Could not load ${safeTarget}`))
-        : `${s.accentBold(spin)} ${s.bold(`Reviewing ${safeTarget}`)}  ${s.dim(elapsed)}`,
+        : `${s.accentBold(spin)} ${s.bold(`Reviewing ${safeTarget}`)}`,
       ...(safeTitle ? [s.dim(safeTitle)] : []),
       ...(safeBackend ? [s.dim(`Engine: ${safeBackend}`)] : []),
       '',
@@ -1449,8 +1413,8 @@ export function renderLoadingFrame(model: LoadingRenderModel): string[] {
   } else {
     contentLines.push(
       isErr
-        ? s.err(s.bold(`${face} Could not load ${safeTarget}`))
-        : `${s.accentBold(`${face} ${spin}`)} ${s.bold(`Reviewing ${safeTarget}`)}  ${s.dim(elapsed)}`,
+        ? s.err(s.bold(`Could not load ${safeTarget}`))
+        : `${s.accentBold(spin)} ${s.bold(`Reviewing ${safeTarget}`)}`,
     );
     if (safeTitle) contentLines.push(s.dim(safeTitle));
     if (safeBackend) contentLines.push(s.dim(`Engine: ${safeBackend}`));

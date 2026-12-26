@@ -232,6 +232,7 @@ export async function runDashboard(options: RunDashboardOptions): Promise<Dashbo
 
       const useHeroHeader = s.color && !s.ascii && cols >= 88 && rows >= 28;
       const useCompactPixelHeader = !useHeroHeader && s.color && !s.ascii && cols >= 80 && rows >= 20;
+      const usePixelHeader = useHeroHeader || useCompactPixelHeader;
       const headerLines: string[] = [];
 
       if (useHeroHeader) {
@@ -245,7 +246,7 @@ export async function runDashboard(options: RunDashboardOptions): Promise<Dashbo
           tick: loadTick,
         });
         const rightRows: readonly string[] = [
-          `${s.accentBold(`${face} dad`)}  ${s.bold('PR Dashboard')}  ${s.dim(`· ${repoLabel}`)}`,
+          `${s.accentBold('dad')}  ${s.bold('PR Dashboard')}  ${s.dim(`· ${repoLabel}`)}`,
           `${authLabel}  ·  ${s.dim(`engine: ${backendLabel}`)}${rateLabel}`,
           tabStrip,
           `${s.dim('Filter query:')} ${sanitizeOneLine(sec.query)}`,
@@ -255,8 +256,8 @@ export async function runDashboard(options: RunDashboardOptions): Promise<Dashbo
               ? `${s.accentFg('Filtered by:')} "${sanitizeOneLine(filterText)}" (${list.length} match${list.length === 1 ? '' : 'es'})  ${s.dim('(/ edit · Esc clear)')}`
               : `${s.dim(`Config: ${shortCfgPath}  (press e to edit custom filters)`)}`,
           '',
-          `${s.dim('Enter open PR · l local branch · a jump PR URL · r refresh · o browser · D demo')}`,
-          `${s.dim('1-9 / Tab switch filter · / search · e edit config · t accent · ? help · q quit')}`,
+          '',
+          '',
           '',
           s.dim(`${DAD_COPY.tagline}  (${s.accent.name})`),
         ];
@@ -275,13 +276,13 @@ export async function runDashboard(options: RunDashboardOptions): Promise<Dashbo
           tick: loadTick,
         });
         const rightRows: readonly string[] = [
-          `${s.accentBold(`${face} dad`)}  ${s.bold('PR Dashboard')}  ${s.dim(`· ${repoLabel}`)}  ${authLabel}`,
+          `${s.accentBold('dad')}  ${s.bold('PR Dashboard')}  ${s.dim(`· ${repoLabel}`)}  ${authLabel}`,
           tabStrip,
           `${s.dim('Query:')} ${sanitizeOneLine(sec.query)}`,
           modal === 'filter'
             ? `${s.accentBold('Search:')} ${sanitizeOneLine(filterText)}_`
             : s.dim(`Config: ${shortCfgPath} (e to edit)`),
-          s.dim('Enter open · 1-9/Tab filters · / search · l local · a jump · r refresh · D demo'),
+          '',
           s.dim(`${DAD_COPY.tagline} (${s.accent.name})`),
         ];
         for (let i = 0; i < art.length; i++) {
@@ -426,8 +427,7 @@ export async function runDashboard(options: RunDashboardOptions): Promise<Dashbo
               s.bold('Preview'),
               '',
               s.dim('Select a PR to inspect its summary and local dad review progress.'),
-              '',
-              s.dim(`Active query: ${sanitizeOneLine(sec.query)}`),
+              ...(!usePixelHeader ? ['', s.dim(`Active query: ${sanitizeOneLine(sec.query)}`)] : []),
             ];
           }
           const prKey = `${selectedPr.owner}/${selectedPr.repo}#${selectedPr.number}`;
