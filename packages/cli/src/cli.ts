@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { CLI_USAGE, runCli as runTuiCli } from '@diffdad/tui/cli';
 import { resolveGitHubToken } from './auth';
 import { getConfigPath, LOCAL_CLIS, readConfig } from './config';
 import { GitHubClient } from './github/client';
@@ -45,14 +46,21 @@ const DAD_JOKES = [
   "Hi diff, I'm dad.",
 ];
 
-const USAGE = `dad - GitHub PRs as narrated stories
+const LEGACY_WEB_HELP_FOOTER = `
+Legacy Web UI (browser mode):
+  dad web <pr>                                      Review a PR in the local web UI (or pass --web to any command)
+  dad daemon [status | install | uninstall]         Run or manage the legacy web Command Center daemon
+  dad web config                                    Print/open the legacy web settings page URL
+  dad cache clear                                   Clear cached legacy web narratives
+  dad web --help                                    Show legacy web UI options and flags
+  dad --version, -v                                 Show installed version
+`;
+
+const USAGE = `dad web - Legacy browser UI (GitHub PRs as narrated stories)
 
 Usage:
-  dad <pr>                           Review a PR (shorthand for dad review)
-  dad review <pr>                    Review a PR. The Recap tab in the UI
-                                     lazily generates an orientation view —
-                                     goal, decisions, blockers, mental model
-                                     — when you first click it.
+  dad web <pr>                       Review a PR in the browser (also: dad --web <pr>)
+  dad web review <pr>                Same as above (explicit subcommand)
   dad daemon                         Start the per-machine review daemon: a
                                      long-lived process that polls GitHub for
                                      review requests and serves the command
@@ -63,10 +71,16 @@ Usage:
                                      survives terminal close and starts at login
                                      (macOS). Idempotent.
   dad daemon uninstall               Remove the launchd agent.
-  dad config                         Print a link to the in-app settings page
+  dad web config                     Print a link to the in-app settings page
                                      (and open it when the daemon is running)
   dad cache clear                    Clear all cached narratives
-  dad --help, -h                     Show this help
+  dad web --help, -h                 Show this help
+
+Flags:
+  --with=claude|codex|pi             Force a specific local AI CLI
+  --no-cache                         Regenerate narrative even if cached
+  --no-open                          Do not auto-open the browser
+  --port=<n>                         Use a specific port
 
 PR argument formats:
   https://github.com/owner/repo/pull/123
@@ -134,10 +148,10 @@ async function resolvePrArg(prArg: string): Promise<ParsedPr | number> {
   return 2;
 }
 
-async function reviewCommand(prArg: string | undefined): Promise<number> {
+async function reviewCommand(prArg: string | undefined, argv: readonly string[]): Promise<number> {
   if (!prArg) {
     console.error('error: missing PR argument');
-    console.error('usage: dad review <pr-url-or-shorthand>');
+    console.error('usage: dad web <pr-url-or-shorthand>');
     return 2;
   }
 
@@ -149,12 +163,12 @@ async function reviewCommand(prArg: string | undefined): Promise<number> {
   if (!token) {
     console.error(`\n  ${a.red}${a.bold}error:${a.reset} no GitHub token found.`);
     console.error(
-      `  ${a.dim}set DIFFDAD_GITHUB_TOKEN, run ${a.cyan}gh auth login${a.reset}${a.dim}, or add one on the Settings page (${a.cyan}dad config${a.reset}${a.dim})\n`,
+      `  ${a.dim}set DIFFDAD_GITHUB_TOKEN, run ${a.cyan}gh auth login${a.reset}${a.dim}, or add one on the Settings page (${a.cyan}dad web config${a.reset}${a.dim})\n`,
     );
     return 1;
   }
 
-  const withFlag = Bun.argv.find((f) => f.startsWith('--with='));
+  const withFlag = argv.find((f) => f.startsWith('--with='));
   if (withFlag) setCliOverride(withFlag.split('=')[1]!);
 
   const config = await readConfig();
@@ -220,7 +234,7 @@ async function reviewCommand(prArg: string | undefined): Promise<number> {
     console.log(`  ${reviewLine}`);
   }
 
-  const noCache = Bun.argv.includes('--no-cache');
+  const noCache = argv.includes('--no-cache');
   const metaHash = computePromptMetaHash(metadata);
   const providerKey = await resolveProviderKey(config);
   const cached = noCache
@@ -261,7 +275,7 @@ async function reviewCommand(prArg: string | undefined): Promise<number> {
   };
 
   const { app, broadcast, refreshRepoContext, blastRadius } = createServer(ctx);
-  const portFlag = Bun.argv.find((f) => f.startsWith('--port='));
+  const portFlag = argv.find((f) => f.startsWith('--port='));
   const port = portFlag ? parseInt(portFlag.split('=')[1] ?? '0') : 0;
   // Loopback only: the server has no auth and serves private data (session prompts, billable AI routes).
   const server = Bun.serve({ fetch: app.fetch, port, hostname: '127.0.0.1', idleTimeout: 255 });
@@ -279,13 +293,13 @@ async function reviewCommand(prArg: string | undefined): Promise<number> {
   const joke = DAD_JOKES[Math.floor(Math.random() * DAD_JOKES.length)];
   console.log(`\n  ${a.italic}${a.gray}"${joke}"${a.reset}\n`);
 
-  if (!Bun.argv.includes('--no-open')) {
+  if (!argv.includes('--no-open')) {
     const { default: open } = await import('open');
     await open(url);
   }
 
   if (!cached) {
-    const withCli = Bun.argv.find((f) => f.startsWith('--with='))?.split('=')[1];
+    const withCli = argv.find((f) => f.startsWith('--with='))?.split('=')[1];
     const { path: aiPath, effectiveConfig } = resolveAiPath(config);
     const envCli = process.env.DIFFDAD_CLI;
     const envCliHint = envCli && LOCAL_CLIS.includes(envCli as (typeof LOCAL_CLIS)[number]) ? envCli : undefined;
@@ -407,14 +421,14 @@ async function reviewCommand(prArg: string | undefined): Promise<number> {
   return 0;
 }
 
-async function daemonCommand(sub?: string): Promise<number> {
-  const portFlag = Bun.argv.find((f) => f.startsWith('--port='));
+async function daemonCommand(sub: string | undefined, argv: readonly string[]): Promise<number> {
+  const portFlag = argv.find((f) => f.startsWith('--port='));
   const port = portFlag ? parseInt(portFlag.split('=')[1] ?? '0', 10) || undefined : undefined;
 
   switch (sub) {
     case undefined:
     case 'start':
-      return await startDaemon({ port, open: !Bun.argv.includes('--no-open') });
+      return await startDaemon({ port, open: !argv.includes('--no-open') });
     case 'status':
       return await daemonStatus(port);
     case 'install': {
@@ -506,15 +520,112 @@ export function classifyCommand(cmd: string | undefined): Command {
   }
 }
 
-async function main(argv: string[]): Promise<number> {
-  if (argv.includes('--help')) {
+const TUI_VALUE_FLAGS = new Set([
+  '--impact',
+  '--state',
+  '--context',
+  '--types',
+  '--pr',
+  '--backend',
+  '--model',
+  '--thinking',
+  '--base',
+  '--poll',
+  '--min-score',
+  '--accent',
+  '--tab',
+]);
+
+export type CliRoute =
+  | { readonly kind: 'version' }
+  | { readonly kind: 'help' }
+  | { readonly kind: 'legacy'; readonly argv: string[] }
+  | { readonly kind: 'tui'; readonly argv: string[] };
+
+/**
+ * Route an invocation between the default TUI CLI (`@diffdad/tui`) and the legacy browser/daemon
+ * CLI. Keeps `dad web ...`, `--web`, `dad daemon ...`, and `dad cache ...` on the legacy path while
+ * sending everything else to the TUI.
+ */
+export function routeInvocation(argv: readonly string[]): CliRoute {
+  const dashDash = argv.indexOf('--');
+  const head = dashDash === -1 ? [...argv] : argv.slice(0, dashDash);
+  const tail = dashDash === -1 ? [] : argv.slice(dashDash);
+
+  const webFlagIndices: number[] = [];
+  let hasVersionFlag = false;
+  let hasHelpFlag = false;
+  let firstPosIdx = -1;
+
+  for (let i = 0; i < head.length; i++) {
+    const arg = head[i]!;
+    if (TUI_VALUE_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (arg === '--web') {
+      webFlagIndices.push(i);
+      continue;
+    }
+    if (arg === '--version') {
+      hasVersionFlag = true;
+      continue;
+    }
+    if (arg === '--help' || arg === '-h') {
+      hasHelpFlag = true;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    if (firstPosIdx === -1) firstPosIdx = i;
+  }
+
+  const firstPos = firstPosIdx === -1 ? undefined : head[firstPosIdx];
+
+  if (webFlagIndices.length > 0) {
+    const drop = new Set(webFlagIndices);
+    if (firstPos === 'web') drop.add(firstPosIdx);
+    const strippedHead = head.filter((_, i) => !drop.has(i));
+    return { kind: 'legacy', argv: [...strippedHead, ...tail] };
+  }
+
+  if (firstPos === 'web') {
+    const strippedHead = head.filter((_, i) => i !== firstPosIdx);
+    return { kind: 'legacy', argv: [...strippedHead, ...tail] };
+  }
+
+  if (firstPos === 'daemon' || firstPos === 'cache') {
+    return { kind: 'legacy', argv: [...argv] };
+  }
+
+  if (hasVersionFlag || (head.length === 1 && (head[0] === '-v' || head[0] === '-V'))) {
+    return { kind: 'version' };
+  }
+
+  if (hasHelpFlag || (firstPos === 'help' && head.length === 1)) {
+    return { kind: 'help' };
+  }
+
+  if (firstPos === 'review') {
+    const strippedHead = head.filter((_, i) => i !== firstPosIdx);
+    return { kind: 'tui', argv: [...strippedHead, ...tail] };
+  }
+
+  return { kind: 'tui', argv: [...argv] };
+}
+
+async function printVersion(): Promise<number> {
+  const pkg = await import('../package.json');
+  console.log(pkg.version ?? '0.0.0');
+  return 0;
+}
+
+async function runLegacyCli(argv: string[]): Promise<number> {
+  if (argv.includes('--help') || argv.includes('-h')) {
     console.log(USAGE);
     return 0;
   }
   if (argv.includes('--version')) {
-    const pkg = await import('../package.json');
-    console.log(pkg.version ?? '0.0.0');
-    return 0;
+    return await printVersion();
   }
 
   const positional = argv.filter((a) => !a.startsWith('--'));
@@ -526,9 +637,7 @@ async function main(argv: string[]): Promise<number> {
   }
 
   if (cmd === '-v' || cmd === '-V') {
-    const pkg = await import('../package.json');
-    console.log(pkg.version ?? '0.0.0');
-    return 0;
+    return await printVersion();
   }
 
   // One-time relocation of durable data (queue + agent-comment threads) out of the legacy ~/.cache
@@ -537,9 +646,9 @@ async function main(argv: string[]): Promise<number> {
 
   switch (classifyCommand(cmd)) {
     case 'review':
-      return await reviewCommand(rest[0]);
+      return await reviewCommand(rest[0], argv);
     case 'daemon':
-      return await daemonCommand(rest[0]);
+      return await daemonCommand(rest[0], argv);
     case 'config':
       return await configCommand(rest[0]);
     case 'cache': {
@@ -552,11 +661,29 @@ async function main(argv: string[]): Promise<number> {
       return 2;
     }
     case 'pr-shorthand':
-      return await reviewCommand(cmd);
+      return await reviewCommand(cmd, argv);
+  }
+}
+
+async function main(route: CliRoute): Promise<number> {
+  switch (route.kind) {
+    case 'version':
+      return await printVersion();
+    case 'help':
+      console.log(`${CLI_USAGE.trimEnd()}\n${LEGACY_WEB_HELP_FOOTER}`);
+      return 0;
+    case 'legacy':
+      return await runLegacyCli(route.argv);
+    case 'tui':
+      return await runTuiCli(route.argv);
   }
 }
 
 if (import.meta.main) {
-  const exitCode = await main(Bun.argv.slice(2));
-  process.exit(exitCode);
+  const route = routeInvocation(Bun.argv.slice(2));
+  const exitCode = await main(route);
+  if (route.kind === 'legacy') {
+    process.exit(exitCode);
+  }
+  process.exitCode = exitCode;
 }

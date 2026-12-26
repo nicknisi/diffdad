@@ -12,7 +12,7 @@
     },
     "packages/cli": {
       "name": "@diffdad/cli",
-      "version": "0.18.0",
+      "version": "0.19.0",
       "bin": {
         "dad": "./src/cli.ts",
       },
@@ -23,6 +23,7 @@
         "@aws-sdk/client-bedrock": "^3",
         "@aws-sdk/credential-providers": "^3",
         "@diffdad/contracts": "workspace:*",
+        "@diffdad/tui": "workspace:*",
         "@modelcontextprotocol/sdk": "^1.29.0",
         "@smithy/shared-ini-file-loader": "^4.6.7",
         "ai": "^4",

@@ -1646,7 +1646,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   });
 
   if (pollIntervalMs > 0) {
-    const setInt = io.setInterval ?? globalThis.setInterval;
+    const setInt = io.setInterval ?? ((fn: () => void, ms: number) => globalThis.setInterval(fn, ms));
     pollTimer = setInt(() => {
       if (!finished) void syncNow();
     }, pollIntervalMs);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifyCommand, formatConfigPointer, parsePrArg } from '../cli';
+import { classifyCommand, formatConfigPointer, parsePrArg, routeInvocation } from '../cli';
 
 describe('classifyCommand', () => {
   it('recognizes daemon as a subcommand', () => {
@@ -115,5 +115,82 @@ describe('parsePrArg', () => {
       expect(parsePrArg('not-a-pr')).toBeNull();
       expect(parsePrArg('https://gitlab.com/o/r/-/merge_requests/1')).toBeNull();
     });
+  });
+});
+
+describe('routeInvocation', () => {
+  it('defaults bare dad, PR refs, and TUI subcommands to the TUI', () => {
+    expect(routeInvocation([])).toEqual({ kind: 'tui', argv: [] });
+    expect(routeInvocation(['owner/repo#123'])).toEqual({ kind: 'tui', argv: ['owner/repo#123'] });
+    expect(routeInvocation(['139', '--no-ai'])).toEqual({ kind: 'tui', argv: ['139', '--no-ai'] });
+    expect(routeInvocation(['demo', '--plain'])).toEqual({ kind: 'tui', argv: ['demo', '--plain'] });
+    expect(routeInvocation(['local', '--base', 'main'])).toEqual({ kind: 'tui', argv: ['local', '--base', 'main'] });
+    expect(routeInvocation(['config', '--edit'])).toEqual({ kind: 'tui', argv: ['config', '--edit'] });
+    expect(routeInvocation(['doctor'])).toEqual({ kind: 'tui', argv: ['doctor'] });
+    expect(routeInvocation(['mcp', '--allow-github-writes'])).toEqual({
+      kind: 'tui',
+      argv: ['mcp', '--allow-github-writes'],
+    });
+  });
+
+  it('routes `dad review <pr>` to the TUI by stripping `review`', () => {
+    expect(routeInvocation(['review', 'owner/repo#123', '--plain'])).toEqual({
+      kind: 'tui',
+      argv: ['owner/repo#123', '--plain'],
+    });
+  });
+
+  it('routes `dad web ...` and `--web` anywhere to the legacy browser CLI', () => {
+    expect(routeInvocation(['web'])).toEqual({ kind: 'legacy', argv: [] });
+    expect(routeInvocation(['web', 'owner/repo#123', '--no-open'])).toEqual({
+      kind: 'legacy',
+      argv: ['owner/repo#123', '--no-open'],
+    });
+    expect(routeInvocation(['web', 'config'])).toEqual({ kind: 'legacy', argv: ['config'] });
+    expect(routeInvocation(['web', '--help'])).toEqual({ kind: 'legacy', argv: ['--help'] });
+    expect(routeInvocation(['--web', '139', '--port=3000'])).toEqual({
+      kind: 'legacy',
+      argv: ['139', '--port=3000'],
+    });
+    expect(routeInvocation(['139', '--web'])).toEqual({ kind: 'legacy', argv: ['139'] });
+    expect(routeInvocation(['review', '139', '--web'])).toEqual({ kind: 'legacy', argv: ['review', '139'] });
+    expect(routeInvocation(['--web', 'web', '139'])).toEqual({ kind: 'legacy', argv: ['139'] });
+  });
+
+  it('keeps `dad daemon` and `dad cache` directly on the legacy CLI', () => {
+    expect(routeInvocation(['daemon'])).toEqual({ kind: 'legacy', argv: ['daemon'] });
+    expect(routeInvocation(['daemon', '--port=4319', '--no-open'])).toEqual({
+      kind: 'legacy',
+      argv: ['daemon', '--port=4319', '--no-open'],
+    });
+    expect(routeInvocation(['--no-open', 'daemon', 'status'])).toEqual({
+      kind: 'legacy',
+      argv: ['--no-open', 'daemon', 'status'],
+    });
+    expect(routeInvocation(['cache', 'clear'])).toEqual({ kind: 'legacy', argv: ['cache', 'clear'] });
+  });
+
+  it('does not treat option values or tokens after `--` as routing commands/flags', () => {
+    expect(routeInvocation(['--context', 'web', '139'])).toEqual({
+      kind: 'tui',
+      argv: ['--context', 'web', '139'],
+    });
+    expect(routeInvocation(['--context', '--web', '139'])).toEqual({
+      kind: 'tui',
+      argv: ['--context', '--web', '139'],
+    });
+    expect(routeInvocation(['--', '--web'])).toEqual({
+      kind: 'tui',
+      argv: ['--', '--web'],
+    });
+  });
+
+  it('handles top-level version and help flags', () => {
+    expect(routeInvocation(['--version'])).toEqual({ kind: 'version' });
+    expect(routeInvocation(['-v'])).toEqual({ kind: 'version' });
+    expect(routeInvocation(['-V'])).toEqual({ kind: 'version' });
+    expect(routeInvocation(['--help'])).toEqual({ kind: 'help' });
+    expect(routeInvocation(['-h'])).toEqual({ kind: 'help' });
+    expect(routeInvocation(['help'])).toEqual({ kind: 'help' });
   });
 });
