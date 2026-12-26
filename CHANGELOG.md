@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/nicknisi/diffdad/compare/v0.20.0...v0.21.0) (2026-12-26)
+
+
+### Features
+
+* **tui:** harden review confinement, grounding, effort/noise, rules, impact, and local MCP desk ([#95](https://github.com/nicknisi/diffdad/issues/95)) ([c9fbdba](https://github.com/nicknisi/diffdad/commit/c9fbdba9b7016cb307ee6d8d29f16caadc3b534c))
+
 ## [0.20.0](https://github.com/nicknisi/diffdad/compare/v0.19.0...v0.20.0) (2026-12-26)
 
 
