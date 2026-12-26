@@ -220,6 +220,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let loadError: string | undefined;
   let lastLoadingFrame: readonly string[] = [];
   let loadCancelled = false;
+  let loadAbort = new AbortController();
   let cancelExitReason: 'back' | 'quit' = returnToDashboard ? 'back' : 'quit';
   let loadTimer: ReturnType<typeof globalThis.setInterval> | undefined;
   let resolveCancel!: () => void;
@@ -302,6 +303,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   const triggerCancel = (reason: 'back' | 'quit'): void => {
     if (loadCancelled) return;
     loadCancelled = true;
+    loadAbort.abort();
     cancelExitReason = reason;
     stopLoadTimer();
     resolveCancel();
@@ -372,6 +374,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   };
 
   while (!loadCancelled) {
+    loadAbort = new AbortController();
     loadStartedAt = now();
     loadTick = 0;
     loadStages = [];
@@ -427,7 +430,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
 
       if (preloadRecap) {
         pushProgress({ stage: 'recap', label: 'building PR recap and checking local traces', state: 'start' });
-        const generated = await raceCancel(recapEngine.generateRecap(snapshot));
+        const generated = await raceCancel(recapEngine.generateRecap(snapshot, { signal: loadAbort.signal }));
         if (loadCancelled || !generated) break;
         recap = generated.recap;
         traces = generated.traces;
@@ -593,6 +596,9 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let pendingSnapshotUpdate: { readonly snapshot: PrSnapshot; readonly reason: string } | null = null;
   const expandedThreadIds = new Set<number>();
   let showVerificationLedger = false;
+  let recapAbort: AbortController | null = null;
+  let recapLoadingTick = 0;
+  let recapTimer: ReturnType<typeof globalThis.setInterval> | undefined;
   let statusMessage: string | null = null;
   let conflictNotice: LiveConflictNotice | null = null;
   let syncStatus: SyncStatus = {
@@ -644,6 +650,8 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       pendingUpdateLabel: pendingSnapshotUpdate?.reason ?? null,
       expandedThreadIds,
       showVerificationLedger,
+      recapLoading: recapAbort !== null,
+      recapLoadingTick,
       style: createStyleKit({
         color: io.color,
         truecolor: io.truecolor,
@@ -899,20 +907,54 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
   };
 
+  const stopRecapTimer = (): void => {
+    if (recapTimer !== undefined) {
+      unschedule(recapTimer);
+      recapTimer = undefined;
+    }
+  };
+
+  const cancelRecap = (notify = true): void => {
+    if (!recapAbort) return;
+    const active = recapAbort;
+    recapAbort = null;
+    stopRecapTimer();
+    active.abort();
+    if (notify && !finished) {
+      statusMessage = 'Canceled PR Recap generation.';
+      render();
+    }
+  };
+
   const loadRecapOnDemand = async (): Promise<void> => {
-    dispatch({ type: 'startLoading', label: 'Generating PR Recap...' });
+    if (recapAbort) return;
+    const controller = new AbortController();
+    recapAbort = controller;
+    recapLoadingTick = 0;
+    stopRecapTimer();
+    recapTimer = schedule(() => {
+      if (finished || recapAbort !== controller) return;
+      recapLoadingTick += 1;
+      render();
+    }, LOADING_TICK_MS);
+    (recapTimer as unknown as { unref?: () => void })?.unref?.();
     render();
     try {
-      const generated = await recapEngine.generateRecap(snapshot);
+      const generated = await recapEngine.generateRecap(snapshot, { signal: controller.signal });
+      if (controller.signal.aborted || recapAbort !== controller || finished) return;
       recap = generated.recap;
       traces = generated.traces;
       statusMessage = 'Recap ready.';
     } catch (err) {
+      if (controller.signal.aborted || recapAbort !== controller || finished) return;
       const message = err instanceof Error ? err.message : String(err);
       applySyncError(`Recap generation failed: ${message}`);
     } finally {
-      dispatch({ type: 'finishLoading' });
-      render();
+      if (recapAbort === controller) {
+        recapAbort = null;
+        stopRecapTimer();
+        if (!finished) render();
+      }
     }
   };
 
@@ -924,6 +966,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   const cleanupAndResolve = (): void => {
     if (finished) return;
     finished = true;
+    cancelRecap(false);
     unsubKey?.();
     unsubResize?.();
     unsubSync?.();
@@ -1669,6 +1712,10 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
 
     if (mode.kind === 'loading') {
       if (key === 'q') dispatch({ type: 'quit' });
+      else if (key === '\u001b') {
+        dispatch({ type: 'closeModal' });
+        render();
+      }
       return;
     }
 
@@ -1715,7 +1762,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       activeTab = 'recap';
       detailScroll = 0;
       render();
-      if (!recap) {
+      if (!recap && !recapAbort) {
         void loadRecapOnDemand();
       }
       return;
@@ -1780,8 +1827,12 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       render();
       return;
     }
-    // U6: Strict single-step Esc cascade: range -> line cursor -> inline finding -> focus mode -> All Files.
+    // U6: Strict single-step Esc cascade: recap cancel -> range -> line cursor -> inline finding -> focus mode -> All Files.
     if (key === '\u001b') {
+      if (activeTab === 'recap' && recapAbort) {
+        cancelRecap(true);
+        return;
+      }
       if (rangeAnchorIndex !== null) {
         rangeAnchorIndex = null;
         statusMessage = 'Cleared range selection.';

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createDismissalRecord } from './review-engine/learned.ts';
 import { review } from './review-engine/review.ts';
-import type { Host } from './review-engine/types.ts';
+import type { Host, ProgressEvent } from './review-engine/types.ts';
 
 describe('A2: grounding post-checks, bounded closing turns, rules lens, and soft dismissal prior', () => {
   it('relocates XML-escaped anchorText within +/-30 lines and drops ungrounded anchors or wrong-scope ruleRefs', async () => {
@@ -83,7 +83,7 @@ describe('A2: grounding post-checks, bounded closing turns, rules lens, and soft
     assert.ok(res.dropped.some((d) => d.finding.title === 'Out of scope rule' && /ruleRef/i.test(d.reason)));
   });
 
-  it('caps closing turns at 2 and stops early when open item count fails to shrink', async () => {
+  it('caps closing turns at 1 and narrows closing prompt diff to only open files', async () => {
     const diff = [
       'diff --git a/src/a.ts b/src/a.ts',
       '--- a/src/a.ts',
@@ -106,7 +106,7 @@ describe('A2: grounding post-checks, bounded closing turns, rules lens, and soft
       '',
     ].join('\n');
 
-    // Case 1: Progressing across 2 turns stops cleanly at cap = 2 even if 1 item remains open.
+    // Case 1: Caps closing turns at 1 even when multiple open files remain.
     let closingTurns1 = 0;
     await review(
       { diff, head: 'h-cap', quick: true },
@@ -119,19 +119,18 @@ describe('A2: grounding post-checks, bounded closing turns, rules lens, and soft
           }
           if (req.lens === 'general:closing') {
             closingTurns1 += 1;
-            const file = closingTurns1 === 1 ? 'src/a.ts' : 'src/b.ts';
-            return { text: JSON.stringify({ findings: [], covered: [file], unchecked: [] }) };
+            return { text: JSON.stringify({ findings: [], covered: ['src/a.ts'], unchecked: [] }) };
           }
           return { text: '{"findings":[]}' };
         },
       },
     );
-    assert.equal(closingTurns1, 2, 'must cap closing turns at 2');
+    assert.equal(closingTurns1, 1, 'must cap closing turns at 1');
 
-    // Case 2: Non-shrinking open count stops immediately after 1st closing turn.
-    let closingTurns2 = 0;
+    // Case 2: Narrows closing diff to only uncovered/unchecked files (excludes already-covered files).
+    let narrowedPrompt = '';
     await review(
-      { diff, head: 'h-stall', quick: true },
+      { diff, head: 'h-narrow', quick: true },
       {
         tools: ['read'],
         readBase: async () => undefined,
@@ -146,21 +145,44 @@ describe('A2: grounding post-checks, bounded closing turns, rules lens, and soft
             };
           }
           if (req.lens === 'general:closing') {
-            closingTurns2 += 1;
-            // Returns same unchecked item without making progress.
-            return {
-              text: JSON.stringify({
-                findings: [],
-                covered: [],
-                unchecked: [{ path: 'src/c.ts', what: 'still needs check' }],
-              }),
-            };
+            narrowedPrompt = req.prompt;
+            return { text: JSON.stringify({ findings: [], covered: ['src/c.ts'], unchecked: [] }) };
           }
           return { text: '{"findings":[]}' };
         },
       },
     );
-    assert.equal(closingTurns2, 1, 'must stop immediately when open item count does not shrink');
+    assert.ok(narrowedPrompt.includes('src/c.ts'), 'closing prompt must include unchecked file diff');
+    assert.equal(narrowedPrompt.includes('export const a2 = 2;'), false, 'must omit already-covered src/a.ts diff');
+    assert.equal(narrowedPrompt.includes('export const b2 = 2;'), false, 'must omit already-covered src/b.ts diff');
+
+    // Case 3: Pathless unchecked item still receives full unit diff.
+    let fullPrompt = '';
+    await review(
+      { diff, head: 'h-pathless', quick: true },
+      {
+        tools: ['read'],
+        readBase: async () => undefined,
+        run: async (req) => {
+          if (req.lens === 'general') {
+            return {
+              text: JSON.stringify({
+                findings: [],
+                covered: ['src/a.ts', 'src/b.ts', 'src/c.ts'],
+                unchecked: [{ what: 'cross-file invariant check' }],
+              }),
+            };
+          }
+          if (req.lens === 'general:closing') {
+            fullPrompt = req.prompt;
+            return { text: JSON.stringify({ findings: [], covered: [], unchecked: [] }) };
+          }
+          return { text: '{"findings":[]}' };
+        },
+      },
+    );
+    assert.ok(fullPrompt.includes('export const a2 = 2;'), 'pathless unchecked item must keep full unit diff');
+    assert.ok(fullPrompt.includes('export const c2 = 2;'), 'pathless unchecked item must keep full unit diff');
   });
 
   it('passes <dismissed-before> prior without suppressing confirmed P0 blockers', async () => {
@@ -278,5 +300,77 @@ describe('A2: grounding post-checks, bounded closing turns, rules lens, and soft
     assert.equal(res.coverage.failed.length, 0, 'closing-turn failure must not poison coverage.failed');
     assert.equal(res.findings.length, 1, 'ruleRef citing active prose source REVIEW.md must be accepted');
     assert.equal(res.score, 4, 'P2-only clean review must score 4, not be capped to 3');
+  });
+
+  it('emits distinct review, integration, and verify progress stages with live completion counts', async () => {
+    const diff = [
+      'diff --git a/src/a.ts b/src/a.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -1,1 +1,2 @@',
+      ' export const a = 1;',
+      '+export const a2 = 2;',
+      'diff --git a/src/b.ts b/src/b.ts',
+      '--- a/src/b.ts',
+      '+++ b/src/b.ts',
+      '@@ -1,1 +1,2 @@',
+      ' export const b = 1;',
+      '+export const b2 = 2;',
+      '',
+    ].join('\n');
+
+    const events: ProgressEvent[] = [];
+    await review(
+      { diff, head: 'h-progress' },
+      {
+        tools: [],
+        progress: (ev) => events.push(ev),
+        readBase: async () => undefined,
+        run: async (req) => {
+          if (req.lens === 'general') {
+            return {
+              text: JSON.stringify({
+                findings: [
+                  {
+                    priority: 'P1',
+                    path: 'src/a.ts',
+                    line: 2,
+                    title: 'Bad constant',
+                    why: 'Breaks caller',
+                    fix: 'Restore value',
+                  },
+                ],
+                covered: ['src/a.ts', 'src/b.ts'],
+                unchecked: [],
+              }),
+            };
+          }
+          if (req.lens === 'verify') {
+            return { text: JSON.stringify({ findings: [{ n: 1, block: 90, mention: 95, why: 'Confirmed' }] }) };
+          }
+          return { text: JSON.stringify({ findings: [], covered: ['src/a.ts', 'src/b.ts'], unchecked: [] }) };
+        },
+      },
+    );
+
+    const reviewDoneIdx = events.findIndex((e) => e.stage === 'review' && e.state === 'done');
+    const integrationStartIdx = events.findIndex((e) => e.stage === 'integration' && e.state === 'start');
+    const integrationDoneIdx = events.findIndex((e) => e.stage === 'integration' && e.state === 'done');
+    const verifyStartIdx = events.findIndex((e) => e.stage === 'verify' && e.state === 'start');
+    const verifyDoneIdx = events.findIndex((e) => e.stage === 'verify' && e.state === 'done');
+
+    assert.ok(reviewDoneIdx >= 0, 'Wave 1 review stage must complete');
+    assert.ok(integrationStartIdx > reviewDoneIdx, 'Wave 2 must start under its own integration stage after Wave 1');
+    assert.ok(integrationDoneIdx > integrationStartIdx, 'Wave 2 integration stage must complete');
+    assert.ok(verifyStartIdx > integrationDoneIdx, 'Wave 3 verify stage must start after Wave 2');
+    assert.ok(verifyDoneIdx > verifyStartIdx, 'Wave 3 verify stage must complete');
+    assert.ok(
+      events.some((e) => e.stage === 'review' && e.label.includes('1/2 done')),
+      'Wave 1 must report incremental batch/lens completion counts',
+    );
+    assert.ok(
+      events.some((e) => e.stage === 'verify' && e.label.includes('1/2 passes')),
+      'Wave 3 must report incremental verify pass completion counts',
+    );
   });
 });

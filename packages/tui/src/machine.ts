@@ -386,6 +386,7 @@ export const DAD_TUI_STATES: DadTuiMachineTable = {
   loading: {
     ...ALL_IGNORED,
     quit: CLOSE_CLEAN,
+    closeModal: () => ({ kind: 'browsing' }),
     tick: (state) => ({ ...state, tick: state.tick + 1 }),
     finishLoading: () => ({ kind: 'browsing' }),
     showCelebration: (_state, event) => ({

@@ -90,6 +90,10 @@ export interface RenderModel {
   readonly expandedThreadIds?: ReadonlySet<number>;
   /** Toggle full verification ledger in Findings tab (`L`). */
   readonly showVerificationLedger?: boolean;
+  /** True while on-demand PR Recap is generating in the background (non-blocking). */
+  readonly recapLoading?: boolean;
+  /** Animation tick for the inline Recap spinner. */
+  readonly recapLoadingTick?: number;
   readonly style: StyleKit;
 }
 
@@ -307,7 +311,7 @@ export function openFindingMarkers(threads: readonly InlineThread[]): Set<string
 
 function moodFor(model: RenderModel): DadMood {
   if (model.mode.kind === 'celebration') return 'wink';
-  if (model.mode.kind === 'loading') return 'reading';
+  if (model.mode.kind === 'loading' || (model.recapLoading && model.activeTab === 'recap')) return 'reading';
   if (model.syncStatus.state === 'error') return 'error';
   if (model.syncStatus.state === 'syncing') return 'syncing';
   const openBlockers = model.review.findings.filter(
@@ -1182,6 +1186,19 @@ function renderRecapTab(model: RenderModel, bodyHeight: number): string[] {
   lines.push(fitStyled(`${s.bold('PR Recap & Local Agent Intent')}  ${s.dim('(on-demand comprehension)')}`, cols));
   lines.push(rule(cols, s));
 
+  if (model.recapLoading) {
+    const tick = model.recapLoadingTick ?? 0;
+    const pool = s.ascii ? LOADING_ASCII_SPINNER : LOADING_SPINNER_FRAMES;
+    const spin = pool[tick % pool.length] ?? '*';
+    const label = recap ? 'Refreshing PR Recap...' : 'Generating PR Recap...';
+    const msg = DAD_COPY.loadingFrames[Math.floor(tick / 12) % DAD_COPY.loadingFrames.length]!;
+    lines.push(fitStyled(`  ${s.accentBold(spin)} ${s.bold(label)}  ${s.dim('Esc cancel · 1/2 switch tabs')}`, cols));
+    if (!recap) {
+      lines.push(fitStyled(`    ${s.dim(msg)}`, cols));
+      return lines;
+    }
+  }
+
   const remaining = Math.max(4, bodyHeight - lines.length);
   if (!recap) {
     lines.push(fitStyled(s.dim(`  ${DAD_COPY.emptyRecap}`), cols));
@@ -1210,7 +1227,7 @@ function renderRecapTab(model: RenderModel, bodyHeight: number): string[] {
   return lines;
 }
 
-function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
+function renderModalLines(model: RenderModel, bodyHeight: number, headerHasPixelArt = false): string[] {
   const { mode, cols, snapshot, localState, style: s } = model;
   const lines: string[] = [];
   const boxW = Math.max(24, Math.min(cols - 2, 86));
@@ -1316,17 +1333,7 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
     }
     pushBox('Submit GitHub Review', inner);
   } else if (mode.kind === 'celebration') {
-    const useHero = s.color && !s.ascii && bodyHeight >= 15 && cols >= 64;
-    const art = renderDadPixelArt({
-      mood: 'wink',
-      size: useHero ? 'hero' : 'mini',
-      color: s.color,
-      truecolor: s.truecolor,
-      ascii: s.ascii,
-      accent: s.accent,
-    });
     const textCol: string[] = [
-      '',
       `${s.accentBold(dadFaceInline('wink', s.ascii))}  ${s.ok(s.bold(mode.message))}`,
       '',
       sanitizeOneLine(mode.detail),
@@ -1334,15 +1341,29 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
       '',
       s.dim('Press Enter or Esc to return to the PR.'),
     ];
-    const rowCount = Math.max(art.length, textCol.length);
-    const padArt = ' '.repeat(useHero ? 22 : s.color && !s.ascii ? 16 : 10);
-    const inner: string[] = [];
-    for (let i = 0; i < rowCount; i++) {
-      const left = art[i] ?? padArt;
-      const right = textCol[i] ?? '';
-      inner.push(right ? `${left}   ${right}` : left);
+    if (headerHasPixelArt) {
+      pushBox('Review Approved', ['', ...textCol]);
+    } else {
+      const useHero = s.color && !s.ascii && bodyHeight >= 15 && cols >= 64;
+      const art = renderDadPixelArt({
+        mood: 'wink',
+        size: useHero ? 'hero' : 'mini',
+        color: s.color,
+        truecolor: s.truecolor,
+        ascii: s.ascii,
+        accent: s.accent,
+      });
+      const paddedText = ['', ...textCol];
+      const rowCount = Math.max(art.length, paddedText.length);
+      const padArt = ' '.repeat(useHero ? 22 : s.color && !s.ascii ? 16 : 10);
+      const inner: string[] = [];
+      for (let i = 0; i < rowCount; i++) {
+        const left = art[i] ?? padArt;
+        const right = paddedText[i] ?? '';
+        inner.push(right ? `${left}   ${right}` : left);
+      }
+      pushBox('Review Approved', inner);
     }
-    pushBox('Review Approved', inner);
   } else if (mode.kind === 'demoEvents') {
     const inner: string[] = [
       'Trigger a simulated live GitHub sync event (zero network calls):',
@@ -1357,23 +1378,36 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
     ];
     pushBox('Demo Live GitHub Event Simulator', inner);
   } else if (mode.kind === 'loading') {
-    const useHero = s.color && !s.ascii && bodyHeight >= 15 && cols >= 64;
-    const art = renderDadPixelArt({
-      mood: 'reading',
-      size: useHero ? 'hero' : 'mini',
-      color: s.color,
-      truecolor: s.truecolor,
-      ascii: s.ascii,
-      accent: s.accent,
-      tick: mode.tick,
-    });
+    const pool = s.ascii ? LOADING_ASCII_SPINNER : LOADING_SPINNER_FRAMES;
+    const spin = pool[mode.tick % pool.length] ?? '*';
     const msg = DAD_COPY.loadingFrames[mode.tick % DAD_COPY.loadingFrames.length]!;
-    const textCol: string[] = ['', s.bold(sanitizeOneLine(mode.label)), '', s.dim(msg)];
-    const inner: string[] = [];
-    for (let i = 0; i < Math.max(art.length, textCol.length); i++) {
-      inner.push(`${art[i] ?? ''}   ${textCol[i] ?? ''}`.trimEnd());
+    if (headerHasPixelArt) {
+      pushBox('Working on it...', [
+        '',
+        `${s.accentBold(spin)} ${s.bold(sanitizeOneLine(mode.label))}`,
+        '',
+        s.dim(msg),
+        '',
+        s.dim('Esc cancel · q quit'),
+      ]);
+    } else {
+      const useHero = s.color && !s.ascii && bodyHeight >= 15 && cols >= 64;
+      const art = renderDadPixelArt({
+        mood: 'reading',
+        size: useHero ? 'hero' : 'mini',
+        color: s.color,
+        truecolor: s.truecolor,
+        ascii: s.ascii,
+        accent: s.accent,
+        tick: mode.tick,
+      });
+      const textCol: string[] = ['', `${s.accentBold(spin)} ${s.bold(sanitizeOneLine(mode.label))}`, '', s.dim(msg)];
+      const inner: string[] = [];
+      for (let i = 0; i < Math.max(art.length, textCol.length); i++) {
+        inner.push(`${art[i] ?? ''}   ${textCol[i] ?? ''}`.trimEnd());
+      }
+      pushBox('Working on it...', inner);
     }
-    pushBox('Working on it...', inner);
   } else if (mode.kind === 'palette') {
     const matches = filterPaletteEntries(buildPaletteEntries(model), mode.query);
     const clamped = Math.min(mode.cursor, Math.max(0, matches.length - 1));
@@ -1436,7 +1470,8 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
 export function renderFrame(model: RenderModel): string[] {
   const { cols, rows, snapshot, review, round, localState, syncStatus, style: s } = model;
   const mood = moodFor(model);
-  const tick = model.mode.kind === 'loading' ? model.mode.tick : 0;
+  const tick = model.mode.kind === 'loading' ? model.mode.tick : model.recapLoading ? (model.recapLoadingTick ?? 0) : 0;
+  const recapTabLabel = model.recapLoading ? '3 Recap…' : '3 Recap';
 
   const prRef = `${sanitizeOneLine(snapshot.pr.owner)}/${sanitizeOneLine(snapshot.pr.repo)}#${snapshot.pr.number}`;
   const face = dadFaceInline(mood, s.ascii, tick);
@@ -1488,7 +1523,7 @@ export function renderFrame(model: RenderModel): string[] {
     const rightRows: readonly string[] = [
       `${s.accentBold(`${face} dad`)}  ${s.bold(prRef)}  ${s.dim(`[${sha}]`)}`,
       s.bold(sanitizeOneLine(snapshot.pr.title)),
-      `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
+      `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', recapTabLabel)}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
       `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
       `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}${effortStr}  ·  ${reviewedCount}/${model.story.chapters.length} reviewed`,
       '',
@@ -1527,7 +1562,7 @@ export function renderFrame(model: RenderModel): string[] {
 
     const rightRows: readonly string[] = [
       `${s.accentBold(`${face} dad`)}  ${s.bold(prRef)}  ${sanitizeOneLine(snapshot.pr.title)}  ${s.dim(`[${sha}]`)}`,
-      `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
+      `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', recapTabLabel)}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
       `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
       `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}${effortStr}  ·  ${reviewedCount}/${model.story.chapters.length} reviewed`,
       tldrLines[0] ?? '',
@@ -1546,7 +1581,7 @@ export function renderFrame(model: RenderModel): string[] {
     );
     headerLines.push(
       fitStyled(
-        `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')} ${checksBadge(snapshot.checks, s)} · ${roundBadge(round, s)} · ${syncBadge(syncStatus, s)}${draftBadge}`,
+        `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', recapTabLabel)} ${checksBadge(snapshot.checks, s)} · ${roundBadge(round, s)} · ${syncBadge(syncStatus, s)}${draftBadge}`,
         cols,
       ),
     );
@@ -1610,7 +1645,7 @@ export function renderFrame(model: RenderModel): string[] {
 
   const body =
     model.mode.kind !== 'browsing'
-      ? renderModalLines(model, bodyHeight)
+      ? renderModalLines(model, bodyHeight, usePixelHeader)
       : model.activeTab === 'overview'
         ? renderOverviewTab(model, bodyHeight, usePixelHeader)
         : model.activeTab === 'findings'

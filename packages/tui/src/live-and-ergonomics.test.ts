@@ -26,6 +26,8 @@ import {
   validateCommentRange,
 } from './diff-parser.ts';
 import {
+  DEFAULT_REVIEW_THINKING,
+  DEFAULT_SUMMARY_THINKING,
   HeuristicReviewEngine,
   HeuristicStoryEngine,
   LiveRecapEngine,
@@ -38,6 +40,8 @@ import { GhGitHubSyncAdapter, LocalGitSyncAdapter, pickPrInteractive, resolveGit
 import { findLocalTraces } from './local-trace.ts';
 import { registerDadExtension, type PiExtensionAPI } from './pi.ts';
 import type { Host as ReviewCoreHost } from './review-engine/types.ts';
+import { createStyleKit } from './brand.ts';
+import { renderFrame } from './render.ts';
 import { stripAnsi } from './sanitize.ts';
 import { startDadTui, type TuiIO } from './tui.ts';
 import type { OpenPrSummary } from './types.ts';
@@ -1012,5 +1016,153 @@ describe('Loading screen: immediate frame 0, live ProgressEvents, instant q canc
     assert.match(stripAnsi(recoveredSession.getLastFrame().join('\n')), /Overview/);
     recoveredSession.close();
     await recoveredSession.done;
+  });
+
+  it('defaults pi thinking to medium for review and low for story/recap while honoring explicit overrides', async () => {
+    const bundle = buildDemoFixture();
+    const spawnedArgs: string[][] = [];
+    const makePiStdout = (json: unknown): string =>
+      `${JSON.stringify({
+        type: 'message_end',
+        message: {
+          role: 'assistant',
+          provider: 'test',
+          model: 'fast-model',
+          content: [{ type: 'text', text: JSON.stringify(json) }],
+        },
+      })}\n`;
+
+    const runtime = {
+      hasCommand: () => true,
+      spawn: async (_cmd: 'pi' | 'claude' | 'codex', args: readonly string[]) => {
+        spawnedArgs.push([...args]);
+        return { stdout: makePiStdout({ findings: [] }), stderr: '', code: 0 };
+      },
+    };
+
+    const reviewEngine = new LiveReviewEngine({ backend: 'pi', quick: true, allowLocalTools: false, runtime });
+    await reviewEngine.runReview(bundle.snapshot);
+    assert.ok(spawnedArgs.length >= 1);
+    const reviewIdx = spawnedArgs[0]!.indexOf('--thinking');
+    assert.equal(spawnedArgs[0]![reviewIdx + 1], DEFAULT_REVIEW_THINKING);
+
+    const explicitReviewEngine = new LiveReviewEngine({
+      backend: 'pi',
+      thinking: 'high',
+      quick: true,
+      allowLocalTools: false,
+      runtime,
+    });
+    spawnedArgs.length = 0;
+    await explicitReviewEngine.runReview(bundle.snapshot);
+    assert.equal(spawnedArgs[0]![spawnedArgs[0]!.indexOf('--thinking') + 1], 'high');
+
+    // Story + Recap default to low when host has no explicit thinking, and honor explicit thinking when set.
+    const hostCalls: (string | undefined)[] = [];
+    const storyRecapRuntime = {
+      hasCommand: () => true,
+      spawn: async (_cmd: 'pi' | 'claude' | 'codex', args: readonly string[]) => {
+        const idx = args.indexOf('--thinking');
+        hostCalls.push(idx >= 0 ? args[idx + 1] : undefined);
+        return { stdout: makePiStdout({ goal: 'Test recap', tldr: 'Test', chapters: [] }), stderr: '', code: 0 };
+      },
+    };
+    const defaultHost = createModelHost({ backend: 'pi', runtime: storyRecapRuntime });
+    const rev = await new HeuristicReviewEngine().runReview(bundle.snapshot);
+    await new LiveStoryEngine({ host: defaultHost }).generateStory(bundle.snapshot, rev);
+    await new LiveRecapEngine({ host: defaultHost, traceRoots: [] }).generateRecap(bundle.snapshot);
+    assert.deepEqual(hostCalls, [DEFAULT_SUMMARY_THINKING, DEFAULT_SUMMARY_THINKING]);
+
+    hostCalls.length = 0;
+    const explicitHost = createModelHost({ backend: 'pi', thinking: 'high', runtime: storyRecapRuntime });
+    await new LiveRecapEngine({ host: explicitHost, traceRoots: [] }).generateRecap(bundle.snapshot);
+    assert.deepEqual(hostCalls, ['high']);
+  });
+
+  it('keeps Recap generation inline and non-blocking (tab switch + Esc abort) and never duplicates hero Dad art', async () => {
+    const bundle = buildDemoFixture();
+    const demoEngines = createDemoEngines(bundle);
+    let recapCalls = 0;
+    let lastSignal: AbortSignal | undefined;
+    let resolveRecap!: (value: Awaited<ReturnType<typeof demoEngines.recapEngine.generateRecap>>) => void;
+
+    const harness = createTestHarness(120, 38);
+    const session = await startDadTui({
+      io: harness.io,
+      github: new FakeGitHubSyncAdapter(bundle.snapshot),
+      reviewEngine: demoEngines.reviewEngine,
+      storyEngine: demoEngines.storyEngine,
+      recapEngine: {
+        generateRecap: (_snap, opts) => {
+          recapCalls += 1;
+          lastSignal = opts?.signal;
+          return new Promise((resolve) => {
+            resolveRecap = resolve;
+          });
+        },
+      },
+    });
+
+    try {
+      // Trigger on-demand Recap on tab 3 while staying in browsing mode.
+      harness.sendKey('3');
+      const recapFrame = stripAnsi(session.getLastFrame().join('\n'));
+      assert.equal(session.getModel().mode.kind, 'browsing', 'Recap generation must not lock TUI in loading modal');
+      assert.equal(session.getModel().recapLoading, true);
+      assert.match(recapFrame, /Generating PR Recap\.\.\./);
+      assert.match(recapFrame, /Esc cancel · 1\/2 switch tabs/);
+      assert.equal(recapFrame.includes('Working on it...'), false, 'must not render blocking Working on it... modal');
+      // Hero pixel art has 10 rows of half-blocks in header only (never duplicated into a second 10-row portrait below).
+      const pixelRows = session.getLastFrame().filter((line) => line.includes('▀')).length;
+      assert.equal(pixelRows, 10, 'must render only the single header hero Dad portrait, never a duplicate');
+
+      // User can switch freely to tabs 1 and 2 while Recap runs in the background.
+      harness.sendKey('1');
+      assert.equal(session.getModel().activeTab, 'overview');
+      assert.match(stripAnsi(session.getLastFrame().join('\n')), /3 Recap…/);
+      harness.sendKey('2');
+      assert.equal(session.getModel().activeTab, 'findings');
+
+      // Returning to tab 3 does not duplicate the in-flight Recap request.
+      harness.sendKey('3');
+      assert.equal(recapCalls, 1);
+
+      // Pressing Esc on Recap cancels the in-flight request via AbortSignal.
+      harness.sendKey('\u001b');
+      assert.equal(lastSignal?.aborted, true, 'Esc must abort the Recap AbortSignal');
+      assert.equal(session.getModel().recapLoading, false);
+      assert.match(stripAnsi(session.getLastFrame().join('\n')), /Canceled PR Recap generation\./);
+
+      // Late resolution of the cancelled promise must not clobber recap state.
+      resolveRecap(await demoEngines.recapEngine.generateRecap(bundle.snapshot));
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(session.getModel().recap, null);
+
+      // Also verify modal loading/celebration frames omit duplicate hero art when header already has pixel art.
+      const baseModel = session.getModel();
+      const loadingModalLines = renderFrame({
+        ...baseModel,
+        mode: { kind: 'loading', label: 'Working...', tick: 0 },
+        style: createStyleKit({ color: true, truecolor: true, ascii: false, accentId: 'dadcore' }),
+      });
+      assert.equal(
+        loadingModalLines.filter((line) => line.includes('▀')).length,
+        10,
+        'loading modal must not duplicate hero Dad pixel art when header already shows it',
+      );
+      const celebrationModalLines = renderFrame({
+        ...baseModel,
+        mode: { kind: 'celebration', message: 'Approved', detail: 'Nice work' },
+        style: createStyleKit({ color: true, truecolor: true, ascii: false, accentId: 'dadcore' }),
+      });
+      assert.equal(
+        celebrationModalLines.filter((line) => line.includes('▀')).length,
+        10,
+        'celebration modal must not duplicate hero Dad pixel art when header already shows it',
+      );
+    } finally {
+      session.close();
+      await session.done;
+    }
   });
 });

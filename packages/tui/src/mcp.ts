@@ -21,6 +21,7 @@ import { scoreCodeRabbitThreads } from './ci-publish.ts';
 import { buildDashboardSections, loadDadConfig, type DashboardSection } from './config.ts';
 import { parsePrRef, type ParsedPrRef, type RepoSlug } from './diff-parser.ts';
 import {
+  DEFAULT_THINKING_CACHE_KEY,
   HeuristicReviewEngine,
   HeuristicStoryEngine,
   LiveRecapEngine,
@@ -754,7 +755,8 @@ export class DadMcpServer {
           ...(this.#options.fetch ? { fetch: this.#options.fetch } : {}),
         },
       });
-      modelKey = `${host.backend}:${host.model ?? 'default'}:${opts.quick ? 'quick' : 'full'}:${opts.noTools ? 'notools' : 'tools'}:${opts.impact}`;
+      const thinkingKey = opts.thinking?.trim() || DEFAULT_THINKING_CACHE_KEY;
+      modelKey = `${host.backend}:${host.model ?? 'default'}:${thinkingKey}:${opts.quick ? 'quick' : 'full'}:${opts.noTools ? 'notools' : 'tools'}:${opts.impact}`;
     } catch (err) {
       if (opts.backend !== 'auto') throw err;
     }

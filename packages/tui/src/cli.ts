@@ -27,6 +27,7 @@ import { createDashboardMemory, runDashboard } from './dashboard.ts';
 import { runDadMcpStdio } from './mcp.ts';
 import { parsePrRef, synthesizeUnifiedDiff, type ParsedPrRef } from './diff-parser.ts';
 import {
+  DEFAULT_THINKING_CACHE_KEY,
   HeuristicReviewEngine,
   HeuristicStoryEngine,
   LiveRecapEngine,
@@ -195,7 +196,8 @@ function buildLiveEngines(options: {
         ...(options.fetch ? { fetch: options.fetch } : {}),
       },
     });
-    modelKey = `${host.backend}:${host.model ?? 'default'}:${options.quick ? 'quick' : 'full'}:${options.noTools ? 'notools' : 'tools'}:${options.impact}`;
+    const thinkingKey = options.thinking?.trim() || DEFAULT_THINKING_CACHE_KEY;
+    modelKey = `${host.backend}:${host.model ?? 'default'}:${thinkingKey}:${options.quick ? 'quick' : 'full'}:${options.noTools ? 'notools' : 'tools'}:${options.impact}`;
     note = `${host.backend}${host.model ? ` (${host.model})` : ''}`;
   } catch (err) {
     if (options.backend !== 'auto') throw err;
