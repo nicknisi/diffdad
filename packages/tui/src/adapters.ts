@@ -113,7 +113,10 @@ export interface StoryEngineAdapter {
 
 /** Pluggable on-demand Recap + verified local session intent engine. */
 export interface RecapEngineAdapter {
-  generateRecap(snapshot: PrSnapshot): Promise<{
+  generateRecap(
+    snapshot: PrSnapshot,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{
     readonly recap: RecapDocument;
     readonly traces: readonly TraceSessionSummary[];
   }>;

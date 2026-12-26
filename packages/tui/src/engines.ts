@@ -46,6 +46,10 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
+export const DEFAULT_REVIEW_THINKING = 'medium';
+export const DEFAULT_SUMMARY_THINKING = 'low';
+export const DEFAULT_THINKING_CACHE_KEY = `${DEFAULT_REVIEW_THINKING}-${DEFAULT_SUMMARY_THINKING}`;
+
 const MECHANICAL_RE =
   /(?:package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|\.snap$|(?:^|\/)(?:dist|build|vendor|generated|__snapshots__)\/|\.min\.(?:js|css)$)/i;
 
@@ -316,16 +320,15 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
 
     // Run pure-ESM local repo impact analysis (callers, observable readers, backdated/restated SQL) when a local checkout is in scope.
     const canAnalyzeLocalRepo = this.#options.cwd !== undefined || snapshot.source === 'local' || localToolsOk;
+    emitProgress({
+      stage: 'review',
+      label: `loading repo rules and context for ${snapshot.files.length} file${snapshot.files.length === 1 ? '' : 's'}`,
+      state: 'start',
+    });
     const repoAnalysis = canAnalyzeLocalRepo
       ? await analyzeRepoImpact({ cwd, baseRef: snapshot.pr.base, files: snapshot.files, rawDiff }).catch(() => null)
       : null;
     const repoContext = repoAnalysis ? formatRepoImpactContext(repoAnalysis) : '';
-
-    emitProgress({
-      stage: 'rules',
-      label: `loading repo rules and reviewing ${snapshot.files.length} file${snapshot.files.length === 1 ? '' : 's'} (${this.#options.quick ? 'quick' : '3 lenses + second look'})`,
-      state: 'start',
-    });
 
     const host: ReviewCoreHost = this.#options.reviewHost ?? {
       tools,
@@ -347,7 +350,7 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
             tools: request.tools,
             cwd,
             model: this.#options.model,
-            thinking: this.#options.thinking,
+            thinking: this.#options.thinking?.trim() || DEFAULT_REVIEW_THINKING,
             backend: this.#options.backend ?? 'auto',
           },
           this.#options.runtime,
@@ -377,11 +380,6 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
       },
       host,
     );
-    emitProgress({
-      stage: 'rules',
-      label: `reviewed ${result.coverage.reviewed}/${result.coverage.files} file${result.coverage.files === 1 ? '' : 's'} · score ${result.score}/5 (${result.findings.length} finding${result.findings.length === 1 ? '' : 's'})`,
-      state: 'done',
-    });
     this.#priorByPr.set(prKey, result);
     this.#options.onCoreResult?.(result);
 
@@ -611,6 +609,7 @@ export class LiveStoryEngine implements StoryEngineAdapter {
         system: 'You structure code diffs into clear, high-signal semantic review chapters. Output valid JSON only.',
         prompt,
         cwd: this.#cwd,
+        thinking: this.#host.thinking?.trim() || DEFAULT_SUMMARY_THINKING,
       });
       const parsed = extractJsonObject<{
         readonly tldr?: string;
@@ -762,10 +761,15 @@ export class LiveRecapEngine implements RecapEngineAdapter {
     this.#traceRoots = options.traceRoots;
   }
 
-  async generateRecap(snapshot: PrSnapshot): Promise<{
+  async generateRecap(
+    snapshot: PrSnapshot,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{
     readonly recap: RecapDocument;
     readonly traces: readonly TraceSessionSummary[];
   }> {
+    const signal = options?.signal;
+    if (signal?.aborted) throw new Error('recap cancelled');
     const [extras, traces] = await Promise.all([
       this.#github?.fetchRecapExtras?.().catch(() => ({ forcePushes: [], linkedIssues: [] })) ??
         Promise.resolve({ forcePushes: [], linkedIssues: [] }),
@@ -777,6 +781,7 @@ export class LiveRecapEngine implements RecapEngineAdapter {
       }).catch(() => [] as TraceSessionSummary[]),
     ]);
 
+    if (signal?.aborted) throw new Error('recap cancelled');
     if (!this.#host) {
       return { recap: buildHeuristicRecap(snapshot), traces };
     }
@@ -821,7 +826,10 @@ export class LiveRecapEngine implements RecapEngineAdapter {
         system: 'You summarize PR history and intent accurately from the provided facts only. Output valid JSON only.',
         prompt,
         cwd: this.#cwd,
+        thinking: this.#host.thinking?.trim() || DEFAULT_SUMMARY_THINKING,
+        ...(signal ? { signal } : {}),
       });
+      if (signal?.aborted) throw new Error('recap cancelled');
       const parsed = extractJsonObject<Partial<RecapDocument>>(reply.text);
       if (!parsed || !parsed.goal) return { recap: buildHeuristicRecap(snapshot), traces };
       const fallback = buildHeuristicRecap(snapshot);
@@ -855,7 +863,8 @@ export class LiveRecapEngine implements RecapEngineAdapter {
         },
         traces,
       };
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       return { recap: buildHeuristicRecap(snapshot), traces };
     }
   }
@@ -908,15 +917,18 @@ export function withDiskCache(options: {
       },
     },
     recapEngine: {
-      async generateRecap(snapshot) {
+      async generateRecap(snapshot, opts) {
+        if (opts?.signal?.aborted) throw new Error('recap cancelled');
         const hit = await cache.get<{ readonly recap: RecapDocument; readonly traces: readonly TraceSessionSummary[] }>(
           snapshot,
           'recap',
           modelKey,
         );
         if (hit) return hit;
-        const fresh = await recapEngine.generateRecap(snapshot);
-        await cache.set(snapshot, 'recap', modelKey, fresh).catch(() => {});
+        const fresh = await recapEngine.generateRecap(snapshot, opts);
+        if (!opts?.signal?.aborted) {
+          await cache.set(snapshot, 'recap', modelKey, fresh).catch(() => {});
+        }
         return fresh;
       },
     },

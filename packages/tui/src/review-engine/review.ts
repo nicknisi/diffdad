@@ -85,7 +85,7 @@ function builtIn(types: readonly FindingType[], quick = false, sweep = false): L
 const UNIT_CHARS = 150_000;
 const RANGE_LINES = 80;
 const MAX_CONTEXT_CHARS = 8_000;
-const CLOSING_TURNS = 2;
+const CLOSING_TURNS = 1;
 const ANCHOR_RELOCATE_RADIUS = 30;
 /** How far from an edited line a new finding can point and still be about that edit. */
 const EDIT_SLACK = 3;
@@ -906,21 +906,29 @@ function openItemsForReply(
   unit: Unit,
   covered: ReadonlySet<string> | undefined,
   unchecked: readonly UncheckedItem[] | undefined,
-): string[] {
+): { items: string[]; unit: Unit } {
   const items: string[] = [];
-  const uncheckedPaths = new Set<string>();
+  const openPaths = new Set<string>();
+  let needsFullUnit = false;
   for (const u of unchecked ?? []) {
-    if (u.path) uncheckedPaths.add(u.path);
+    if (u.path) openPaths.add(u.path.replace(/^[ab]\//, ''));
+    else needsFullUnit = true;
     items.push(u.path ? `\`${u.path}\`: ${u.what}` : u.what);
   }
   if (covered !== undefined) {
     for (const file of unit.files) {
-      if (!covered.has(file.path) && !uncheckedPaths.has(file.path)) {
+      if (!covered.has(file.path) && !openPaths.has(file.path)) {
+        openPaths.add(file.path);
         items.push(`\`${file.path}\`: changed, and your report did not include it in covered.`);
       }
     }
   }
-  return items;
+  const subset = !needsFullUnit && openPaths.size > 0 ? unit.files.filter((file) => openPaths.has(file.path)) : [];
+  const narrowed: Unit =
+    subset.length > 0 && subset.length < unit.files.length
+      ? { files: subset, text: subset.map((file) => annotateDiff(file.text)).join('') }
+      : unit;
+  return { items, unit: narrowed };
 }
 
 const sha256Hex = (text: string): string => createHash('sha256').update(text).digest('hex');
@@ -1164,17 +1172,9 @@ export async function review(input: Input, host: Host): Promise<Result> {
     (prior?.files ?? []).filter((f) => f.guidanceTruncated && carriedFrom.has(f.path)).map((f) => f.path),
   );
   const units = unitsOf(fresh, input.unitChars ?? UNIT_CHARS);
-  const lensNames = lenses.map((lens) => lens.name).join(', ');
   const cachedNote = cached.length > 0 ? `, ${cached.length} cached` : '';
   const unitNote = units.length > 1 ? ` in ${units.length} batches` : '';
   const fileWord = fresh.length === 1 ? 'file' : 'files';
-  if (units.length > 0) {
-    host.progress?.({
-      stage: 'review',
-      label: `reviewing ${fresh.length} ${fileWord} (${lensNames}${unitNote}${cachedNote})`,
-      state: 'start',
-    });
-  }
 
   // Findings that go into this result without being found again, and the ones to ask about by name.
   const open: Finding[] = [];
@@ -1318,13 +1318,13 @@ export async function review(input: Input, host: Host): Promise<Result> {
     if (covered !== undefined || (unchecked !== undefined && unchecked.length > 0)) {
       let prevOpen = Infinity;
       for (let turn = 0; turn < CLOSING_TURNS; turn++) {
-        const openItems = openItemsForReply(batch.unit, covered, unchecked);
-        if (openItems.length === 0 || openItems.length >= prevOpen) break;
-        prevOpen = openItems.length;
+        const open = openItemsForReply(batch.unit, covered, unchecked);
+        if (open.items.length === 0 || open.items.length >= prevOpen) break;
+        prevOpen = open.items.length;
         const closingErrors: string[] = [];
         const more = await ask(
           `${lens.name}:closing`,
-          closingPrompt(lens, openItems, batch.unit, batch.guidance.text, host.tools, promptExtras),
+          closingPrompt(lens, open.items, open.unit, batch.guidance.text, host.tools, promptExtras),
           FINDINGS_SCHEMA,
           closingErrors,
         );
@@ -1361,18 +1361,51 @@ export async function review(input: Input, host: Host): Promise<Result> {
       : undefined;
   const notes = staged && lenses.find((l) => l.name === 'notes');
   const first = lenses.filter((l) => l !== staged && l !== notes);
+  const wave1Batches = units.map((unit) => {
+    const batch = makeBatch(unit);
+    const unitLenses = [...first];
+    if (!custom && types.includes('logic')) {
+      const dedicatedRules = rulesLensForUnit(unit, rules, preHints);
+      if (dedicatedRules) unitLenses.push(dedicatedRules);
+    }
+    return { batch, unitLenses };
+  });
+  const firstLensNames = [...new Set(wave1Batches.flatMap((b) => b.unitLenses.map((l) => l.name)))].join(', ');
+  const totalWave1 = wave1Batches.reduce((sum, b) => sum + b.unitLenses.length, 0);
+  let doneWave1 = 0;
+  const wave1Label = (verb: string) =>
+    `${verb} ${fresh.length} ${fileWord} (${firstLensNames}${unitNote}${cachedNote}${totalWave1 > 1 ? ` · ${doneWave1}/${totalWave1} done` : ''})`;
+  if (totalWave1 > 0) {
+    host.progress?.({ stage: 'review', label: wave1Label('reviewing'), state: 'start' });
+  }
   const groups = await Promise.all(
-    units.map(async (unit) => {
-      const batch = makeBatch(unit);
-      const unitLenses = [...first];
-      if (!custom && types.includes('logic')) {
-        const dedicatedRules = rulesLensForUnit(unit, rules, preHints);
-        if (dedicatedRules) unitLenses.push(dedicatedRules);
-      }
-      const replies = await Promise.all(unitLenses.map((lens) => discover(batch, lens)));
+    wave1Batches.map(async ({ batch, unitLenses }) => {
+      const replies = await Promise.all(
+        unitLenses.map(async (lens) => {
+          const reply = await discover(batch, lens);
+          doneWave1 += 1;
+          if (totalWave1 > 1 && doneWave1 < totalWave1) {
+            host.progress?.({ stage: 'review', label: wave1Label('reviewing'), state: 'start' });
+          }
+          return reply;
+        }),
+      );
       return { ...batch, replies };
     }),
   );
+  if (groups.length) {
+    host.progress?.({
+      stage: 'review',
+      label: `reviewed ${fresh.length} ${fileWord} (${firstLensNames}${unitNote}${cachedNote})`,
+      state: groups.every((g) => !g.replies.includes(undefined)) ? 'done' : 'fail',
+    });
+  } else if (cached.length > 0) {
+    host.progress?.({
+      stage: 'review',
+      label: `reused ${cached.length} cached file${cached.length === 1 ? '' : 's'}`,
+      state: 'done',
+    });
+  }
   if (staged) {
     const owner = new Map(groups.flatMap((g) => g.unit.files.map((f) => [f.path, g] as const)));
     const reports = new Map<string, number[]>();
@@ -1391,10 +1424,42 @@ export async function review(input: Input, host: Host): Promise<Result> {
         return original;
       return makeBatch(unit);
     });
-    host.progress?.({ stage: 'review', label: 'checking unreported ranges and cross-file workflows', state: 'start' });
-    const pending = Promise.all(integrations.map((batch) => discover(batch, staged, gapAgenda(batch.unit, reports))));
-    if (notes) await Promise.all(groups.map(async (group) => group.replies.push(await discover(group, notes))));
+    const totalStage2 = integrations.length + (notes ? groups.length : 0);
+    let doneStage2 = 0;
+    const stage2Label = () =>
+      `checking unreported ranges and cross-file workflows${totalStage2 > 1 ? ` (${doneStage2}/${totalStage2} done)` : ''}`;
+    host.progress?.({ stage: 'integration', label: stage2Label(), state: 'start' });
+    const pending = Promise.all(
+      integrations.map(async (batch) => {
+        const res = await discover(batch, staged, gapAgenda(batch.unit, reports));
+        doneStage2 += 1;
+        if (totalStage2 > 1 && doneStage2 < totalStage2) {
+          host.progress?.({ stage: 'integration', label: stage2Label(), state: 'start' });
+        }
+        return res;
+      }),
+    );
+    let notesFailed = false;
+    if (notes) {
+      await Promise.all(
+        groups.map(async (group) => {
+          const res = await discover(group, notes);
+          if (!res) notesFailed = true;
+          group.replies.push(res);
+          doneStage2 += 1;
+          if (totalStage2 > 1 && doneStage2 < totalStage2) {
+            host.progress?.({ stage: 'integration', label: stage2Label(), state: 'start' });
+          }
+        }),
+      );
+    }
     const responses = await pending;
+    const stage2Ok = !notesFailed && responses.every((r) => r !== undefined);
+    host.progress?.({
+      stage: 'integration',
+      label: `checked unreported ranges and cross-file workflows${totalStage2 > 1 ? ` (${doneStage2}/${totalStage2})` : ''}`,
+      state: stage2Ok ? 'done' : 'fail',
+    });
     // The original batch owns triage and coverage.
     integrations.forEach(({ unit }, i) => {
       const findings = responses[i];
@@ -1409,12 +1474,6 @@ export async function review(input: Input, host: Host): Promise<Result> {
       }
     });
   }
-  if (groups.length)
-    host.progress?.({
-      stage: 'review',
-      label: `reviewed ${fresh.length} ${fileWord} (${lensNames}${unitNote}${cachedNote})`,
-      state: groups.every((g) => !g.replies.includes(undefined)) ? 'done' : 'fail',
-    });
   await rechecked;
   // A new bug where a fixed one was must not take its ID, or it would inherit that one's dismissal.
   const fixed = (prior?.dropped ?? []).filter(({ reason }) => reason.startsWith(RESOLVED));
@@ -1514,7 +1573,13 @@ export async function review(input: Input, host: Host): Promise<Result> {
       if (!mine.length) return [];
       const stage = all.length > 1 ? `verify-${index + 1}` : 'verify';
       const label = `${mine.length} report${mine.length === 1 ? '' : 's'}`;
-      host.progress?.({ stage, label: `checking ${label}`, state: 'start' });
+      const verifyPasses = input.quick ? 1 : 2;
+      let verifyDone = 0;
+      host.progress?.({
+        stage,
+        label: `checking ${label}${verifyPasses > 1 ? ` (0/${verifyPasses} passes)` : ''}`,
+        state: 'start',
+      });
       const guidance = rulesSection(paths, rules, new Map()).text;
       const text = unit.map((file) => annotateDiff(file.text)).join('');
       const prompt = leadPrompt(
@@ -1529,8 +1594,16 @@ export async function review(input: Input, host: Host): Promise<Result> {
       );
       const errors: string[] = [];
       const readings = await Promise.all(
-        Array.from({ length: input.quick ? 1 : 2 }, async () => {
+        Array.from({ length: verifyPasses }, async () => {
           const reply = await ask('verify', prompt, RATINGS_SCHEMA, errors);
+          verifyDone += 1;
+          if (verifyPasses > 1 && verifyDone < verifyPasses) {
+            host.progress?.({
+              stage,
+              label: `checking ${label} (${verifyDone}/${verifyPasses} passes)`,
+              state: 'start',
+            });
+          }
           const ratings = reply && ratingsOf(reply.text, mine.length);
           if (reply && !ratings) {
             reply.onInvalid?.();

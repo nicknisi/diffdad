@@ -4,6 +4,7 @@ import { dadFaceInline } from './brand.ts';
 import { ReviewDiskCache } from './cache.ts';
 import { parsePrRef } from './diff-parser.ts';
 import {
+  DEFAULT_THINKING_CACHE_KEY,
   HeuristicReviewEngine,
   HeuristicStoryEngine,
   LiveRecapEngine,
@@ -138,7 +139,11 @@ async function runPiReviewCommand(rawArgs: string, section: 'all' | ActiveTab, c
     recapEngine: new LiveRecapEngine({ host, github, cwd }),
   };
   const engines = host
-    ? withDiskCache({ cache, modelKey: `${host.backend}:${host.model ?? 'default'}`, ...rawEngines })
+    ? withDiskCache({
+        cache,
+        modelKey: `${host.backend}:${host.model ?? 'default'}:${host.thinking?.trim() || DEFAULT_THINKING_CACHE_KEY}`,
+        ...rawEngines,
+      })
     : rawEngines;
 
   const snapshot = await github.fetchSnapshot();
