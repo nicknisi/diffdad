@@ -158,6 +158,13 @@ export class HeuristicReviewEngine implements ReviewEngineAdapter {
       score: 5,
       impact,
       effort,
+      verification: {
+        reviewedFiles: snapshot.files.length,
+        totalFiles: snapshot.files.length,
+        noiseHunksOmitted: noise.omittedHunks,
+        appliedRuleSources: [],
+        cleared: [],
+      },
       findings: [],
       sources: ['signals'],
     };
@@ -290,6 +297,13 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
         score: 5,
         impact: fallbackImpact,
         effort,
+        verification: {
+          reviewedFiles: snapshot.files.length,
+          totalFiles: snapshot.files.length,
+          noiseHunksOmitted: noise.omittedHunks,
+          appliedRuleSources: [],
+          cleared: [],
+        },
         findings: [],
         sources: [noise.omittedHunks > 0 ? 'noise-only' : 'signals'],
       };
@@ -421,11 +435,28 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
           }
         : baseImpact;
 
+    const cleared = result.dropped
+      .filter((d) => !d.sameAs && !/duplicate|same line|overlapping/i.test(d.reason))
+      .slice(0, 8)
+      .map((d) => ({
+        path: normalizePath(d.finding.path),
+        ...(typeof d.finding.line === 'number' && d.finding.line > 0 ? { line: d.finding.line } : {}),
+        title: d.finding.title,
+        reason: d.reason,
+      }));
+
     return {
       head: result.head,
       score: result.score,
       impact,
       effort,
+      verification: {
+        reviewedFiles: result.coverage.reviewed + result.coverage.cached,
+        totalFiles: result.coverage.files,
+        noiseHunksOmitted: noise.omittedHunks,
+        appliedRuleSources: result.sources,
+        cleared,
+      },
       findings,
       sources: [
         ...result.sources,

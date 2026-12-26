@@ -38,7 +38,7 @@ import {
   type SearchSectionResult,
 } from './github-sync.ts';
 import { inlineMarker } from './hash.ts';
-import { computeUncoveredHunks } from './reanchor.ts';
+import { computeUncoveredHunks, draftsAwaitingAgent } from './reanchor.ts';
 import { openFindingMarkers } from './render.ts';
 import { createDismissalRecord, type DismissalRecord } from './review-engine/learned.ts';
 import { buildInlineThreads, deriveReviewRound } from './review-round.ts';
@@ -474,14 +474,7 @@ function parseBackendArg(val: unknown, fallback: BackendChoice): BackendChoice {
 const MAX_STORED_DISMISSALS = 200;
 const MAX_DESK_WAIT_MS = 30_000;
 
-/** Drafts whose turn belongs to the coding agent (no replies yet, or latest reply came from the human reviewer). */
-export function draftsAwaitingAgent(drafts: readonly StagedDraftComment[]): StagedDraftComment[] {
-  return drafts.filter((d) => {
-    if (!d.body.trim()) return false;
-    const last = d.replies?.[d.replies.length - 1];
-    return !last || last.author === 'reviewer';
-  });
-}
+export { draftsAwaitingAgent };
 
 function isLocalDeskTarget(prInput: string | undefined): boolean {
   if (!prInput || prInput === 'local' || prInput.startsWith('local:')) return true;

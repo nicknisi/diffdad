@@ -1,4 +1,5 @@
 import type { RecapEngineAdapter, ReviewEngineAdapter, StoryEngineAdapter } from './adapters.ts';
+import { computeEffort } from './effort.ts';
 import { computeChapterKey, computeHunkAnchor, findingFingerprint, hashHunkLines } from './hash.ts';
 import type {
   CheckRun,
@@ -471,6 +472,21 @@ export function buildDemoFixture(options: DemoFixtureOptions = {}): DemoFixtureB
           signal: 'api-contract',
           detail: 'Replaces `SessionStore.findByToken` with `findByTokenHash`.',
           from: 'signals',
+        },
+      ],
+    },
+    effort: computeEffort(files),
+    verification: {
+      reviewedFiles: files.length,
+      totalFiles: files.length,
+      noiseHunksOmitted: 0,
+      appliedRuleSources: ['AGENTS.md', '.greptile/rules.md'],
+      cleared: [
+        {
+          path: 'src/oauth/pkce.ts',
+          line: 9,
+          title: 'Missing base64url padding strip',
+          reason: 'Node createHash("sha256").digest("base64url") already emits unpadded RFC 4648 base64url.',
         },
       ],
     },
