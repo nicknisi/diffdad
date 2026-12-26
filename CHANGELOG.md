@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.1](https://github.com/nicknisi/diffdad/compare/v0.21.0...v0.21.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **tui:** eliminate double-rendered mascots, taglines, and header chrome ([#99](https://github.com/nicknisi/diffdad/issues/99)) ([88a8646](https://github.com/nicknisi/diffdad/commit/88a86462027911a7f842bcc1ae007acb0a4cdb01))
+
 ## [0.21.0](https://github.com/nicknisi/diffdad/compare/v0.20.0...v0.21.0) (2026-12-26)
 
 
