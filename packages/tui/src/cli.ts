@@ -520,26 +520,25 @@ export async function runCli(
     }));
     const rows = Math.max(...rendered.map((r) => r.lines.length));
     const colW = color && !ascii ? 22 : 10;
-    const out: string[] = [
-      `${s.accentBold(`${dadFaceInline('calm', ascii)} dad`)}  ${s.dim(`${DAD_COPY.tagline} (${accent.name})`)}`,
-      '',
-    ];
+    const out: string[] = [`${s.accentBold('dad')}  ${s.dim(`${DAD_COPY.tagline} (${accent.name})`)}`, ''];
     for (let y = 0; y < rows; y++) {
       out.push(rendered.map((r) => r.lines[y] ?? ' '.repeat(colW)).join('   '));
     }
     out.push(rendered.map((r) => r.label.padEnd(colW, ' ')).join('   '));
-    const headerRendered = heroMoods.map(([mood, label]) => ({
-      label,
-      lines: renderDadPixelArt({ mood, size: 'header', color, truecolor, ascii, accent }),
-    }));
-    const headerRows = Math.max(...headerRendered.map((r) => r.lines.length));
-    const headerColW = color && !ascii ? 16 : 10;
-    out.push('', s.bold('Compact header size (16x12 px · 6 rows):'));
-    for (let y = 0; y < headerRows; y++) {
-      out.push(headerRendered.map((r) => r.lines[y] ?? ' '.repeat(headerColW)).join('   '));
+    if (color && !ascii) {
+      const headerRendered = heroMoods.map(([mood, label]) => ({
+        label,
+        lines: renderDadPixelArt({ mood, size: 'header', color, truecolor, ascii, accent }),
+      }));
+      const headerRows = Math.max(...headerRendered.map((r) => r.lines.length));
+      const headerColW = 16;
+      out.push('', s.bold('Compact header size (16x12 px · 6 rows):'));
+      for (let y = 0; y < headerRows; y++) {
+        out.push(headerRendered.map((r) => r.lines[y] ?? ' '.repeat(headerColW)).join('   '));
+      }
+      out.push(headerRendered.map((r) => r.label.padEnd(headerColW, ' ')).join('   '));
     }
     out.push(
-      headerRendered.map((r) => r.label.padEnd(headerColW, ' ')).join('   '),
       '',
       `${s.bold('1-line reactive icons:')}  calm ${dadFaceInline('calm', ascii)}  ·  reading ${dadFaceInline('reading', ascii, 1)}  ·  blocker ${dadFaceInline('blocker', ascii)}  ·  wink ${dadFaceInline('wink', ascii)}  ·  error ${dadFaceInline('error', ascii)}`,
       `${s.dim(`Accents: ${ACCENT_PALETTES.map((p) => p.id).join(', ')} (--accent <name>, --ansi16, --ascii, --no-color)`)}`,

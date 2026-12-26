@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { FakeGitHubSyncAdapter, MemoryStateStore } from './adapters.ts';
+import { createStyleKit } from './brand.ts';
 import {
   buildDemoChecksWithFailure,
   buildDemoFilesV2,
@@ -15,6 +16,7 @@ import {
   DEMO_THREAD_REFRESH_ID,
 } from './fixture.ts';
 import { inlineMarker } from './hash.ts';
+import { renderFrame, renderLoadingFrame } from './render.ts';
 import { stripAnsi, visibleWidth } from './sanitize.ts';
 import { startDadTui, type TuiIO } from './tui.ts';
 
@@ -115,7 +117,8 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
     }
     assert.match(wideText, /dad/);
     assert.match(wideText, /▀/); // half-block pixel-art DadMark in wide truecolor Overview
-    assert.match(wideText, /\(ಠ≈ಠ\)/); // reactive blocker inline icon in top bar
+    assert.equal(wideLines.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 10, 'single 10-row hero DadMark');
+    assert.equal(wideText.includes('(ಠ≈ಠ)'), false, 'do not double-render kaomoji next to pixel art');
     assert.equal(/secondlook/i.test(wideText), false, 'zero leftover secondlook branding');
     assert.match(wideText, /RISKY/);
     assert.match(wideText, /Score 2\/5/);
@@ -145,12 +148,15 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
     // Compact (~64 cols) layout check
     harness.resize(64, 30);
     const compactLines = session.getLastFrame();
+    const compactText = plainFrame(compactLines);
     assert.equal(compactLines.length, 30);
     for (const line of compactLines) {
       assert.ok(visibleWidth(line) <= 64, `compact line exceeded 64 cols: "${stripAnsi(line)}"`);
     }
-    assert.match(plainFrame(compactLines), /dad/);
-    assert.equal(/secondlook/i.test(plainFrame(compactLines)), false);
+    assert.match(compactText, /dad/);
+    assert.match(compactText, /\(ಠ≈ಠ\)/); // steps down to reactive blocker inline icon without pixel art
+    assert.equal(/[▀▄]/.test(compactText), false);
+    assert.equal(/secondlook/i.test(compactText), false);
 
     // Switch back to wide + Overview chapter 1, triage finding on Findings tab, verify shared state in Overview
     harness.resize(120, 38);
@@ -490,12 +496,31 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     assert.equal(github.submittedReviews[0]!.comments.length, 1);
     assert.equal(github.submittedReviews[0]!.comments[0]!.body, 'Staged note for batch approval');
 
-    // Dad's winking approval celebration renders both hero pixel art and winking (◎≈^)!
-    const celebrationText = plainFrame(session.getLastFrame());
+    // Dad's winking approval celebration updates the header DadMark without double-rendering art, kaomoji, or tagline
+    const celebrationLines = session.getLastFrame();
+    const celebrationText = plainFrame(celebrationLines);
     assert.equal(session.getModel().mode.kind, 'celebration');
-    assert.match(celebrationText, /▀/);
-    assert.match(celebrationText, /\(◎≈\^\)/);
+    assert.equal(
+      celebrationLines.filter((l) => /[▀▄]/.test(stripAnsi(l))).length,
+      10,
+      'celebration must render hero pixel art once (in the header), not twice',
+    );
+    assert.ok(celebrationLines[0]!.includes('253;224;71'), 'header hero pixel art switches to winking sparkle');
+    assert.equal(celebrationText.includes('(◎≈^)'), false, 'no duplicate winking kaomoji alongside hero pixel art');
+    assert.equal(
+      celebrationText.match(/Measure twice, merge once\./g)?.length ?? 0,
+      1,
+      'tagline must appear only once in celebration frame',
+    );
     assert.match(celebrationText, /Proud of you, champ\. Approved\./);
+
+    // Compact (~64 cols) celebration steps down to a single winking kaomoji with zero pixel art
+    harness.resize(64, 30);
+    const compactCelebration = plainFrame(session.getLastFrame());
+    assert.equal(compactCelebration.match(/\(◎≈\^\)/g)?.length ?? 0, 1);
+    assert.equal(/[▀▄]/.test(compactCelebration), false);
+    assert.equal(compactCelebration.match(/Measure twice, merge once\./g)?.length ?? 0, 1);
+    harness.resize(120, 38);
 
     // Dismiss celebration, stage another draft, and submit REQUEST_CHANGES review
     harness.sendKey('\r');
@@ -549,6 +574,102 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
     assert.equal(logoRes.stdout.includes('\u001b'), false);
     assert.match(logoRes.stdout, /\(◎≈◎\)/);
     assert.match(logoRes.stdout, /\(◎≈\^\)/);
+    assert.equal(logoRes.stdout.includes('Compact header size'), false, '--no-color logo must not duplicate portraits');
+    assert.equal(logoRes.stdout.match(/─\(◎─◎\)─/g)?.length ?? 0, 1);
+  });
+
+  it('never double-renders Dad mascots, taglines, or loading metadata across workbench modals, no-color, and loading screens', async () => {
+    const bundle = buildDemoFixture();
+    const github = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const engines = createDemoEngines(bundle);
+    const harness = createFakeTuiIO({ cols: 120, rows: 38 });
+    const session = await startDadTui({ io: harness.io, github, ...engines });
+    const baseModel = session.getModel();
+    session.close();
+    await session.done;
+
+    // 1. Workbench loading modal (e.g. on-demand Recap) renders pixel art once and never repeats tagline
+    const loadingWide = renderFrame({
+      ...baseModel,
+      cols: 120,
+      rows: 34,
+      mode: { kind: 'loading', label: 'Generating PR Recap...', tick: 4 },
+    });
+    const loadingWidePlain = plainFrame(loadingWide);
+    assert.equal(loadingWide.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 10);
+    assert.equal(loadingWidePlain.match(/Measure twice, merge once/g)?.length ?? 0, 1);
+    assert.equal(/\([◔◑◐]≈[◔◑◐]\)/.test(loadingWidePlain), false);
+
+    // 2. Compact pixel header (84x24) celebration renders 6-row header art once, zero modal art, zero duplicate tagline
+    const celebrationCompactPixel = renderFrame({
+      ...baseModel,
+      cols: 84,
+      rows: 24,
+      mode: { kind: 'celebration', message: 'Proud of you, champ. Approved.', detail: 'Submitted APPROVE.' },
+    });
+    assert.equal(celebrationCompactPixel.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 6);
+    assert.equal(plainFrame(celebrationCompactPixel).includes('(◎≈^)'), false);
+    assert.equal(plainFrame(celebrationCompactPixel).match(/Measure twice/g)?.length ?? 0, 1);
+
+    // 3. --no-color wide Overview renders inline kaomoji once with zero second 3-line dadPortrait below it
+    const noColorStyle = createStyleKit({ color: false, truecolor: false, ascii: false, accentId: 'dadcore' });
+    const noColorOverview = plainFrame(renderFrame({ ...baseModel, cols: 120, rows: 34, style: noColorStyle }));
+    assert.equal(noColorOverview.match(/\(ಠ≈ಠ\)/g)?.length ?? 0, 1);
+    assert.equal(noColorOverview.includes('╭───╮'), false);
+    assert.equal(noColorOverview.match(/Measure twice, merge once\./g)?.length ?? 0, 1);
+
+    // 4. --no-color celebration renders winking kaomoji once (in header) with zero portrait/kaomoji duplicate in modal
+    const noColorCelebration = plainFrame(
+      renderFrame({
+        ...baseModel,
+        cols: 120,
+        rows: 34,
+        mode: { kind: 'celebration', message: 'Proud of you, champ. Approved.', detail: 'Submitted APPROVE.' },
+        style: noColorStyle,
+      }),
+    );
+    assert.equal(noColorCelebration.match(/\(◎≈\^\)/g)?.length ?? 0, 1);
+    assert.equal(noColorCelebration.includes('╭───╮'), false);
+    assert.equal(noColorCelebration.match(/Measure twice, merge once\./g)?.length ?? 0, 1);
+
+    // 5. Initial loading screen renders single face, single elapsed, single title, and single target
+    const loadWide = renderLoadingFrame({
+      cols: 120,
+      rows: 34,
+      targetLabel: 'acme/repo#7',
+      targetTitle: 'Fix token rotation',
+      backendNote: 'pi',
+      startedAt: 0,
+      nowMs: 4200,
+      tick: 12,
+      stages: [{ stage: 'review', label: 'running review', state: 'start', startedAt: 1200 }],
+      style: baseModel.style,
+    });
+    const loadWidePlain = plainFrame(loadWide);
+    assert.equal(loadWide.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 10);
+    assert.equal(/\([◔◑◐]≈[◔◑◐]\)/.test(loadWidePlain), false);
+    assert.equal(loadWidePlain.match(/4\.2s/g)?.length ?? 0, 1);
+    assert.equal(loadWidePlain.match(/acme\/repo#7/g)?.length ?? 0, 1);
+    assert.equal(loadWidePlain.match(/Fix token rotation/g)?.length ?? 0, 1);
+
+    // 6. Compact loading screen steps down to a single kaomoji (top bar only), single elapsed, single target
+    const loadCompact = plainFrame(
+      renderLoadingFrame({
+        cols: 60,
+        rows: 20,
+        targetLabel: 'acme/repo#7',
+        targetTitle: 'Fix token rotation',
+        startedAt: 0,
+        nowMs: 4200,
+        tick: 12,
+        stages: [],
+        style: baseModel.style,
+      }),
+    );
+    assert.equal(loadCompact.match(/\([◔◑◐]≈[◔◑◐]\)/g)?.length ?? 0, 1);
+    assert.equal(/[▀▄]/.test(loadCompact), false);
+    assert.equal(loadCompact.match(/4\.2s/g)?.length ?? 0, 1);
+    assert.equal(loadCompact.match(/acme\/repo#7/g)?.length ?? 0, 1);
   });
 
   it('strips raw ANSI clear-screen and OSC escapes from untrusted PR titles and comments in TUI frames', async () => {

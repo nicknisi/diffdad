@@ -236,6 +236,11 @@ describe('Persistent tabbed Dashboard TUI', () => {
       // Only active tab (Needs Review) was fetched on startup — lazy per tab!
       assert.deepEqual(fetchedIds, ['default-needs-review']);
       assert.match(lastFrameText, /PR Dashboard/);
+      assert.equal(
+        lastFrameText.includes('(◎≈◎)'),
+        false,
+        'wide dashboard must not double-render kaomoji next to pixel art',
+      );
       assert.match(lastFrameText, /2 ch · 1 draft · 1 triaged/);
       assert.match(lastFrameText, /Implements hashed refresh token rotation/);
 
@@ -294,6 +299,8 @@ describe('Persistent tabbed Dashboard TUI', () => {
     });
     await tick();
     assert.match(lastFrameText, /Not authenticated with GitHub/);
+    assert.equal(lastFrameText.match(/\(◎≈◎\)/g)?.length ?? 0, 1);
+    assert.equal(/[▀▄]/.test(lastFrameText), false);
 
     // Jump to PR modal (`a`)
     harness.sendKey('a');
