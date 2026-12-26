@@ -7,6 +7,7 @@ import type {
   LiveConflictNotice,
   LocalReviewState,
   PrComment,
+  StagedDraftComment,
   StoryChapter,
   StoryDocument,
   UncoveredHunk,
@@ -16,10 +17,25 @@ import type {
 export interface ReanchorResult {
   readonly story: StoryDocument;
   readonly preservedReviewedKeys: readonly string[];
+  readonly resetChapterIds: readonly string[];
   readonly resetChapterTitles: readonly string[];
   readonly movedCount: number;
   readonly editedCount: number;
   readonly droppedRefs: readonly DroppedReference[];
+}
+
+/** Local drafts whose turn belongs to the coding agent (no replies yet, or latest reply is from reviewer). */
+export function draftsAwaitingAgent(drafts: readonly StagedDraftComment[]): StagedDraftComment[] {
+  return drafts.filter((d) => {
+    if (!d.body.trim()) return false;
+    const last = d.replies?.[d.replies.length - 1];
+    return !last || last.author === 'reviewer';
+  });
+}
+
+/** Local drafts where the coding agent replied most recently and waits on human review. */
+export function draftsWithAgentReply(drafts: readonly StagedDraftComment[]): StagedDraftComment[] {
+  return drafts.filter((d) => d.replies?.[d.replies.length - 1]?.author === 'agent');
 }
 
 /**
@@ -39,6 +55,7 @@ export function reanchorStory(
 ): ReanchorResult {
   const reviewedSet = new Set(reviewedChapterKeys);
   const droppedRefs: DroppedReference[] = [];
+  const resetChapterIds: string[] = [];
   const resetChapterTitles: string[] = [];
   let movedCount = 0;
   let editedCount = 0;
@@ -75,6 +92,7 @@ export function reanchorStory(
 
     const nextKey = computeChapterKey(nextHunks);
     if (reviewedSet.has(chapter.key) && nextKey !== chapter.key) {
+      resetChapterIds.push(chapter.id);
       resetChapterTitles.push(chapter.title);
     }
 
@@ -96,6 +114,7 @@ export function reanchorStory(
       droppedRefs,
     },
     preservedReviewedKeys,
+    resetChapterIds,
     resetChapterTitles,
     movedCount,
     editedCount,

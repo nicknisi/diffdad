@@ -37,14 +37,18 @@ import {
   threadsForChapter,
 } from './reanchor.ts';
 import {
+  buildPaletteEntries,
   collectActiveDiffLines,
+  filterPaletteEntries,
   filteredFindings,
   openFindingMarkers,
   renderFrame,
   renderLoadingFrame,
   type LoadingStageEntry,
+  type PaletteEntry,
   type RenderModel,
 } from './render.ts';
+import { createDismissalRecord } from './review-engine/learned.ts';
 import { buildInlineThreads, deriveReviewRound } from './review-round.ts';
 import { sanitizeKeyInput } from './sanitize.ts';
 import type {
@@ -583,6 +587,12 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let findingCursor = 0;
   let findingFilter: FindingFilter = 'all';
   let detailScroll = 0;
+  let activeFindingFp: string | null = null;
+  let focusMode = false;
+  const changedSinceReviewedIds = new Set<string>();
+  let pendingSnapshotUpdate: { readonly snapshot: PrSnapshot; readonly reason: string } | null = null;
+  const expandedThreadIds = new Set<number>();
+  let showVerificationLedger = false;
   let statusMessage: string | null = null;
   let conflictNotice: LiveConflictNotice | null = null;
   let syncStatus: SyncStatus = {
@@ -628,6 +638,12 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       conflictNotice,
       demoMode,
       returnToDashboard,
+      activeFindingFp,
+      focusMode,
+      changedSinceReviewedIds,
+      pendingUpdateLabel: pendingSnapshotUpdate?.reason ?? null,
+      expandedThreadIds,
+      showVerificationLedger,
       style: createStyleKit({
         color: io.color,
         truecolor: io.truecolor,
@@ -678,6 +694,10 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     if (activeTab === 'findings') {
       const items = filteredFindings(review.findings, localState, findingFilter);
       return items[Math.min(findingCursor, Math.max(0, items.length - 1))];
+    }
+    if (activeFindingFp) {
+      const focused = review.findings.find((fd) => fd.fingerprint === activeFindingFp);
+      if (focused) return focused;
     }
     if (overviewView === 'files') {
       const f = snapshot.files[fileCursor];
@@ -783,7 +803,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     return null;
   };
 
-  const applyIncomingSnapshot = (nextSnapshot: PrSnapshot, reason: string): void => {
+  const applyIncomingSnapshot = (nextSnapshot: PrSnapshot, reason: string, forceApply = false): void => {
     const prevSnapshot = snapshot;
     const activeReplyRootId =
       mode.kind === 'composeComment' || mode.kind === 'confirmPostComment' ? mode.inReplyToId : undefined;
@@ -800,6 +820,19 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
 
     const headChanged = nextSnapshot.pr.headSha !== prevSnapshot.pr.headSha;
+    // U3: Never shift diff/chapters under the reviewer while they are typing a comment or review summary.
+    if (!forceApply && headChanged && (mode.kind === 'composeComment' || mode.kind === 'submitReview')) {
+      pendingSnapshotUpdate = { snapshot: nextSnapshot, reason };
+      syncStatus = {
+        state: 'synced',
+        lastSyncedAt: new Date(io.now?.() ?? Date.now()).toISOString(),
+        note: `Update buffered: ${reason}`,
+      };
+      render();
+      return;
+    }
+
+    pendingSnapshotUpdate = null;
     snapshot = nextSnapshot;
 
     if (headChanged) {
@@ -813,6 +846,9 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
         nextSnapshot.pr.headSha,
       );
       story = reanchored.story;
+      for (const id of reanchored.resetChapterIds) {
+        changedSinceReviewedIds.add(id);
+      }
       localState = {
         ...localState,
         reviewedChapterKeys: reanchored.preservedReviewedKeys,
@@ -1104,16 +1140,288 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
   };
 
+  const isOwnPr = (): boolean =>
+    Boolean(
+      snapshot.pr.author &&
+      github.viewerLogin &&
+      snapshot.pr.author.trim().toLowerCase() === github.viewerLogin.trim().toLowerCase(),
+    );
+
+  const jumpToFinding = (finding: VerifiedFinding): void => {
+    activeFindingFp = finding.fingerprint;
+    activeTab = 'overview';
+    detailScroll = 0;
+    const chIdx = story.chapters.findIndex((ch) =>
+      findingsForChapter(ch, snapshot.files, [finding]).some((f) => f.fingerprint === finding.fingerprint),
+    );
+    if (chIdx >= 0) {
+      overviewView = 'chapters';
+      chapterCursor = chIdx;
+    } else {
+      const fNorm = normalizePath(finding.path);
+      const fIdx = snapshot.files.findIndex((f) => normalizePath(f.file) === fNorm);
+      if (fIdx >= 0) {
+        overviewView = 'files';
+        fileCursor = fIdx;
+      }
+    }
+    rangeAnchorIndex = null;
+    if (finding.line !== undefined) {
+      const selectable = collectActiveDiffLines({ overviewView, chapterCursor, fileCursor, snapshot, story });
+      const fNorm = normalizePath(finding.path);
+      const lineIdx = selectable.findIndex(
+        (item) => normalizePath(item.file) === fNorm && item.line === finding.line && item.side === 'RIGHT',
+      );
+      diffLineCursor = lineIdx >= 0 ? lineIdx : null;
+    } else {
+      diffLineCursor = null;
+    }
+    statusMessage = `Finding [${finding.priority}] ${finding.path}${finding.line !== undefined ? `:${finding.line}` : ''}: ${finding.title}`;
+  };
+
+  const stepOpenFinding = (delta: 1 | -1): void => {
+    const open = filteredFindings(review.findings, localState, 'open');
+    if (open.length === 0) {
+      activeFindingFp = null;
+      statusMessage = 'No open findings left to step through.';
+      render();
+      return;
+    }
+    const curIdx = activeFindingFp ? open.findIndex((f) => f.fingerprint === activeFindingFp) : -1;
+    const nextIdx = curIdx === -1 ? (delta > 0 ? 0 : open.length - 1) : (curIdx + delta + open.length) % open.length;
+    jumpToFinding(open[nextIdx]!);
+    render();
+  };
+
+  const jumpNextUnreviewedChapter = (): void => {
+    if (story.chapters.length === 0) return;
+    const reviewedSet = new Set(localState.reviewedChapterKeys);
+    const orderedOffsets = Array.from(
+      { length: story.chapters.length },
+      (_, i) => (chapterCursor + 1 + i) % story.chapters.length,
+    );
+    // Prioritize chapters edited since the user last reviewed them (`[~]`), then never-reviewed chapters (`[ ]`).
+    const changedIdx = orderedOffsets.find(
+      (idx) => changedSinceReviewedIds.has(story.chapters[idx]!.id) && !reviewedSet.has(story.chapters[idx]!.key),
+    );
+    const unreviewedIdx = orderedOffsets.find((idx) => !reviewedSet.has(story.chapters[idx]!.key));
+    const targetIdx = changedIdx ?? unreviewedIdx;
+    if (targetIdx === undefined) {
+      statusMessage = DAD_COPY.allReviewed;
+      render();
+      return;
+    }
+    activeTab = 'overview';
+    overviewView = 'chapters';
+    chapterCursor = targetIdx;
+    detailScroll = 0;
+    clearLineSelection();
+    const ch = story.chapters[targetIdx]!;
+    statusMessage = changedSinceReviewedIds.has(ch.id)
+      ? `Jumped to changed chapter: "${ch.title}"`
+      : `Jumped to unreviewed chapter: "${ch.title}"`;
+    render();
+  };
+
+  const batchStageOpenBlockers = (): void => {
+    const openMarkers = openFindingMarkers(threads);
+    const alreadyStaged = new Set(
+      localState.stagedDrafts.map((d) => d.findingFingerprint).filter((fp): fp is string => Boolean(fp)),
+    );
+    const candidates = filteredFindings(review.findings, localState, 'open').filter(
+      (f) =>
+        (f.priority === 'P0' || f.priority === 'P1') &&
+        f.line !== undefined &&
+        !openMarkers.has(f.fingerprint) &&
+        !alreadyStaged.has(f.fingerprint),
+    );
+    if (candidates.length === 0) {
+      statusMessage = 'No unstaged open P0/P1 findings available to batch-stage.';
+      render();
+      return;
+    }
+    const nowIso = new Date(io.now?.() ?? Date.now()).toISOString();
+    const added: StagedDraftComment[] = candidates.map((f) => ({
+      id: `draft-${draftCounter++}`,
+      path: f.path,
+      line: f.line!,
+      side: 'RIGHT',
+      findingFingerprint: f.fingerprint,
+      createdAt: nowIso,
+      body: [
+        inlineMarker(f.fingerprint),
+        `**${f.priority}** **${f.title}**`,
+        '',
+        f.why,
+        ...(f.fix ? ['', `Suggested fix: ${f.fix}`] : []),
+      ].join('\n'),
+    }));
+    localState = {
+      ...localState,
+      stagedDrafts: [...localState.stagedDrafts, ...added],
+    };
+    void persistLocal();
+    statusMessage = `Staged ${added.length} open blocker finding${added.length === 1 ? '' : 's'} as local drafts (press W to submit).`;
+    render();
+  };
+
+  const toggleThreadFolding = (): void => {
+    const activeThreads =
+      overviewView === 'files'
+        ? (() => {
+            const f = snapshot.files[fileCursor];
+            return f ? threads.filter((t) => normalizePath(t.path) === normalizePath(f.file)) : [];
+          })()
+        : (() => {
+            const ch = story.chapters[chapterCursor];
+            return ch ? threadsForChapter(ch, snapshot.files, threads) : [];
+          })();
+    const foldable = activeThreads.filter((t) => t.comments.length >= 4);
+    if (foldable.length === 0) {
+      statusMessage = 'No long inline threads (>= 4 comments) to expand or fold here.';
+      render();
+      return;
+    }
+    const anyCollapsed = foldable.some((t) => !expandedThreadIds.has(t.rootId));
+    for (const t of foldable) {
+      if (anyCollapsed) expandedThreadIds.add(t.rootId);
+      else expandedThreadIds.delete(t.rootId);
+    }
+    statusMessage = anyCollapsed
+      ? `Expanded ${foldable.length} long inline thread${foldable.length === 1 ? '' : 's'}.`
+      : `Folded ${foldable.length} long inline thread${foldable.length === 1 ? '' : 's'}.`;
+    render();
+  };
+
+  const openSubmitReviewModal = (): void => {
+    const own = isOwnPr();
+    dispatch({
+      type: 'openSubmitReview',
+      reviewEvent: own ? 'COMMENT' : 'APPROVE',
+      ...(own ? { ownPrOnly: true } : {}),
+    });
+    render();
+  };
+
+  const executePaletteEntry = (entry: PaletteEntry): void => {
+    dispatch({ type: 'closeModal' });
+    if (entry.kind === 'chapter' && entry.index !== undefined) {
+      activeTab = 'overview';
+      overviewView = 'chapters';
+      chapterCursor = entry.index;
+      detailScroll = 0;
+      clearLineSelection();
+      statusMessage = `Jumped to ${entry.label}`;
+      render();
+      return;
+    }
+    if (entry.kind === 'file' && entry.index !== undefined) {
+      activeTab = 'overview';
+      overviewView = 'files';
+      fileCursor = entry.index;
+      detailScroll = 0;
+      clearLineSelection();
+      statusMessage = `Opened ${entry.label}`;
+      render();
+      return;
+    }
+    if (entry.kind === 'finding' && entry.fingerprint) {
+      const f = review.findings.find((item) => item.fingerprint === entry.fingerprint);
+      if (f) {
+        if (f.line !== undefined) {
+          jumpToFinding(f);
+        } else {
+          activeTab = 'findings';
+          findingFilter = 'all';
+          const items = filteredFindings(review.findings, localState, 'all');
+          const idx = items.findIndex((item) => item.fingerprint === f.fingerprint);
+          findingCursor = idx >= 0 ? idx : 0;
+          detailScroll = 0;
+        }
+      }
+      render();
+      return;
+    }
+    if (entry.kind === 'action') {
+      switch (entry.actionId) {
+        case 'focus':
+          activeTab = 'overview';
+          focusMode = !focusMode;
+          statusMessage = focusMode ? 'Entered Focus Mode (press z or Esc to exit).' : 'Exited Focus Mode.';
+          render();
+          return;
+        case 'next-unreviewed':
+          jumpNextUnreviewedChapter();
+          return;
+        case 'toggle-files':
+          activeTab = 'overview';
+          overviewView = overviewView === 'chapters' ? 'files' : 'chapters';
+          detailScroll = 0;
+          clearLineSelection();
+          render();
+          return;
+        case 'batch-stage':
+          batchStageOpenBlockers();
+          return;
+        case 'toggle-threads':
+          toggleThreadFolding();
+          return;
+        case 'toggle-ledger':
+          activeTab = 'findings';
+          showVerificationLedger = !showVerificationLedger;
+          render();
+          return;
+        case 'sync':
+          void syncNow();
+          return;
+        case 'submit-review':
+          openSubmitReviewModal();
+          return;
+        case 'accent':
+          accentId = nextAccentId(accentId);
+          statusMessage = `Accent palette: ${accentId}`;
+          render();
+          return;
+        case 'help':
+          dispatch({ type: 'openHelp' });
+          render();
+          return;
+      }
+    }
+    render();
+  };
+
   const setFindingTriage = (status: LocalTriageStatus): void => {
     const finding = activeFinding();
     if (!finding) return;
+    let nextDismissals = localState.dismissals;
+    if (status === 'dismissed') {
+      const record = createDismissalRecord({
+        priority: finding.priority,
+        type: finding.type,
+        path: finding.path,
+        title: finding.title,
+        lens: finding.lens,
+        dismissedAt: new Date(io.now?.() ?? Date.now()).toISOString(),
+      });
+      nextDismissals = [record, ...(localState.dismissals ?? [])].slice(0, 200);
+    }
     localState = {
       ...localState,
       findingTriage: {
         ...localState.findingTriage,
         [finding.fingerprint]: status,
       },
+      ...(nextDismissals !== undefined ? { dismissals: nextDismissals } : {}),
     };
+    if (activeFindingFp === finding.fingerprint && status !== 'open') {
+      const remainingOpen = filteredFindings(review.findings, localState, 'open');
+      if (remainingOpen.length > 0 && activeTab === 'overview') {
+        jumpToFinding(remainingOpen[0]!);
+      } else {
+        activeFindingFp = null;
+      }
+    }
     void persistLocal();
     clampCursors();
     statusMessage = `Local triage: marked #${finding.fingerprint.slice(0, 6)} as ${status} (not sent to GitHub).`;
@@ -1129,6 +1437,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       statusMessage = `Marked "${chapter.title}" unreviewed locally.`;
     } else {
       set.add(chapter.key);
+      changedSinceReviewedIds.delete(chapter.id);
       statusMessage =
         set.size === story.chapters.length
           ? DAD_COPY.allReviewed
@@ -1289,6 +1598,51 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       return;
     }
 
+    if (mode.kind === 'palette') {
+      const matches = filterPaletteEntries(buildPaletteEntries({ snapshot, story, review, localState }), mode.query);
+      if (key === '\u001b') {
+        dispatch({ type: 'closeModal' });
+        render();
+        return;
+      }
+      if (key === '\r' || key === '\n') {
+        const picked = matches[Math.min(mode.cursor, Math.max(0, matches.length - 1))];
+        if (picked) {
+          executePaletteEntry(picked);
+        } else {
+          dispatch({ type: 'closeModal' });
+          render();
+        }
+        return;
+      }
+      if (key === '\u001b[B' || key === '\u000e') {
+        dispatch({
+          type: 'movePaletteCursor',
+          cursor: matches.length > 0 ? Math.min(matches.length - 1, mode.cursor + 1) : 0,
+        });
+        render();
+        return;
+      }
+      if (key === '\u001b[A' || key === '\u0010') {
+        dispatch({ type: 'movePaletteCursor', cursor: Math.max(0, mode.cursor - 1) });
+        render();
+        return;
+      }
+      if (key === '\u007f' || key === '\b') {
+        dispatch({ type: 'editPaletteQuery', query: mode.query.slice(0, -1) });
+        render();
+        return;
+      }
+      if (key.length >= 1 && !key.startsWith('\u001b')) {
+        const clean = sanitizeKeyInput(key);
+        if (clean) {
+          dispatch({ type: 'editPaletteQuery', query: mode.query + clean });
+          render();
+        }
+      }
+      return;
+    }
+
     if (mode.kind === 'demoEvents') {
       if (key === '\u001b' || key === 'q') {
         dispatch({ type: 'closeModal' });
@@ -1334,6 +1688,11 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       render();
       return;
     }
+    if (key === '/' || key === ':') {
+      dispatch({ type: 'openPalette' });
+      render();
+      return;
+    }
     if (key === '!' && demoMode) {
       dispatch({ type: 'openDemoEvents' });
       render();
@@ -1375,6 +1734,43 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       void syncNow();
       return;
     }
+    if (key === 'R') {
+      if (pendingSnapshotUpdate) {
+        const pending = pendingSnapshotUpdate;
+        applyIncomingSnapshot(pending.snapshot, pending.reason, true);
+      } else {
+        void syncNow();
+      }
+      return;
+    }
+    if (key === 'z' && activeTab === 'overview') {
+      focusMode = !focusMode;
+      statusMessage = focusMode ? 'Entered Focus Mode (press z or Esc to exit).' : 'Exited Focus Mode.';
+      render();
+      return;
+    }
+    if (key === 'n') {
+      jumpNextUnreviewedChapter();
+      return;
+    }
+    if (key === '}' || key === '{') {
+      stepOpenFinding(key === '}' ? 1 : -1);
+      return;
+    }
+    if (key === 'e' && activeTab === 'overview') {
+      toggleThreadFolding();
+      return;
+    }
+    if (key === 'B') {
+      batchStageOpenBlockers();
+      return;
+    }
+    if (key === 'L' && activeTab === 'findings') {
+      showVerificationLedger = !showVerificationLedger;
+      statusMessage = showVerificationLedger ? 'Showing Verification Ledger.' : 'Hiding Verification Ledger.';
+      render();
+      return;
+    }
     if (key === 'F' && activeTab === 'overview') {
       overviewView = overviewView === 'chapters' ? 'files' : 'chapters';
       detailScroll = 0;
@@ -1384,10 +1780,39 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       render();
       return;
     }
-    if (key === '\u001b' && activeTab === 'overview' && diffLineCursor !== null) {
-      clearLineSelection();
-      statusMessage = 'Cleared diff line selection.';
-      render();
+    // U6: Strict single-step Esc cascade: range -> line cursor -> inline finding -> focus mode -> All Files.
+    if (key === '\u001b') {
+      if (rangeAnchorIndex !== null) {
+        rangeAnchorIndex = null;
+        statusMessage = 'Cleared range selection.';
+        render();
+        return;
+      }
+      if (diffLineCursor !== null) {
+        diffLineCursor = null;
+        statusMessage = 'Cleared diff line selection.';
+        render();
+        return;
+      }
+      if (activeFindingFp !== null) {
+        activeFindingFp = null;
+        statusMessage = 'Cleared inline finding focus.';
+        render();
+        return;
+      }
+      if (focusMode) {
+        focusMode = false;
+        statusMessage = 'Exited Focus Mode.';
+        render();
+        return;
+      }
+      if (activeTab === 'overview' && overviewView === 'files') {
+        overviewView = 'chapters';
+        detailScroll = 0;
+        statusMessage = 'Overview: Semantic chapters view.';
+        render();
+        return;
+      }
       return;
     }
     if ((key === ']' || key === '[') && activeTab === 'overview') {
@@ -1629,8 +2054,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       return;
     }
     if (key === 'W') {
-      dispatch({ type: 'openSubmitReview', reviewEvent: 'APPROVE' });
-      render();
+      openSubmitReviewModal();
       return;
     }
   };

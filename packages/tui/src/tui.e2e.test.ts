@@ -363,7 +363,7 @@ describe('Proof 2: Live inbound GitHub sync (conflict preservation, CI/GraphQL u
     assert.match(postPushText, /1 hunk reference could not be re-anchored/);
     assert.match(postPushText, /src\/audit\/prune\.ts:1/);
     assert.match(postPushText, /\[x\] \[HI\] Refresh token rotation/);
-    assert.match(postPushText, /\[ \] \[MD\] PKCE S256 verifier/);
+    assert.match(postPushText, /\[~\] \[MD\] PKCE S256 verifier/);
     assert.match(postPushText, /\[UNRESOLVED · CARRIED OVER\]/);
 
     // 5. Inject sync failure -> literal error notice while keeping last consistent view intact

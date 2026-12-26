@@ -12,6 +12,11 @@ export type DadTuiMode =
   | { readonly kind: 'help' }
   | { readonly kind: 'demoEvents' }
   | {
+      readonly kind: 'palette';
+      readonly query: string;
+      readonly cursor: number;
+    }
+  | {
       readonly kind: 'composeComment';
       readonly mode: 'reply' | 'new';
       readonly path: string;
@@ -49,6 +54,7 @@ export type DadTuiMode =
       readonly reviewEvent: ReviewSubmitEvent;
       readonly summaryText: string;
       readonly confirming: boolean;
+      readonly ownPrOnly?: boolean;
     }
   | {
       readonly kind: 'celebration';
@@ -66,6 +72,9 @@ export type DadTuiEvent =
   | { readonly type: 'quit' }
   | { readonly type: 'openHelp' }
   | { readonly type: 'openDemoEvents' }
+  | { readonly type: 'openPalette' }
+  | { readonly type: 'editPaletteQuery'; readonly query: string }
+  | { readonly type: 'movePaletteCursor'; readonly cursor: number }
   | { readonly type: 'closeModal' }
   | {
       readonly type: 'openComposer';
@@ -99,7 +108,7 @@ export type DadTuiEvent =
     }
   | { readonly type: 'confirmOutbound' }
   | { readonly type: 'stageComposerDraft' }
-  | { readonly type: 'openSubmitReview'; readonly reviewEvent?: ReviewSubmitEvent }
+  | { readonly type: 'openSubmitReview'; readonly reviewEvent?: ReviewSubmitEvent; readonly ownPrOnly?: boolean }
   | { readonly type: 'setReviewEvent'; readonly reviewEvent: ReviewSubmitEvent }
   | { readonly type: 'requestConfirmReview' }
   | { readonly type: 'backToReviewForm' }
@@ -172,6 +181,9 @@ const ALL_IGNORED: { readonly [T in DadTuiEvent['type']]: Ignore } = {
   quit: IGNORE,
   openHelp: IGNORE,
   openDemoEvents: IGNORE,
+  openPalette: IGNORE,
+  editPaletteQuery: IGNORE,
+  movePaletteCursor: IGNORE,
   closeModal: IGNORE,
   openComposer: IGNORE,
   editText: IGNORE,
@@ -199,6 +211,7 @@ export const DAD_TUI_STATES: DadTuiMachineTable = {
     quit: CLOSE_CLEAN,
     openHelp: () => ({ kind: 'help' }),
     openDemoEvents: () => ({ kind: 'demoEvents' }),
+    openPalette: () => ({ kind: 'palette', query: '', cursor: 0 }),
     openComposer: (_state, event) => ({
       kind: 'composeComment',
       mode: event.mode,
@@ -231,9 +244,10 @@ export const DAD_TUI_STATES: DadTuiMachineTable = {
     }),
     openSubmitReview: (_state, event) => ({
       kind: 'submitReview',
-      reviewEvent: event.reviewEvent ?? 'APPROVE',
+      reviewEvent: event.ownPrOnly ? 'COMMENT' : (event.reviewEvent ?? 'APPROVE'),
       summaryText: '',
       confirming: false,
+      ...(event.ownPrOnly ? { ownPrOnly: true } : {}),
     }),
     showCelebration: (_state, event) => ({
       kind: 'celebration',
@@ -255,6 +269,13 @@ export const DAD_TUI_STATES: DadTuiMachineTable = {
     ...ALL_IGNORED,
     quit: CLOSE_CLEAN,
     closeModal: () => ({ kind: 'browsing' }),
+  },
+  palette: {
+    ...ALL_IGNORED,
+    quit: CLOSE_CLEAN,
+    closeModal: () => ({ kind: 'browsing' }),
+    editPaletteQuery: (state, event) => ({ ...state, query: event.query, cursor: 0 }),
+    movePaletteCursor: (state, event) => ({ ...state, cursor: Math.max(0, event.cursor) }),
   },
   composeComment: {
     ...ALL_IGNORED,
@@ -341,7 +362,8 @@ export const DAD_TUI_STATES: DadTuiMachineTable = {
     quit: CLOSE_CLEAN,
     closeModal: () => ({ kind: 'browsing' }),
     editText: (state, event) => (state.confirming ? state : { ...state, summaryText: event.text }),
-    setReviewEvent: (state, event) => (state.confirming ? state : { ...state, reviewEvent: event.reviewEvent }),
+    setReviewEvent: (state, event) =>
+      state.confirming || state.ownPrOnly ? state : { ...state, reviewEvent: event.reviewEvent },
     requestConfirmReview: (state) => ({ ...state, confirming: true }),
     backToReviewForm: (state) => ({ ...state, confirming: false }),
     confirmOutbound: (state) => {

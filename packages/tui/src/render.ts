@@ -1,8 +1,16 @@
 import { DAD_COPY, dadFaceInline, dadPortrait, type DadMood, type StyleKit } from './brand.ts';
+import type { EffortSummary } from './effort.ts';
 import { extractInlineMarkers, normalizePath } from './hash.ts';
 import type { DadTuiMode } from './machine.ts';
 import { renderDadPixelArt } from './pixel-art.ts';
-import { chapterCollapseState, computeUncoveredHunks, findingsForChapter, threadsForChapter } from './reanchor.ts';
+import {
+  chapterCollapseState,
+  computeUncoveredHunks,
+  draftsAwaitingAgent,
+  draftsWithAgentReply,
+  findingsForChapter,
+  threadsForChapter,
+} from './reanchor.ts';
 import { fitStyled, sanitizeOneLine, wrapPlain } from './sanitize.ts';
 import type {
   ActiveTab,
@@ -70,7 +78,158 @@ export interface RenderModel {
   readonly demoMode: boolean;
   /** Whether quitting with `q` returns to the PR dashboard (`Q` quits completely). */
   readonly returnToDashboard?: boolean;
+  /** Focused open finding fingerprint while stepping inline in Overview (`{` / `}`). */
+  readonly activeFindingFp?: string | null;
+  /** Full-width diff focus mode (`z`), hiding the left sidebar and collapsing the hero header. */
+  readonly focusMode?: boolean;
+  /** Chapter IDs that were previously reviewed but edited on a newer push (`[~]` marker). */
+  readonly changedSinceReviewedIds?: ReadonlySet<string>;
+  /** Non-disruptive notice when a head update arrived while composing and waits to be applied (`R`). */
+  readonly pendingUpdateLabel?: string | null;
+  /** Thread root IDs expanded past middle-reply folding (`e`). */
+  readonly expandedThreadIds?: ReadonlySet<number>;
+  /** Toggle full verification ledger in Findings tab (`L`). */
+  readonly showVerificationLedger?: boolean;
   readonly style: StyleKit;
+}
+
+export interface PaletteEntry {
+  readonly id: string;
+  readonly kind: 'chapter' | 'file' | 'finding' | 'action';
+  readonly label: string;
+  readonly hint?: string;
+  readonly index?: number;
+  readonly fingerprint?: string;
+  readonly actionId?: string;
+}
+
+/** Build searchable workbench palette items across chapters, files, findings, and actions. */
+export function buildPaletteEntries(
+  model: Pick<RenderModel, 'snapshot' | 'story' | 'review' | 'localState'>,
+): PaletteEntry[] {
+  const entries: PaletteEntry[] = [];
+  model.story.chapters.forEach((ch, index) => {
+    entries.push({
+      id: `ch:${ch.id}`,
+      kind: 'chapter',
+      label: `${index + 1}. ${ch.title}`,
+      hint: `[${ch.risk}] ${ch.hunks.length}h`,
+      index,
+    });
+  });
+  model.snapshot.files.forEach((f, index) => {
+    entries.push({
+      id: `file:${f.file}`,
+      kind: 'file',
+      label: f.file,
+      hint: `${f.hunks.length}h`,
+      index,
+    });
+  });
+  for (const f of filteredFindings(model.review.findings, model.localState, 'all')) {
+    const status = model.localState.findingTriage[f.fingerprint] ?? 'open';
+    entries.push({
+      id: `finding:${f.fingerprint}`,
+      kind: 'finding',
+      label: `[${f.priority}] ${f.title}`,
+      hint: `${f.path}${f.line !== undefined ? `:${f.line}` : ''} (${status})`,
+      fingerprint: f.fingerprint,
+    });
+  }
+  const actions: readonly { readonly id: string; readonly label: string; readonly hint: string }[] = [
+    { id: 'focus', label: 'Toggle Focus Mode (full-width diff)', hint: 'z' },
+    { id: 'next-unreviewed', label: 'Jump to next unreviewed / changed chapter', hint: 'n' },
+    { id: 'toggle-files', label: 'Toggle Chapters / All Files view', hint: 'F' },
+    { id: 'batch-stage', label: 'Batch-stage open P0/P1 findings as local drafts', hint: 'B' },
+    { id: 'toggle-threads', label: 'Expand/fold long GitHub inline threads', hint: 'e' },
+    { id: 'toggle-ledger', label: 'Toggle Verification Ledger (checked & cleared)', hint: 'L' },
+    { id: 'sync', label: 'Sync live GitHub state now', hint: 'S' },
+    { id: 'submit-review', label: 'Submit batched GitHub review', hint: 'W' },
+    { id: 'accent', label: 'Cycle warm dad accent palette', hint: 't' },
+    { id: 'help', label: 'Open keyboard shortcuts help', hint: '?' },
+  ];
+  for (const a of actions) {
+    entries.push({ id: `act:${a.id}`, kind: 'action', label: a.label, hint: a.hint, actionId: a.id });
+  }
+  return entries;
+}
+
+/** Fuzzy/substring filter for the workbench palette (exact substring matches rank before subsequence matches). */
+export function filterPaletteEntries(entries: readonly PaletteEntry[], query: string): PaletteEntry[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return [...entries];
+  const scored: { readonly entry: PaletteEntry; readonly score: number }[] = [];
+  for (const entry of entries) {
+    const hay = `${entry.kind} ${entry.label} ${entry.hint ?? ''}`.toLowerCase();
+    const idx = hay.indexOf(q);
+    if (idx !== -1) {
+      scored.push({ entry, score: idx });
+      continue;
+    }
+    let qi = 0;
+    for (let hi = 0; hi < hay.length && qi < q.length; hi++) {
+      if (hay[hi] === q[qi]) qi++;
+    }
+    if (qi === q.length) {
+      scored.push({ entry, score: 1000 + hay.length });
+    }
+  }
+  scored.sort((a, b) => a.score - b.score);
+  return scored.map((s) => s.entry);
+}
+
+/**
+ * Fold middle replies of long inline GitHub threads (>= 4 comments) so the diff stays visible.
+ * Always keeps the root comment and the final 2 replies.
+ */
+export function foldThreadComments<T>(
+  comments: readonly T[],
+  expanded: boolean,
+): { readonly visible: readonly T[]; readonly hiddenCount: number } {
+  if (expanded || comments.length < 4) {
+    return { visible: comments, hiddenCount: 0 };
+  }
+  return {
+    visible: [comments[0]!, comments[comments.length - 2]!, comments[comments.length - 1]!],
+    hiddenCount: comments.length - 3,
+  };
+}
+
+/** Compact reading-effort badge with proportional code-vs-other bar (strictly separate from risk). */
+export function formatEffortBadge(effort: EffortSummary, s: StyleKit): string {
+  const barLen = 5;
+  const total = Math.max(1, effort.totalLines);
+  const codeCells =
+    effort.codeLines > 0 ? Math.max(1, Math.min(barLen, Math.round((effort.codeLines / total) * barLen))) : 0;
+  const fill = s.ascii ? '=' : '▓';
+  const empty = s.ascii ? '.' : '░';
+  const bar = `${fill.repeat(codeCells)}${empty.repeat(barLen - codeCells)}`;
+  const other = Math.max(0, effort.totalLines - effort.codeLines);
+  const ratio = other > 0 ? ` ${bar} ${effort.codeLines}c/${other}o` : '';
+  return s.info(`Effort ~${effort.minutes}m (${effort.level})${ratio}`);
+}
+
+/** Explained blast-radius summary so low/green risk never stands without a reason. */
+export function formatRiskSummary(review: ReviewResult, s: StyleKit): string {
+  const primary = review.impact.reasons.find((r) => r.signal !== 'scoped-change');
+  if (review.impact.band === 'low' && !primary) {
+    return s.ok(`Impact low (${review.impact.level}/5) · No high-stakes risks`);
+  }
+  const detail = primary ? ` · ${sanitizeOneLine(primary.signal)}` : '';
+  const text = `Impact ${review.impact.band} (${review.impact.level}/5)${detail}`;
+  return review.impact.band === 'high' ? s.err(text) : review.impact.band === 'medium' ? s.warn(text) : s.ok(text);
+}
+
+function deskBadge(model: Pick<RenderModel, 'snapshot' | 'localState' | 'style'>): string {
+  const { snapshot, localState, style: s } = model;
+  const waiting = draftsAwaitingAgent(localState.stagedDrafts).length;
+  const replied = draftsWithAgentReply(localState.stagedDrafts).length;
+  if (snapshot.source !== 'local' && replied === 0) return '';
+  const parts: string[] = [];
+  if (waiting > 0) parts.push(`${waiting} wait`);
+  if (replied > 0) parts.push(`${replied} reply`);
+  if (parts.length === 0) return '';
+  return ` · ${s.accentFg(`Desk: ${parts.join(', ')}`)}`;
 }
 
 /** Collect selectable diff lines in display order for the active Overview chapter, uncovered hunks, or file. */
@@ -368,11 +527,19 @@ function renderFileDetailLines(model: RenderModel, width: number): string[] {
           ? s.warn('[UNRESOLVED · CARRIED OVER]')
           : s.warn('[UNRESOLVED]');
       lines.push(`  #${thread.rootId} :${thread.line ?? '?'} ${stateBadge}`);
-      for (const c of thread.comments) {
+      const folded = foldThreadComments(thread.comments, Boolean(model.expandedThreadIds?.has(thread.rootId)));
+      folded.visible.forEach((c, idx) => {
+        if (idx === 1 && folded.hiddenCount > 0) {
+          lines.push(
+            s.dim(
+              `    ... ${folded.hiddenCount} earlier ${folded.hiddenCount === 1 ? 'reply' : 'replies'} (press e to expand)`,
+            ),
+          );
+        }
         for (const bl of wrapPlain(`@${sanitizeOneLine(c.author)}: ${c.body}`, width - 4)) {
           lines.push(`    ${bl}`);
         }
-      }
+      });
     }
     lines.push('');
   }
@@ -381,7 +548,15 @@ function renderFileDetailLines(model: RenderModel, width: number): string[] {
   if (fileDrafts.length > 0) {
     lines.push(s.accentBold(`Staged Local Drafts (${fileDrafts.length}) · Not sent to GitHub`));
     for (const d of fileDrafts) {
-      lines.push(`  [DRAFT] ${formatLineTarget(d.path, d.line, d.side, d.startLine)} ${sanitizeOneLine(d.body)}`);
+      const lastReply = d.replies?.[d.replies.length - 1];
+      const replyTag = lastReply
+        ? lastReply.author === 'agent'
+          ? s.ok(' [agent replied]')
+          : s.dim(` [${d.replies!.length} replies]`)
+        : '';
+      lines.push(
+        `  [DRAFT]${replyTag} ${formatLineTarget(d.path, d.line, d.side, d.startLine)} ${sanitizeOneLine(d.body)}`,
+      );
     }
     lines.push('');
   }
@@ -427,12 +602,22 @@ function renderChapterListLines(model: RenderModel, width: number, uncovered: re
     const unresolvedThreads = chThreads.filter((t) => !t.isResolved).length;
 
     const ptr = selected ? (s.ascii ? '>' : '▸') : ' ';
-    const revBox = isReviewed ? '[x]' : '[ ]';
+    const changedSince = !isReviewed && Boolean(model.changedSinceReviewedIds?.has(chapter.id));
+    const revBox = isReviewed ? '[x]' : changedSince ? '[~]' : '[ ]';
     const riskTag = chapter.risk === 'high' ? 'HI' : chapter.risk === 'medium' ? 'MD' : 'LO';
     const row1 = `${ptr} ${revBox} [${riskTag}] ${sanitizeOneLine(chapter.title)}`;
-    lines.push(selected ? s.selectedRow(fitStyled(row1, width)) : fitStyled(row1, width));
+    lines.push(
+      selected
+        ? s.selectedRow(fitStyled(row1, width))
+        : changedSince
+          ? s.warn(fitStyled(row1, width))
+          : fitStyled(row1, width),
+    );
 
     const metaParts: string[] = [`${chapter.hunks.length}h`];
+    if (changedSince) {
+      metaParts.push(s.warn('changed since reviewed'));
+    }
     if (collapse.escalated) {
       metaParts.push(s.err(`ESCALATED (${collapse.openBlockers} blocker)`));
     } else if (collapse.collapsed) {
@@ -491,9 +676,14 @@ function renderChapterDetailLines(model: RenderModel, width: number, uncovered: 
 
   const reviewedSet = new Set(localState.reviewedChapterKeys);
   const isReviewed = reviewedSet.has(chapter.key);
+  const changedSince = !isReviewed && Boolean(model.changedSinceReviewedIds?.has(chapter.id));
   const collapse = chapterCollapseState(chapter, snapshot.files, review.findings, localState, manualCollapseOverrides);
 
-  const reviewBadge = isReviewed ? s.ok('[Reviewed locally]') : s.dim('[Unreviewed locally]');
+  const reviewBadge = isReviewed
+    ? s.ok('[Reviewed locally]')
+    : changedSince
+      ? s.warn('[Changed since reviewed]')
+      : s.dim('[Unreviewed locally]');
   lines.push(`${s.bold(sanitizeOneLine(chapter.title))}  ${reviewBadge}`);
   lines.push(s.dim(`key:${chapter.key} · risk:${chapter.risk} · ${chapter.hunks.length} hunk(s)`));
   for (const wrapped of wrapPlain(chapter.brief, width)) {
@@ -547,11 +737,19 @@ function renderChapterDetailLines(model: RenderModel, width: number, uncovered: 
           ? s.warn('[UNRESOLVED · CARRIED OVER]')
           : s.warn('[UNRESOLVED]');
       lines.push(`  #${thread.rootId} ${sanitizeOneLine(thread.path)}:${thread.line ?? '?'} ${stateBadge}`);
-      for (const c of thread.comments) {
+      const folded = foldThreadComments(thread.comments, Boolean(model.expandedThreadIds?.has(thread.rootId)));
+      folded.visible.forEach((c, idx) => {
+        if (idx === 1 && folded.hiddenCount > 0) {
+          lines.push(
+            s.dim(
+              `    ... ${folded.hiddenCount} earlier ${folded.hiddenCount === 1 ? 'reply' : 'replies'} (press e to expand)`,
+            ),
+          );
+        }
         for (const bl of wrapPlain(`@${sanitizeOneLine(c.author)}: ${c.body}`, width - 4)) {
           lines.push(`    ${bl}`);
         }
-      }
+      });
     }
     lines.push('');
   }
@@ -562,7 +760,15 @@ function renderChapterDetailLines(model: RenderModel, width: number, uncovered: 
   if (localDrafts.length > 0) {
     lines.push(s.accentBold(`Staged Local Drafts (${localDrafts.length}) · Not sent to GitHub`));
     for (const d of localDrafts) {
-      lines.push(`  [DRAFT] ${formatLineTarget(d.path, d.line, d.side, d.startLine)} ${sanitizeOneLine(d.body)}`);
+      const lastReply = d.replies?.[d.replies.length - 1];
+      const replyTag = lastReply
+        ? lastReply.author === 'agent'
+          ? s.ok(' [agent replied]')
+          : s.dim(` [${d.replies!.length} replies]`)
+        : '';
+      lines.push(
+        `  [DRAFT]${replyTag} ${formatLineTarget(d.path, d.line, d.side, d.startLine)} ${sanitizeOneLine(d.body)}`,
+      );
     }
     lines.push('');
   }
@@ -613,7 +819,8 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
     ).length;
     const verdictStr = s.verdict(story.verdict, story.verdict.toUpperCase());
     const scoreStr = s.bold(`Score ${review.score}/5`);
-    const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
+    const impactStr = formatRiskSummary(review, s);
+    const effortStr = review.effort ? `  ·  ${formatEffortBadge(review.effort, s)}` : '';
 
     if (wide) {
       const portrait = dadPortrait(mood, s.ascii);
@@ -628,7 +835,7 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
 
       lines.push(
         fitStyled(
-          `${s.accentBold(portrait[0])}  ${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${openCount} open findings`,
+          `${s.accentBold(portrait[0])}  ${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}${effortStr}  ·  ${openCount} open findings`,
           cols,
         ),
       );
@@ -640,7 +847,7 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
         ),
       );
     } else {
-      lines.push(fitStyled(`${verdictStr} · ${scoreStr} · ${impactStr}`, cols));
+      lines.push(fitStyled(`${verdictStr} · ${scoreStr} · ${impactStr}${effortStr}`, cols));
       for (const tl of wrapPlain(story.tldr, cols)) {
         lines.push(fitStyled(tl, cols));
       }
@@ -648,9 +855,48 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
     lines.push(rule(cols, s));
   }
 
+  // U1: Inline Findings Stepper Bar right above Overview diff while open findings await triage.
+  const openFindingsList = filteredFindings(review.findings, localState, 'open');
+  if (openFindingsList.length > 0) {
+    const focusedIdx = model.activeFindingFp
+      ? openFindingsList.findIndex((f) => f.fingerprint === model.activeFindingFp)
+      : -1;
+    const focused = focusedIdx >= 0 ? openFindingsList[focusedIdx] : undefined;
+    if (focused) {
+      const loc = `${sanitizeOneLine(focused.path)}${focused.line !== undefined ? `:${focused.line}` : ''}`;
+      const bar = `${s.accentBold(`Finding ${focusedIdx + 1}/${openFindingsList.length}`)} ${s.severity(focused.priority, ` ${focused.priority} `)} ${s.bold(loc)} ${sanitizeOneLine(focused.title)}  ${s.dim('({/} next · d/a/p)')}`;
+      lines.push(fitStyled(bar, cols));
+    } else {
+      const blockers = openFindingsList.filter((f) => f.priority === 'P0' || f.priority === 'P1').length;
+      const blockerNote = blockers > 0 ? ` (${blockers} blocker)` : '';
+      const bar = `${s.accentBold(`${openFindingsList.length} open finding${openFindingsList.length === 1 ? '' : 's'}${blockerNote}`)}  ${s.dim('({/} step through inline in diff · 2 Findings tab)')}`;
+      lines.push(fitStyled(bar, cols));
+    }
+    lines.push(rule(cols, s));
+  }
+
   const remaining = Math.max(4, bodyHeight - lines.length);
 
   const isFilesView = model.overviewView === 'files';
+  // U5: Focus Mode hides the left sidebar so wide diffs get full terminal width.
+  if (model.focusMode) {
+    const contextLabel = isFilesView
+      ? `File ${(model.fileCursor ?? 0) + 1}/${Math.max(1, snapshot.files.length)}: ${sanitizeOneLine(snapshot.files[model.fileCursor ?? 0]?.file ?? '(none)')}`
+      : `Chapter ${Math.min(model.chapterCursor + 1, Math.max(1, story.chapters.length))}/${Math.max(1, story.chapters.length)}: ${sanitizeOneLine(story.chapters[model.chapterCursor]?.title ?? 'Not in the story')}`;
+    lines.push(
+      fitStyled(
+        `${s.accentBold('[FOCUS]')} ${s.bold(contextLabel)}  ${s.dim('j/k switch · [/] line · z/Esc exit')}`,
+        cols,
+      ),
+    );
+    const detailAll = isFilesView
+      ? renderFileDetailLines(model, cols)
+      : renderChapterDetailLines(model, cols, uncovered);
+    const visible = sliceWithScrollHint(detailAll, model.detailScroll, Math.max(3, remaining - 1), cols, s);
+    for (const row of visible) lines.push(fitStyled(row, cols));
+    return lines;
+  }
+
   if (wide) {
     const leftW = Math.min(44, Math.max(32, Math.floor(cols * 0.36)));
     const rightW = Math.max(20, cols - leftW - 3);
@@ -687,6 +933,29 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
   return lines;
 }
 
+function renderVerificationLedgerLines(review: ReviewResult, width: number, s: StyleKit): string[] {
+  const v = review.verification;
+  if (!v) return [];
+  const out: string[] = [];
+  out.push(s.accentBold('Checked & Cleared (Verification Ledger)'));
+  const noiseNote = v.noiseHunksOmitted > 0 ? ` · ${v.noiseHunksOmitted} noise hunk(s) omitted` : '';
+  out.push(fitStyled(`  Covered ${v.reviewedFiles} of ${v.totalFiles} file(s)${noiseNote}`, width));
+  if (v.appliedRuleSources.length > 0) {
+    out.push(fitStyled(s.dim(`  Rules checked: ${v.appliedRuleSources.slice(0, 5).join(', ')}`), width));
+  }
+  if (v.cleared.length > 0) {
+    out.push('');
+    out.push(s.bold(`  Looked into, and cleared (${v.cleared.length}):`));
+    for (const c of v.cleared.slice(0, 6)) {
+      const loc = `${sanitizeOneLine(c.path)}${c.line !== undefined ? `:${c.line}` : ''}`;
+      out.push(
+        fitStyled(`    · ${s.dim(loc)} ${sanitizeOneLine(c.title)} - ${s.dim(sanitizeOneLine(c.reason))}`, width),
+      );
+    }
+  }
+  return out;
+}
+
 function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
   const { cols, review, snapshot, localState, findingFilter, findingCursor, style: s } = model;
   const wide = cols >= 100;
@@ -698,9 +967,12 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
     (f) => (localState.findingTriage[f.fingerprint] ?? 'open') === 'open',
   ).length;
   const unanchoredTotal = review.findings.filter((f) => f.line === undefined).length;
+  const coverageNote = review.verification
+    ? ` · ${review.verification.reviewedFiles}/${review.verification.totalFiles} files${review.verification.cleared.length > 0 ? `, ${review.verification.cleared.length} cleared` : ''}`
+    : '';
   lines.push(
     fitStyled(
-      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length}${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''})  ${s.dim('Local triage != GitHub comments')}`,
+      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length}${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''}${coverageNote})  ${s.dim('B batch-stage · L ledger')}`,
       cols,
     ),
   );
@@ -709,6 +981,12 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
   const remaining = Math.max(4, bodyHeight - lines.length);
   if (items.length === 0) {
     lines.push(fitStyled(s.ok(`  ${DAD_COPY.noFindings}`), cols));
+    if (review.verification) {
+      lines.push('');
+      for (const l of renderVerificationLedgerLines(review, cols, s)) {
+        lines.push(fitStyled(l, cols));
+      }
+    }
     return lines;
   }
 
@@ -770,6 +1048,10 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
     out.push('');
     out.push(s.bold('Diff Context'));
     out.push(...renderDiffSnippet(snapshot.files, selected.path, selected.line, w, s));
+    if (model.showVerificationLedger && review.verification) {
+      out.push('');
+      out.push(...renderVerificationLedgerLines(review, w, s));
+    }
     return out;
   };
 
@@ -999,13 +1281,16 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
     ];
     pushBox(`${verb} GitHub Thread`, inner);
   } else if (mode.kind === 'submitReview') {
-    const events: readonly ('APPROVE' | 'REQUEST_CHANGES' | 'COMMENT')[] = ['APPROVE', 'REQUEST_CHANGES', 'COMMENT'];
+    const events: readonly ('APPROVE' | 'REQUEST_CHANGES' | 'COMMENT')[] = mode.ownPrOnly
+      ? ['COMMENT']
+      : ['APPROVE', 'REQUEST_CHANGES', 'COMMENT'];
     const eventRow = events
       .map((ev, i) => (ev === mode.reviewEvent ? s.accentBold(`[${i + 1} ${ev}]`) : s.dim(` ${i + 1} ${ev} `)))
       .join('  ');
 
     const inner: string[] = [
       `Verdict: ${eventRow}`,
+      ...(mode.ownPrOnly ? [s.warn('Own PR: GitHub only allows COMMENT reviews on your own pull request.')] : []),
       `Commit:  ${snapshot.pr.headSha.slice(0, 7)}`,
       '',
       s.bold(`Batched staged local drafts (${localState.stagedDrafts.length}):`),
@@ -1089,27 +1374,53 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
       inner.push(`${art[i] ?? ''}   ${textCol[i] ?? ''}`.trimEnd());
     }
     pushBox('Working on it...', inner);
+  } else if (mode.kind === 'palette') {
+    const matches = filterPaletteEntries(buildPaletteEntries(model), mode.query);
+    const clamped = Math.min(mode.cursor, Math.max(0, matches.length - 1));
+    const maxVisible = Math.max(4, Math.min(12, bodyHeight - 8));
+    const startIdx = Math.max(0, clamped - maxVisible + 1);
+    const slice = matches.slice(startIdx, startIdx + maxVisible);
+    const kindBadge = (k: PaletteEntry['kind']): string =>
+      k === 'chapter' ? '[CH]' : k === 'file' ? '[FILE]' : k === 'finding' ? '[FIND]' : '[CMD]';
+    const inner: string[] = [
+      `Search: > ${sanitizeOneLine(mode.query)}_`,
+      '',
+      ...(slice.length === 0
+        ? [s.dim('  No matching chapters, files, findings, or commands.')]
+        : slice.map((item, idx) => {
+            const absIdx = startIdx + idx;
+            const selected = absIdx === clamped;
+            const ptr = selected ? (s.ascii ? '>' : '▸') : ' ';
+            const hint = item.hint ? `  ${s.dim(sanitizeOneLine(item.hint))}` : '';
+            const row = `${ptr} ${kindBadge(item.kind)} ${sanitizeOneLine(item.label)}${hint}`;
+            return selected ? s.selectedRow(fitStyled(row, boxW - 4)) : fitStyled(row, boxW - 4);
+          })),
+      '',
+      s.dim(`${matches.length} match(es) · ↑/↓ select · Enter jump/run · Esc close`),
+    ];
+    pushBox('Jump & Command Palette', inner);
   } else if (mode.kind === 'help') {
     const inner: string[] = [
       s.accentBold('Navigation'),
-      '  1/2/3       Switch tabs: Overview · Findings · Recap',
-      '  j/k or ↑/↓  Move selection   J/K or PgUp/PgDn  Scroll detail pane',
+      '  1/2/3       Switch tabs: Overview · Findings · Recap   / or :  Jump & command palette',
+      '  j/k or ↑/↓  Move selection   J/K or PgUp/PgDn  Scroll detail pane   n  Next unreviewed/changed',
       '  [ / ]       Step diff line cursor   V  Toggle multi-line range   F  Chapters / All Files',
-      '  Enter       Expand/collapse suppressed mechanical chapter',
+      '  { / }       Step open findings inline on Overview   z  Focus mode (full-width diff)',
+      '  Enter       Expand/collapse mechanical chapter   e  Expand/fold long GitHub threads',
+      '  Esc         Unwind one layer (modal -> range -> cursor -> finding -> focus -> files)',
       '  t           Cycle warm dad accent palette',
       '',
       s.accentBold('Local Reviewer State (saved by content hash, never sent to GitHub)'),
-      '  v / Space   Toggle chapter reviewed locally',
-      '  d / a / u   Triage finding: dismiss / addressed / reopen   f  Filter findings',
-      '  c -> Ctrl+D Stage local draft comment for batched review submission',
+      '  v / Space   Toggle chapter reviewed locally   [~] marks chapters changed since review',
+      '  d / a / u   Triage finding: dismiss / addressed / reopen   f  Filter   L  Verification ledger',
+      '  B           Batch-stage all open P0/P1 findings as local drafts   c -> Ctrl+D  Stage draft',
       '',
       s.accentBold('Published GitHub Actions (always require explicit confirmation)'),
       '  r           Reply to active GitHub inline thread   x  Resolve/unresolve thread (GraphQL)',
       '  c           Post new line or multi-line range comment (Ctrl+G opens $EDITOR)',
       '  p           Post verified finding inline (with marker deduplication)',
       '  W           Submit batched GitHub review (Approve / Request Changes / Comment)',
-      '  S           Sync live GitHub state now   !  Demo simulated sync events',
-      '  q           Quit',
+      '  S / R       Sync live GitHub state now / apply pending update   !  Demo events   q  Quit',
     ];
     pushBox('dad Help', inner);
   }
@@ -1138,11 +1449,15 @@ export function renderFrame(model: RenderModel): string[] {
   const tab = (id: ActiveTab, label: string): string =>
     model.activeTab === id ? s.accentBold(`[${label}]`) : s.dim(` ${label} `);
 
-  const draftBadge =
-    localState.stagedDrafts.length > 0 ? ` · ${s.accentFg(`${localState.stagedDrafts.length} staged`)}` : '';
+  const localDeskBadge = deskBadge({ snapshot, localState, style: s });
+  const draftBadge = localDeskBadge
+    ? localDeskBadge
+    : localState.stagedDrafts.length > 0
+      ? ` · ${s.accentFg(`${localState.stagedDrafts.length} staged`)}`
+      : '';
 
-  const useHeroHeader = s.color && !s.ascii && cols >= 88 && rows >= 28;
-  const useCompactPixelHeader = !useHeroHeader && s.color && !s.ascii && cols >= 80 && rows >= 20;
+  const useHeroHeader = !model.focusMode && s.color && !s.ascii && cols >= 88 && rows >= 28;
+  const useCompactPixelHeader = !model.focusMode && !useHeroHeader && s.color && !s.ascii && cols >= 80 && rows >= 20;
   const usePixelHeader = useHeroHeader || useCompactPixelHeader;
   const headerLines: string[] = [];
 
@@ -1160,7 +1475,8 @@ export function renderFrame(model: RenderModel): string[] {
     const rightW = Math.max(24, cols - 25);
     const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
     const scoreStr = s.bold(`Score ${review.score}/5`);
-    const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
+    const impactStr = formatRiskSummary(review, s);
+    const effortStr = review.effort ? `  ·  ${formatEffortBadge(review.effort, s)}` : '';
     const tldrLines = wrapPlain(model.story.tldr, rightW);
     const checksInline = snapshot.checks
       .map((c) => {
@@ -1174,7 +1490,7 @@ export function renderFrame(model: RenderModel): string[] {
       s.bold(sanitizeOneLine(snapshot.pr.title)),
       `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
       `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
-      `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${reviewedCount}/${model.story.chapters.length} chapters reviewed`,
+      `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}${effortStr}  ·  ${reviewedCount}/${model.story.chapters.length} reviewed`,
       '',
       tldrLines[0] ?? '',
       tldrLines[1] ?? '',
@@ -1199,7 +1515,8 @@ export function renderFrame(model: RenderModel): string[] {
     const rightW = Math.max(24, cols - 19);
     const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
     const scoreStr = s.bold(`Score ${review.score}/5`);
-    const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
+    const impactStr = formatRiskSummary(review, s);
+    const effortStr = review.effort ? `  ·  ${formatEffortBadge(review.effort, s)}` : '';
     const tldrLines = wrapPlain(model.story.tldr, rightW);
     const checksInline = snapshot.checks
       .map((c) => {
@@ -1212,7 +1529,7 @@ export function renderFrame(model: RenderModel): string[] {
       `${s.accentBold(`${face} dad`)}  ${s.bold(prRef)}  ${sanitizeOneLine(snapshot.pr.title)}  ${s.dim(`[${sha}]`)}`,
       `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
       `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
-      `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${reviewedCount}/${model.story.chapters.length} chapters reviewed`,
+      `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}${effortStr}  ·  ${reviewedCount}/${model.story.chapters.length} reviewed`,
       tldrLines[0] ?? '',
       `${checksInline}  ·  ${s.dim(`${DAD_COPY.tagline} (${s.accent.name} · t)`)}`,
     ];
@@ -1229,13 +1546,23 @@ export function renderFrame(model: RenderModel): string[] {
     );
     headerLines.push(
       fitStyled(
-        `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
+        `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')} ${checksBadge(snapshot.checks, s)} · ${roundBadge(round, s)} · ${syncBadge(syncStatus, s)}${draftBadge}`,
         cols,
       ),
     );
   }
 
   const banners: string[] = [];
+  if (model.pendingUpdateLabel) {
+    banners.push(
+      fitStyled(
+        s.warn(
+          `[Update waiting] ${sanitizeOneLine(model.pendingUpdateLabel)} · ${model.mode.kind === 'browsing' ? 'press R to refresh diff' : 'will apply after closing editor'}`,
+        ),
+        cols,
+      ),
+    );
+  }
   if (syncStatus.state === 'error' && syncStatus.errorMessage) {
     banners.push(
       fitStyled(
@@ -1273,8 +1600,8 @@ export function renderFrame(model: RenderModel): string[] {
   const footerHints =
     model.mode.kind === 'browsing'
       ? cols >= 100
-        ? `1/2/3 · j/k · [/] line · V range · F files · v rev · d/a/u · r/x/c/p/W GH · S sync${model.demoMode ? ' · ! sim' : ''} · ? · ${quitHint}`
-        : `1/2/3 · j/k · [/] · F · r/x/c/W · S${model.demoMode ? ' · !' : ''} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+        ? `1/2/3 · / jump · j/k · n next · {/} find · [/] line · z focus · F files · v rev · B stage · r/c/W · ? · ${quitHint}`
+        : `1/2/3 · / · j/k · n · {/} · z · r/c/W · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
       : 'Esc back/cancel · q quit';
   const footer = fitStyled(s.dim(footerHints), cols);
 

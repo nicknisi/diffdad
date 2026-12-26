@@ -129,12 +129,29 @@ export interface VerifiedFinding {
   readonly was?: Priority;
 }
 
+export interface VerificationClearedItem {
+  readonly path: string;
+  readonly line?: number;
+  readonly title: string;
+  readonly reason: string;
+}
+
+export interface VerificationSummary {
+  readonly reviewedFiles: number;
+  readonly totalFiles: number;
+  readonly noiseHunksOmitted: number;
+  readonly appliedRuleSources: readonly string[];
+  readonly cleared: readonly VerificationClearedItem[];
+}
+
 export interface ReviewResult {
   readonly head: string;
   readonly score: Score;
   readonly impact: ImpactSummary;
   /** Reading effort estimate, kept strictly separate from blast-radius impact. */
   readonly effort?: EffortSummary;
+  /** Positive coverage and cleared-items ledger so clean 5/5 reviews show what was verified. */
+  readonly verification?: VerificationSummary;
   readonly findings: readonly VerifiedFinding[];
   readonly sources: readonly string[];
 }
