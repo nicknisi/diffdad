@@ -15,16 +15,16 @@ import Trailer from './Trailer.astro';
     <div class="grid grid-cols-1 lg:grid-cols-[1.25fr_auto] gap-8 lg:gap-12 items-end mt-12 md:mt-16">
       <div class="min-w-0">
         <p class="text-lg md:text-[20px] text-ink-2 max-w-[64ch] m-0 mb-8 leading-[1.5]">
-          <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[0.88em] text-ink">dad</code> is a terminal workbench, configurable PR dashboard, MCP server, and hardened GitHub Action built on pure Node 22+. It pairs risk-ordered PR narratives and verified local session intent with a 3-lens second-look bug verifier and live two-way GitHub reviews.
+          <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[0.88em] text-ink">dad</code> is a terminal workbench, configurable PR dashboard, MCP server, and hardened GitHub Action. It pairs risk-ordered PR narratives and verified local session intent with a 3-lens second-look bug verifier and live two-way GitHub reviews.
         </p>
         <div class="flex gap-3 items-center flex-wrap">
-          <InstallPill cmd="dad demo" variant="accent" />
-          <InstallPill cmd="dad owner/repo#123" />
+          <InstallPill cmd="brew install nicknisi/formulae/dad" variant="accent" />
+          <InstallPill cmd="dad demo" />
           <a
-            href="#workbench"
+            href="#install"
             class="inline-flex items-center gap-2 px-4 py-3 rounded-[10px] font-mono text-sm font-medium no-underline text-ink border border-line bg-card hover:bg-bg-2 transition-colors"
           >
-            <span>Tour every screen</span>
+            <span>Install &amp; Docs</span>
             <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M5 12h14"></path>
               <path d="m13 6 6 6-6 6"></path>
@@ -32,7 +32,7 @@ import Trailer from './Trailer.astro';
           </a>
         </div>
         <p class="font-mono text-xs text-muted tabular m-0 mt-6">
-          Node 22+ ESM &middot; 1 runtime dep (<code class="text-ink">yaml</code>) &middot; Zero daemon &middot; Zero HTTP server
+          Standalone macOS &amp; Linux binaries or Node 22+ ESM &middot; Zero daemon required &middot; Legacy <code class="text-ink">dad web</code> mode included
         </p>
       </div>
 

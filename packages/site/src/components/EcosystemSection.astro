@@ -18,6 +18,8 @@ const mcpReadTools = [
   ['dad_pr_state', 'Inspects live PR metadata, CI checks, review-round status, inline review threads with GraphQL node IDs, and local state.'],
   ['dad_triage', 'Updates local state only (~/.local/state/dad/review-state.json): triage findings, mark chapters reviewed, or stage inline drafts for human review in the TUI.'],
   ['dad_threads', 'Scores open CodeRabbit review threads on a GitHub PR with zero LLM calls.'],
+  ['dad_open_drafts', 'Lists locally staged human review drafts awaiting an agent response (supports waitMs polling for local desk handoffs).'],
+  ['dad_reply_draft', 'Attaches a local agent reply or fix note to a staged draft without touching GitHub.'],
 ];
 
 const mcpWriteTools = [
@@ -158,7 +160,7 @@ import { DadMcpServer } from '@diffdad/tui/mcp';`;
           <div class="bg-card border border-line rounded-2xl overflow-hidden min-w-0">
             <div class="px-5 py-3.5 border-b border-line bg-card-soft flex items-center justify-between gap-2">
               <span class="font-mono text-xs font-semibold uppercase tracking-[0.06em] text-ink">Default tools (read + local state)</span>
-              <span class="font-mono text-xs text-muted">7 tools</span>
+              <span class="font-mono text-xs text-muted">9 tools</span>
             </div>
             <div class="divide-y divide-line">
               {

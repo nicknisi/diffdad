@@ -8,16 +8,30 @@ const commands: Array<[string, string]> = [
   ['dad threads --pr <ref> --comment', 'Score open CodeRabbit threads with zero LLM calls'],
   ['dad post inline --state <file> --pr <ref>', 'Publish deduplicated inline comments from a saved review JSON'],
   ['dad config [--edit]', 'Inspect or edit ~/.config/dad/config.json dashboard tabs and defaults'],
-  ['dad doctor', 'Check Node version, GitHub auth, model backends, config, and XDG paths'],
+  ['dad doctor', 'Check GitHub auth, model backends, config, and XDG paths'],
   ['dad logo [--accent <name>]', 'Preview all 5 reactive pixel-art DadMark moods and terminal icons'],
+];
+
+const prFormats: Array<[string, string]> = [
+  ['https://github.com/owner/repo/pull/123', 'Full GitHub pull request URL'],
+  ['owner/repo#123', 'Repository + PR number shorthand'],
+  ['#123  or  123', 'Bare PR number (inferred from current git remote)'],
+];
+
+const legacyWebCommands: Array<[string, string]> = [
+  ['dad web <pr>  (or --web)', 'Open a PR in the legacy local browser UI instead of the TUI'],
+  ['dad daemon [status|install|uninstall]', 'Run or manage the legacy web Command Center daemon (launchd on macOS)'],
+  ['dad web config / dad cache clear', 'Open legacy web settings or clear legacy web narrative cache'],
+  ['dad --version', 'Print installed dad version'],
 ];
 
 const flags: Array<[string, string]> = [
   ['--plain / --json / --comment', 'Non-interactive text, structured JSON, or GitHub Markdown PR comment output'],
   ['--no-ai / --quick / --no-tools', 'Deterministic $0 signals, fast 1-lens pass, or diff-only without disk tools'],
-  ['--backend <name> / --model <id>', 'Choose pi, claude, codex, anthropic, or openai (plus --thinking <level>)'],
+  ['--backend / --model / --thinking', 'Choose pi, claude, codex, anthropic, or openai (defaults: medium review, low story/recap)'],
   ['--state <path> / --min-score <1-5>', 'Incremental follow-up review cache and CI exit-code score gate'],
-  ['--types <logic,syntax,style>', 'Select finding categories (default: logic only affects the score)'],
+  ['--types <logic,syntax,style> / --context', 'Select finding categories (default: logic) or pass explicit PR scope context'],
+  ['--tab / --poll <seconds> / --no-cache', 'Choose starting tab (overview, findings, recap), poll interval, or bypass cache'],
   ['--accent / --ansi16 / --ascii / --no-color', 'Pick one of 7 palettes or degrade cleanly to 16-color, ASCII, or monochrome'],
 ];
 
@@ -30,34 +44,62 @@ const backends: Array<[string, string]> = [
 ];
 ---
 
-<section id="cli" class="scroll-mt-20 bg-bg-2 border-y border-line py-16 md:py-24">
+<section id="install" class="scroll-mt-20 bg-bg-2 border-y border-line py-16 md:py-24">
   <div class="wrap">
     <div class="max-w-[68ch] mb-12">
       <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
         Install once, bring your own backend, drive everything from the CLI.
       </h2>
       <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
-        Runs directly on Node 22+ with your existing GitHub CLI auth and coding-agent subscription. No extra accounts, no hosted proxy, and no localhost server to babysit.
+        Install a standalone macOS or Linux binary via Homebrew, mise, or GitHub Releases, or run the pure Node 22+ ESM package from source. Uses your existing GitHub CLI auth and coding-agent subscription with zero extra accounts.
       </p>
     </div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-10">
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-12">
       <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
-        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Build and run from source (Node 22+)</h3>
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-accent font-semibold mb-1.5">Recommended</div>
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Homebrew</h3>
         <p class="text-sm text-ink-2 m-0 mb-4">
-          Clone the repo, compile <code class="font-mono text-ink">@diffdad/tui</code> to pure Node ESM, and try the offline demo immediately.
+          Standalone compiled binary with no runtime required. Works on macOS and Linux.
+        </p>
+        <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
+          <div><span class="text-[#7e8da6]">$</span> brew install nicknisi/formulae/dad</div>
+          <div class="text-[#93a3bd]"># or tap once and install:</div>
+          <div><span class="text-[#7e8da6]">$</span> brew tap nicknisi/formulae &amp;&amp; brew install dad</div>
+        </div>
+      </div>
+
+      <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-muted font-semibold mb-1.5">Prebuilt binaries</div>
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">mise or GitHub Releases</h3>
+        <p class="text-sm text-ink-2 m-0 mb-4">
+          Pull the latest standalone release binary directly with <a href="https://mise.jdx.dev" target="_blank" rel="noreferrer" class="underline decoration-muted underline-offset-[3px] hover:text-accent">mise</a> or download tarballs for macOS and Linux (arm64 / x64) from <a href="https://github.com/nicknisi/diffdad/releases" target="_blank" rel="noreferrer" class="underline decoration-muted underline-offset-[3px] hover:text-accent">GitHub Releases</a>.
+        </p>
+        <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
+          <div><span class="text-[#7e8da6]">$</span> mise use -g github:nicknisi/diffdad</div>
+          <div><span class="text-[#7e8da6]">$</span> dad demo</div>
+        </div>
+      </div>
+
+      <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-muted font-semibold mb-1.5">From source</div>
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Build from source (Bun or Node 22+)</h3>
+        <p class="text-sm text-ink-2 m-0 mb-4">
+          Clone the repo to compile the pure Node 22+ ESM workbench or build your own standalone <code class="font-mono text-ink">./dad</code> binary.
         </p>
         <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
           <div><span class="text-[#7e8da6]">$</span> git clone https://github.com/nicknisi/diffdad &amp;&amp; cd diffdad</div>
           <div><span class="text-[#7e8da6]">$</span> bun install &amp;&amp; bun run build:tui</div>
           <div><span class="text-[#7e8da6]">$</span> node packages/tui/dist/bin.js demo</div>
+          <div class="text-[#93a3bd]"># or compile standalone binary: bun run build:bin</div>
         </div>
       </div>
 
       <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-muted font-semibold mb-1.5">First check</div>
         <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Check your environment</h3>
         <p class="text-sm text-ink-2 m-0 mb-4">
-          Run <code class="font-mono text-ink">dad doctor</code> to verify Node, GitHub auth, detected AI backends, and your XDG config/state/cache paths.
+          Run <code class="font-mono text-ink">dad doctor</code> to verify GitHub auth, detected AI backends, and your XDG config, state, and cache paths.
         </p>
         <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
           <div><span class="text-[#7e8da6]">$</span> dad doctor</div>
@@ -69,7 +111,7 @@ const backends: Array<[string, string]> = [
     </div>
 
     <!-- CLI commands & flags matrix -->
-    <div class="grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-6 mb-10">
+    <div id="cli" class="scroll-mt-24 grid grid-cols-1 lg:grid-cols-[1.2fr_1fr] gap-6 mb-10">
       <div class="code-panel p-6 overflow-x-auto">
         <div class="font-mono text-xs uppercase tracking-[0.08em] text-[#93a3bd] pb-3 mb-4 border-b border-white/10">
           Commands
@@ -77,6 +119,34 @@ const backends: Array<[string, string]> = [
         <div class="flex flex-col gap-2.5 text-[13px] leading-[1.55]">
           {
             commands.map(([cmd, desc]) => (
+              <div class="grid grid-cols-1 sm:grid-cols-[245px_1fr] gap-x-4 gap-y-0.5">
+                <code class="text-[#fff6e6] font-semibold">{cmd}</code>
+                <span class="text-[#9fb0c9]">{desc}</span>
+              </div>
+            ))
+          }
+        </div>
+
+        <div class="font-mono text-xs uppercase tracking-[0.08em] text-[#93a3bd] pt-5 pb-3 mt-5 mb-4 border-t border-b border-white/10">
+          PR argument formats
+        </div>
+        <div class="flex flex-col gap-2.5 text-[13px] leading-[1.55]">
+          {
+            prFormats.map(([fmt, desc]) => (
+              <div class="grid grid-cols-1 sm:grid-cols-[245px_1fr] gap-x-4 gap-y-0.5">
+                <code class="text-[#fff6e6] font-semibold">{fmt}</code>
+                <span class="text-[#9fb0c9]">{desc}</span>
+              </div>
+            ))
+          }
+        </div>
+
+        <div class="font-mono text-xs uppercase tracking-[0.08em] text-[#93a3bd] pt-5 pb-3 mt-5 mb-4 border-t border-b border-white/10">
+          Legacy browser UI &amp; daemon
+        </div>
+        <div class="flex flex-col gap-2.5 text-[13px] leading-[1.55]">
+          {
+            legacyWebCommands.map(([cmd, desc]) => (
               <div class="grid grid-cols-1 sm:grid-cols-[245px_1fr] gap-x-4 gap-y-0.5">
                 <code class="text-[#fff6e6] font-semibold">{cmd}</code>
                 <span class="text-[#9fb0c9]">{desc}</span>
@@ -132,7 +202,7 @@ const backends: Array<[string, string]> = [
         <div class="border-t border-line pt-5">
           <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">SHA-keyed disk cache &amp; XDG paths</h3>
           <p class="m-0 text-sm text-ink-2 leading-[1.6]">
-            Reviews, stories, and recaps cache by <code class="font-mono text-xs text-ink">headSha + modelKey</code> in <code class="font-mono text-xs text-ink">~/.cache/dad</code> so reopening the same commit is instant. Pass <code class="font-mono text-xs text-ink">--no-cache</code> to force a fresh pass. Local triage and staged drafts stay separate in <code class="font-mono text-xs text-ink">~/.local/state/dad/review-state.json</code>.
+            Reviews, stories, and recaps cache by <code class="font-mono text-xs text-ink">headSha + modelKey</code> (including thinking level) in <code class="font-mono text-xs text-ink">~/.cache/dad</code> so reopening the same commit is instant. Pass <code class="font-mono text-xs text-ink">--no-cache</code> to force a fresh pass. Config lives in <code class="font-mono text-xs text-ink">~/.config/dad/config.json</code> and local triage/drafts stay separate in <code class="font-mono text-xs text-ink">~/.local/state/dad/review-state.json</code>.
           </p>
         </div>
       </div>
