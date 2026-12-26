@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.20.0](https://github.com/nicknisi/diffdad/compare/v0.19.0...v0.20.0) (2026-12-26)
+
+
+### Features
+
+* **cli:** default dad binary to TUI with legacy web fallback ([#93](https://github.com/nicknisi/diffdad/issues/93)) ([8e2e3b5](https://github.com/nicknisi/diffdad/commit/8e2e3b581bdba6422e5a13d85c971829cd0b95a2))
+
 ## [0.19.0](https://github.com/nicknisi/diffdad/compare/v0.18.0...v0.19.0) (2026-12-25)
 
 
