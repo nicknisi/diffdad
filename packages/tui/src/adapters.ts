@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type {
@@ -145,6 +145,7 @@ export class MemoryStateStore implements LocalStateStore {
 
 export class FileStateStore implements LocalStateStore {
   readonly #filePath: string;
+  #writeChain: Promise<void> = Promise.resolve();
 
   constructor(filePath: string) {
     this.#filePath = filePath;
@@ -160,22 +161,29 @@ export class FileStateStore implements LocalStateStore {
         findingTriage: entry.findingTriage ?? {},
         reviewedChapterKeys: Array.isArray(entry.reviewedChapterKeys) ? entry.reviewedChapterKeys : [],
         stagedDrafts: Array.isArray(entry.stagedDrafts) ? entry.stagedDrafts : [],
+        ...(Array.isArray(entry.dismissals) ? { dismissals: entry.dismissals } : {}),
       };
     } catch {
       return EMPTY_LOCAL_STATE;
     }
   }
 
-  async save(prKey: string, state: LocalReviewState): Promise<void> {
-    let existing: Record<string, LocalReviewState> = {};
-    try {
-      existing = JSON.parse(await readFile(this.#filePath, 'utf8')) as Record<string, LocalReviewState>;
-    } catch {
-      existing = {};
-    }
-    existing[prKey] = state;
-    await mkdir(dirname(this.#filePath), { recursive: true });
-    await writeFile(this.#filePath, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+  save(prKey: string, state: LocalReviewState): Promise<void> {
+    const next = this.#writeChain.then(async () => {
+      let existing: Record<string, LocalReviewState> = {};
+      try {
+        existing = JSON.parse(await readFile(this.#filePath, 'utf8')) as Record<string, LocalReviewState>;
+      } catch {
+        existing = {};
+      }
+      existing[prKey] = state;
+      await mkdir(dirname(this.#filePath), { recursive: true });
+      const tmp = `${this.#filePath}.${process.pid}.${Date.now()}.tmp`;
+      await writeFile(tmp, `${JSON.stringify(existing, null, 2)}\n`, 'utf8');
+      await rename(tmp, this.#filePath);
+    });
+    this.#writeChain = next.catch(() => {});
+    return next;
   }
 }
 

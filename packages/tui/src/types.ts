@@ -1,3 +1,6 @@
+import type { EffortSummary } from './effort.ts';
+import type { DismissalRecord } from './review-engine/learned.ts';
+
 /**
  * Core data contracts for the combined `dad` CLI and interactive TUI.
  *
@@ -130,6 +133,8 @@ export interface ReviewResult {
   readonly head: string;
   readonly score: Score;
   readonly impact: ImpactSummary;
+  /** Reading effort estimate, kept strictly separate from blast-radius impact. */
+  readonly effort?: EffortSummary;
   readonly findings: readonly VerifiedFinding[];
   readonly sources: readonly string[];
 }
@@ -265,6 +270,13 @@ export interface InlineThread {
   readonly carriedOver: boolean;
 }
 
+/** Turn-tracked reply on a local staged draft (used for local coding-agent handoff, never sent to GitHub). */
+export interface StagedDraftReply {
+  readonly author: 'reviewer' | 'agent';
+  readonly body: string;
+  readonly createdAt: string;
+}
+
 /** Local unsubmitted draft comment queued for batched review submission. */
 export interface StagedDraftComment {
   readonly id: string;
@@ -277,6 +289,8 @@ export interface StagedDraftComment {
   readonly createdAt: string;
   /** Optional finding fingerprint when drafted from a verified finding. */
   readonly findingFingerprint?: string;
+  /** Local human/agent discussion thread for branch handoff via `dad_open_drafts` / `dad_reply_draft`. */
+  readonly replies?: readonly StagedDraftReply[];
 }
 
 /**
@@ -291,6 +305,8 @@ export interface LocalReviewState {
   readonly reviewedChapterKeys: readonly string[];
   /** Local unsubmitted inline review drafts (never sent until review submission is confirmed). */
   readonly stagedDrafts: readonly StagedDraftComment[];
+  /** Locally dismissed finding summaries used as a soft prior for future reviews. */
+  readonly dismissals?: readonly DismissalRecord[];
 }
 
 export interface LiveConflictNotice {

@@ -13,6 +13,12 @@ export type EvalFixture = {
   files: DiffFile[];
   fileTree?: string[];
   /**
+   * Virtual files at the base commit (repo-relative path -> file content).
+   * Used by review-engine eval fixtures (e.g. `.greptile/config.json` rules or
+   * pre-existing SQL migrations) so `Host.readBase` can serve them deterministically.
+   */
+  baseFiles?: Record<string, string>;
+  /**
    * Absolute path to a committed narrative recorded for this fixture, under `fixtures/recorded/`.
    *
    * Absolute rather than relative because the two consumers run from different working directories —

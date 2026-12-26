@@ -39,6 +39,8 @@ describe('dad mcp stdio server (JSON-RPC 2.0, tools, resources, progress, write 
         'dad_pr_state',
         'dad_triage',
         'dad_threads',
+        'dad_open_drafts',
+        'dad_reply_draft',
       ]);
       assert.ok(!toolNames.includes('dad_post_comment'), 'write tools must stay hidden without --allow-github-writes');
 
@@ -368,5 +370,70 @@ describe('dad mcp stdio server (JSON-RPC 2.0, tools, resources, progress, write 
     assert.equal(responses[0]!.id, 'init');
     assert.equal(responses[1]!.id, 'rev');
     assert.equal(responses[1]!.result?.structuredContent?.score, 2);
+  });
+
+  it('supports local desk handoff polling (waitMs) and never leaks internal replies during dad_submit_review', async () => {
+    const bundle = buildDemoFixture();
+    const gh = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const store = new MemoryStateStore();
+    const server = new DadMcpServer({
+      allowGithubWrites: true,
+      stateStore: store,
+      githubFactory: () => gh,
+      env: { GITHUB_TOKEN: 'test-token' },
+    });
+
+    // waitMs polls until a draft arrives asynchronously.
+    setTimeout(() => {
+      void server.handleMessage({
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'tools/call',
+        params: {
+          name: 'dad_triage',
+          arguments: { pr: 'local', action: 'stage_draft', path: 'src/x.ts', line: 5, body: 'Handle empty array' },
+        },
+      });
+    }, 30);
+
+    const waited = await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 100,
+      method: 'tools/call',
+      params: { name: 'dad_open_drafts', arguments: { pr: 'local', waitMs: 500 } },
+    });
+    const waitedData = (waited!.result as { structuredContent: { count: number; drafts: { id: string }[] } })
+      .structuredContent;
+    assert.equal(waitedData.count, 1);
+
+    // Stage a PR draft carrying internal replies in store, then submit review -> GitHub sees only top-level body.
+    await store.save('workos/authkit-node#412', {
+      findingTriage: {},
+      reviewedChapterKeys: [],
+      stagedDrafts: [
+        {
+          id: 'd-pr-1',
+          path: 'src/sessions/refresh.ts',
+          line: 26,
+          side: 'RIGHT',
+          body: 'Top-level PR comment',
+          createdAt: '2026-04-01T00:00:00Z',
+          replies: [{ author: 'agent', body: 'INTERNAL_AGENT_NOTE_DO_NOT_LEAK', createdAt: '2026-04-01T00:01:00Z' }],
+        },
+      ],
+    });
+    await server.handleMessage({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'tools/call',
+      params: {
+        name: 'dad_submit_review',
+        arguments: { pr: 'workos/authkit-node#412', event: 'COMMENT', body: 'Looks close' },
+      },
+    });
+    assert.equal(gh.submittedReviews.length, 1);
+    assert.equal(gh.submittedReviews[0]!.comments.length, 1);
+    assert.equal(gh.submittedReviews[0]!.comments[0]!.body, 'Top-level PR comment');
+    assert.equal(JSON.stringify(gh.submittedReviews[0]!.comments).includes('INTERNAL_AGENT_NOTE_DO_NOT_LEAK'), false);
   });
 });

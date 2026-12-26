@@ -3,6 +3,7 @@ import { accessSync, constants } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { delimiter, isAbsolute, join, posix, relative, resolve as resolvePath, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { CLAUDE_DISALLOWED_GUIDELINE_PATTERNS, isGuidelineFile } from './rules.ts';
 import type { Tool, Usage } from './types.ts';
 
 export type Backend = 'pi' | 'claude' | 'codex' | 'anthropic' | 'openai';
@@ -18,6 +19,7 @@ const API_REQUEST_MS = 5 * 60_000;
 const MAX_API_TURNS = 24;
 const MAX_READ_LINES = 400;
 const MAX_READ_BYTES = 32 * 1024;
+const MAX_REPO_FILE_BYTES = 4 * 1024 * 1024;
 const MAX_GREP_LINES = 100;
 const MAX_GREP_BYTES = 16 * 1024;
 const MAX_FIND_FILES = 200;
@@ -37,10 +39,29 @@ export interface BackendSession {
   signal?: AbortSignal;
 }
 
+export interface SpawnResult {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly code: number | null;
+  readonly signal?: NodeJS.Signals | null;
+}
+
+export type SpawnProcess = (
+  command: 'pi' | 'claude' | 'codex',
+  args: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly stdin: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly signal?: AbortSignal;
+  },
+) => Promise<SpawnResult>;
+
 export interface BackendRuntime {
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   hasCommand?: (command: string) => boolean;
+  spawn?: SpawnProcess;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -183,7 +204,7 @@ export function resolveInteractiveAgent(
 }
 
 /** Defense-in-depth: never expose GitHub tokens to untrusted review subprocesses. */
-function sanitizedEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function sanitizedEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   delete env['GH_TOKEN'];
   delete env['GITHUB_TOKEN'];
@@ -196,8 +217,27 @@ function spawnCli(
   args: readonly string[],
   cwd: string,
   stdinText: string,
-  options: { signal?: AbortSignal; env: NodeJS.ProcessEnv },
+  options: { signal?: AbortSignal; env: NodeJS.ProcessEnv; spawn?: SpawnProcess },
 ): Promise<string> {
+  if (options.spawn) {
+    if (options.signal?.aborted) return Promise.reject(new Error('review cancelled'));
+    return options
+      .spawn(command, args, {
+        cwd,
+        stdin: stdinText,
+        env: sanitizedEnv(options.env),
+        ...(options.signal ? { signal: options.signal } : {}),
+      })
+      .then((res) => {
+        if (options.signal?.aborted) throw new Error('review cancelled');
+        if (res.code !== 0) {
+          throw new Error(
+            `${command} ${res.signal ? `was stopped by ${res.signal}` : `exited with ${res.code}`}: ${res.stderr.trim().slice(-400)}`,
+          );
+        }
+        return res.stdout;
+      });
+  }
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(new Error('review cancelled'));
@@ -450,7 +490,19 @@ function claudeEffort(thinking: string | undefined): string | undefined {
   return CLAUDE_EFFORTS.has(norm) ? norm : undefined;
 }
 
-/** Build isolated `claude -p` arguments. Disables settings, hooks, CLAUDE.md auto-load, skills, and MCP servers. */
+const CLAUDE_DISALLOWED_TOOLS: readonly string[] = [
+  'Read(./.git/**)',
+  'Grep(./.git/**)',
+  'Glob(./.git/**)',
+  'Edit(./.git/**)',
+  'Read(./**/.git/**)',
+  'Grep(./**/.git/**)',
+  'Glob(./**/.git/**)',
+  'Edit(./**/.git/**)',
+  ...CLAUDE_DISALLOWED_GUIDELINE_PATTERNS.flatMap((pattern) => [`Read(./${pattern})`, `Grep(./${pattern})`]),
+];
+
+/** Build isolated `claude -p` arguments. Disables settings, hooks, CLAUDE.md auto-load, skills, MCP servers, and untrusted .git/guideline reads. */
 export function claudeArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinking'>): string[] {
   const effort = claudeEffort(session.thinking);
   const tools = session.tools.length > 0 ? 'Read,Grep,Glob' : '';
@@ -470,6 +522,8 @@ export function claudeArgs(session: Pick<BackendSession, 'tools' | 'model' | 'th
     '--tools',
     tools,
     ...(tools ? ['--allowedTools', tools] : []),
+    '--disallowedTools',
+    CLAUDE_DISALLOWED_TOOLS.join(','),
     ...(session.model ? ['--model', session.model] : []),
     ...(effort ? ['--effort', effort] : []),
   ];
@@ -630,6 +684,23 @@ function isInsideRoot(rootReal: string, target: string): boolean {
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
 }
 
+function isGitInternalPath(relPosix: string): boolean {
+  return relPosix
+    .replace(/\\/g, '/')
+    .split('/')
+    .some((segment) => segment.toLowerCase() === '.git');
+}
+
+function assertAllowedRepoRelPath(relPosix: string, raw: string): void {
+  if (!relPosix) return;
+  if (isGitInternalPath(relPosix)) {
+    throw new Error(`access to .git internals is forbidden: "${raw}"`);
+  }
+  if (isGuidelineFile(relPosix)) {
+    throw new Error(`working-tree guideline file is forbidden (use supplied base-commit rules): "${raw}"`);
+  }
+}
+
 async function confinePath(
   cwd: string,
   inputPath?: string,
@@ -642,11 +713,14 @@ async function confinePath(
   if (!isInsideRoot(rootReal, joined)) {
     throw new Error(`path escapes repository root: "${raw}"`);
   }
+  const lexicalRel = relative(rootReal, joined).split(sep).join('/');
+  assertAllowedRepoRelPath(lexicalRel, raw);
   const targetReal = await realpath(joined);
   if (!isInsideRoot(rootReal, targetReal)) {
     throw new Error(`symlink escapes repository root: "${raw}"`);
   }
   const relPosix = relative(rootReal, targetReal).split(sep).join('/');
+  assertAllowedRepoRelPath(relPosix, raw);
   return { rootReal, targetReal, relPosix };
 }
 
@@ -669,6 +743,9 @@ export async function executeRepoTool(
     try {
       const info = await stat(target.targetReal);
       if (info.isDirectory()) return `Error: "${filePath}" is a directory; use find to list files.`;
+      if (info.size > MAX_REPO_FILE_BYTES) {
+        return `Error: "${filePath}" exceeds the ${Math.round(MAX_REPO_FILE_BYTES / (1024 * 1024))} MB read limit (${info.size} bytes); use grep to locate lines instead.`;
+      }
       const content = await readFile(target.targetReal, 'utf8');
       const lines = content.split('\n');
       const rawOffset = typeof rawArgs['offset'] === 'number' ? Math.floor(rawArgs['offset']) : 1;
@@ -710,6 +787,8 @@ export async function executeRepoTool(
       return `Error: ${error instanceof Error ? error.message : String(error)}`;
     }
     const args = [
+      '-c',
+      'core.quotePath=false',
       'grep',
       '-n',
       '-I',
@@ -728,7 +807,16 @@ export async function executeRepoTool(
         maxBuffer: 4 << 20,
         ...(signal ? { signal } : {}),
       });
-      const lines = stdout.split('\n').filter(Boolean);
+      const lines = stdout
+        .split('\n')
+        .filter(Boolean)
+        .filter((line) => {
+          const colon = line.indexOf(':');
+          if (colon <= 0) return false;
+          const matchPath = line.slice(0, colon).replace(/^"|"$/g, '');
+          return !isGitInternalPath(matchPath) && !isGuidelineFile(matchPath);
+        });
+      if (lines.length === 0) return 'No matches found.';
       const out: string[] = [];
       let bytes = 0;
       for (const line of lines.slice(0, MAX_GREP_LINES)) {
@@ -754,14 +842,18 @@ export async function executeRepoTool(
     } catch (error) {
       return `Error: ${error instanceof Error ? error.message : String(error)}`;
     }
-    const args = ['ls-files', '--', ...(confined.relPosix ? [confined.relPosix] : [])];
+    const args = ['-c', 'core.quotePath=false', 'ls-files', '--', ...(confined.relPosix ? [confined.relPosix] : [])];
     try {
       const { stdout } = await execFileAsync('git', args, {
         cwd: confined.rootReal,
         maxBuffer: 4 << 20,
         ...(signal ? { signal } : {}),
       });
-      let files = stdout.split('\n').filter(Boolean);
+      let files = stdout
+        .split('\n')
+        .filter(Boolean)
+        .map((file) => file.replace(/^"|"$/g, ''))
+        .filter((file) => !isGitInternalPath(file) && !isGuidelineFile(file));
       if (pattern) {
         const isGlob = /[*?[\]{}]/.test(pattern);
         const lower = pattern.toLowerCase();
@@ -1204,6 +1296,7 @@ export async function runBackendSession(session: BackendSession, runtime: Backen
     const stdout = await spawnCli('claude', claudeArgs(session), session.cwd, session.prompt, {
       env,
       ...(session.signal ? { signal: session.signal } : {}),
+      ...(runtime.spawn ? { spawn: runtime.spawn } : {}),
     });
     return claudeReply(stdout);
   }
@@ -1211,12 +1304,14 @@ export async function runBackendSession(session: BackendSession, runtime: Backen
     const stdout = await spawnCli('codex', codexArgs(session), session.cwd, session.prompt, {
       env,
       ...(session.signal ? { signal: session.signal } : {}),
+      ...(runtime.spawn ? { spawn: runtime.spawn } : {}),
     });
     return codexReply(stdout);
   }
   const stdout = await spawnCli('pi', piArgs(session), session.cwd, session.prompt, {
     env,
     ...(session.signal ? { signal: session.signal } : {}),
+    ...(runtime.spawn ? { spawn: runtime.spawn } : {}),
   });
   return piReply(stdout);
 }

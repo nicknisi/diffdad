@@ -81,7 +81,14 @@ describe('A1-A7 outside-in acceptance suite', () => {
       const okRead = await executeRepoTool(dir, 'read', { path: 'src/app.ts' });
       assert.match(okRead, /export const ok = 1/);
 
-      for (const blocked of ['.git/config', 'src/git-link', 'src/out-link', 'AGENTS.md', '.greptile/config.json', 'big.txt']) {
+      for (const blocked of [
+        '.git/config',
+        'src/git-link',
+        'src/out-link',
+        'AGENTS.md',
+        '.greptile/config.json',
+        'big.txt',
+      ]) {
         const res = await executeRepoTool(dir, 'read', { path: blocked });
         assert.match(res, /^Error:/, `expected read("${blocked}") to be rejected, got: ${res.slice(0, 120)}`);
       }
@@ -312,7 +319,11 @@ describe('A1-A7 outside-in acceptance suite', () => {
       hasCommand: (cmd: string) => cmd === 'codex',
       spawn: async () => ({ stdout: codexTranscript, stderr: '', code: 0 }),
     } as BackendRuntime & {
-      spawn: (cmd: string, args: readonly string[], opts: { cwd: string; stdin: string }) => Promise<{
+      spawn: (
+        cmd: string,
+        args: readonly string[],
+        opts: { cwd: string; stdin: string },
+      ) => Promise<{
         stdout: string;
         stderr: string;
         code: number;
@@ -338,7 +349,11 @@ describe('A1-A7 outside-in acceptance suite', () => {
       }
     }
     const boundarySrc = readFileSync(join(srcDir, 'boundary.test.ts'), 'utf8');
-    assert.match(boundarySrc, /review-engine/, 'boundary.test.ts must explicitly check internal review-engine layering');
+    assert.match(
+      boundarySrc,
+      /review-engine/,
+      'boundary.test.ts must explicitly check internal review-engine layering',
+    );
   });
 
   it('A4.1: separates Reading Effort from Blast-Radius Risk', async () => {
@@ -569,6 +584,7 @@ describe('A1-A7 outside-in acceptance suite', () => {
       git(repo, 'init', '-q', '-b', 'main');
       git(repo, 'config', 'user.email', 'test@example.com');
       git(repo, 'config', 'user.name', 'Test');
+      git(repo, 'config', 'commit.gpgsign', 'false');
       mkdirSync(join(repo, 'src'), { recursive: true });
       mkdirSync(join(repo, 'db/migrations'), { recursive: true });
 
@@ -580,7 +596,10 @@ describe('A1-A7 outside-in acceptance suite', () => {
         join(repo, 'src/consumer.ts'),
         'import { charge } from "./billing.ts";\nexport const run = () => charge();\n',
       );
-      writeFileSync(join(repo, 'openapi.yaml'), 'paths:\n  /charge:\n    responses:\n      "429":\n        description: rate limited\n');
+      writeFileSync(
+        join(repo, 'openapi.yaml'),
+        'paths:\n  /charge:\n    responses:\n      "429":\n        description: rate limited\n',
+      );
       writeFileSync(
         join(repo, 'db/migrations/20260301_init.sql'),
         [
@@ -662,8 +681,14 @@ describe('A1-A7 outside-in acceptance suite', () => {
 
     const toolsResp = await server.handleMessage({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
     const names = ((toolsResp!.result as { tools: { name: string }[] }).tools ?? []).map((t) => t.name);
-    assert.ok(names.includes('dad_open_drafts'), 'tools/list must expose dad_open_drafts without --allow-github-writes');
-    assert.ok(names.includes('dad_reply_draft'), 'tools/list must expose dad_reply_draft without --allow-github-writes');
+    assert.ok(
+      names.includes('dad_open_drafts'),
+      'tools/list must expose dad_open_drafts without --allow-github-writes',
+    );
+    assert.ok(
+      names.includes('dad_reply_draft'),
+      'tools/list must expose dad_reply_draft without --allow-github-writes',
+    );
 
     // Stage 2 local drafts.
     const d1Resp = await server.handleMessage({
@@ -703,7 +728,10 @@ describe('A1-A7 outside-in acceptance suite', () => {
       jsonrpc: '2.0',
       id: 5,
       method: 'tools/call',
-      params: { name: 'dad_reply_draft', arguments: { pr: 'local', draftId: d1Id, body: 'Added null guard and test.' } },
+      params: {
+        name: 'dad_reply_draft',
+        arguments: { pr: 'local', draftId: d1Id, body: 'Added null guard and test.' },
+      },
     });
     const open2 = await server.handleMessage({
       jsonrpc: '2.0',

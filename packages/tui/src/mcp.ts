@@ -40,6 +40,7 @@ import {
 import { inlineMarker } from './hash.ts';
 import { computeUncoveredHunks } from './reanchor.ts';
 import { openFindingMarkers } from './render.ts';
+import { createDismissalRecord, type DismissalRecord } from './review-engine/learned.ts';
 import { buildInlineThreads, deriveReviewRound } from './review-round.ts';
 import type {
   FindingType,
@@ -47,7 +48,9 @@ import type {
   LocalTriageStatus,
   OpenPrSummary,
   PrSnapshot,
+  Priority,
   StagedDraftComment,
+  StagedDraftReply,
 } from './types.ts';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -249,6 +252,18 @@ const READ_TOOLS: readonly McpToolDefinition[] = [
         },
         fingerprint: { type: 'string', description: 'Finding fingerprint for action="triage_finding".' },
         status: { type: 'string', enum: ['open', 'dismissed', 'addressed'] },
+        finding: {
+          type: 'object',
+          description:
+            'Optional finding summary ({ priority, type, path, title, lens? }) recorded when status="dismissed" to inform future repo reviews.',
+          properties: {
+            priority: { type: 'string', enum: ['P0', 'P1', 'P2'] },
+            type: { type: 'string', enum: ['logic', 'syntax', 'style'] },
+            path: { type: 'string' },
+            title: { type: 'string' },
+            lens: { type: 'string' },
+          },
+        },
         chapterKey: { type: 'string', description: 'Stable content-hash chapter key for action="toggle_chapter".' },
         reviewed: { type: 'boolean', description: 'Explicit reviewed boolean (omit to toggle).' },
         path: { type: 'string', description: 'File path for action="stage_draft".' },
@@ -270,6 +285,50 @@ const READ_TOOLS: readonly McpToolDefinition[] = [
       required: ['pr'],
       properties: {
         pr: { type: 'string', description: 'PR URL, owner/repo#123, or #123.' },
+        cwd: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'dad_open_drafts',
+    description:
+      'List local branch review drafts awaiting coding-agent action (local desk handoff only; refuses GitHub PR targets whose comments belong on GitHub). Optionally polls briefly with waitMs.',
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pr: {
+          type: 'string',
+          description: 'Local branch key ("local" or "local:<branch>"). GitHub PR targets are refused.',
+        },
+        waitMs: {
+          type: 'number',
+          description: 'Optional bounded poll wait in milliseconds (0..30000) when no drafts are currently open.',
+        },
+        cwd: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'dad_reply_draft',
+    description:
+      'Append a reply to a local staged draft comment and flip turn ownership (agent reply hands back to reviewer; reviewer follow-up hands back to agent). Local state only; never writes to GitHub.',
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    inputSchema: {
+      type: 'object',
+      required: ['draftId', 'body'],
+      properties: {
+        pr: {
+          type: 'string',
+          description: 'Local branch key ("local" or "local:<branch>"). Defaults to "local".',
+        },
+        draftId: { type: 'string', description: 'Staged draft ID returned by dad_open_drafts or dad_triage.' },
+        body: { type: 'string', description: 'Reply markdown body.' },
+        author: {
+          type: 'string',
+          enum: ['agent', 'reviewer'],
+          description: 'Who authored this reply (default: "agent").',
+        },
         cwd: { type: 'string' },
       },
     },
@@ -410,6 +469,46 @@ function parseBackendArg(val: unknown, fallback: BackendChoice): BackendChoice {
     return val;
   }
   return fallback;
+}
+
+const MAX_STORED_DISMISSALS = 200;
+const MAX_DESK_WAIT_MS = 30_000;
+
+/** Drafts whose turn belongs to the coding agent (no replies yet, or latest reply came from the human reviewer). */
+export function draftsAwaitingAgent(drafts: readonly StagedDraftComment[]): StagedDraftComment[] {
+  return drafts.filter((d) => {
+    if (!d.body.trim()) return false;
+    const last = d.replies?.[d.replies.length - 1];
+    return !last || last.author === 'reviewer';
+  });
+}
+
+function isLocalDeskTarget(prInput: string | undefined): boolean {
+  if (!prInput || prInput === 'local' || prInput.startsWith('local:')) return true;
+  return false;
+}
+
+function assertLocalDeskTarget(prInput: string | undefined, toolName: string): string {
+  const normalized = prInput?.trim() || 'local';
+  if (!isLocalDeskTarget(normalized)) {
+    throw new Error(
+      `${toolName} is only for local branch review handoff ("local"); "${normalized}" targets a GitHub PR whose review comments belong on GitHub.`,
+    );
+  }
+  return normalized;
+}
+
+function formatDeskBrief(drafts: readonly StagedDraftComment[]): string {
+  if (drafts.length === 0) return 'No local review drafts awaiting agent action.';
+  const lines = drafts.map((d) => {
+    const loc = d.startLine !== undefined ? `${d.path}:${d.startLine}-${d.line}` : `${d.path}:${d.line}`;
+    const sideNote = d.side === 'LEFT' ? ' [LEFT/deletion]' : '';
+    const history = (d.replies ?? [])
+      .map((r) => `  ${r.author === 'agent' ? 'You answered' : 'Reviewer answered'}: ${r.body}`)
+      .join('\n');
+    return `[${d.id}] ${loc}${sideNote}\n${d.body}${history ? `\n${history}` : ''}`;
+  });
+  return `${lines.join('\n\n')}\n\nAddress each draft, verify your changes, call dad_reply_draft for each id, then call dad_open_drafts again.`;
 }
 
 function summarizeLocalState(state: LocalReviewState): {
@@ -633,6 +732,7 @@ export class DadMcpServer {
     readonly backend: BackendChoice;
     readonly model?: string;
     readonly thinking?: string;
+    readonly dismissals?: readonly DismissalRecord[];
   }): {
     readonly reviewEngine: ReviewEngineAdapter;
     readonly storyEngine: StoryEngineAdapter;
@@ -678,6 +778,7 @@ export class DadMcpServer {
           impact: opts.impact,
           ...(opts.types ? { types: opts.types } : {}),
           ...(opts.contextOverride ? { contextOverride: opts.contextOverride } : {}),
+          ...(opts.dismissals?.length ? { dismissals: opts.dismissals } : {}),
           runtime: {
             env: this.#env as NodeJS.ProcessEnv,
             ...(this.#options.fetch ? { fetch: this.#options.fetch } : {}),
@@ -791,6 +892,8 @@ export class DadMcpServer {
       onProgress({ stage: 'github', label: 'fetching target snapshot', state: 'start' });
       const snapshot = await resolved.github.fetchSnapshot();
       onProgress({ stage: 'github', label: `fetched ${snapshot.files.length} file(s)`, state: 'done' });
+      const prKey = `${snapshot.pr.owner}/${snapshot.pr.repo}#${snapshot.pr.number}`;
+      const localState = await this.#stateStore.load(prKey);
       const engines =
         resolved.demoEngines ??
         this.#buildEngines({
@@ -803,18 +906,18 @@ export class DadMcpServer {
           impact,
           ...(types ? { types } : {}),
           ...(contextOverride ? { contextOverride } : {}),
+          ...(localState.dismissals?.length ? { dismissals: localState.dismissals } : {}),
           backend,
           ...(model ? { model } : {}),
           ...(thinking ? { thinking } : {}),
         });
       const review = await engines.reviewEngine.runReview(snapshot, onProgress);
-      const prKey = `${snapshot.pr.owner}/${snapshot.pr.repo}#${snapshot.pr.number}`;
-      const localState = await this.#stateStore.load(prKey);
       return {
         pr: snapshot.pr,
         prKey,
         score: review.score,
         impact: review.impact,
+        ...(review.effort ? { effort: review.effort } : {}),
         findings: review.findings.map((f) => ({
           ...f,
           localStatus: localState.findingTriage[f.fingerprint] ?? 'open',
@@ -987,7 +1090,38 @@ export class DadMcpServer {
         if (!fp || (status !== 'open' && status !== 'dismissed' && status !== 'addressed')) {
           throw new Error('triage_finding requires `fingerprint` and `status` ("open" | "dismissed" | "addressed").');
         }
-        next = { ...cur, findingTriage: { ...cur.findingTriage, [fp]: status } };
+        let nextDismissals = cur.dismissals;
+        const rawFinding = args['finding'];
+        if (status === 'dismissed' && typeof rawFinding === 'object' && rawFinding !== null) {
+          const rec = rawFinding as Record<string, unknown>;
+          const fPath = asString(rec['path']);
+          const fTitle = asString(rec['title']);
+          const fPriority =
+            rec['priority'] === 'P0' || rec['priority'] === 'P1' || rec['priority'] === 'P2'
+              ? (rec['priority'] as Priority)
+              : 'P2';
+          const fType =
+            rec['type'] === 'logic' || rec['type'] === 'syntax' || rec['type'] === 'style'
+              ? (rec['type'] as FindingType)
+              : 'logic';
+          const fLens = asString(rec['lens']);
+          if (fPath && fTitle) {
+            const entry = createDismissalRecord({
+              priority: fPriority,
+              type: fType,
+              path: fPath,
+              title: fTitle,
+              ...(fLens ? { lens: fLens } : {}),
+              dismissedAt: new Date().toISOString(),
+            });
+            nextDismissals = [entry, ...(cur.dismissals ?? [])].slice(0, MAX_STORED_DISMISSALS);
+          }
+        }
+        next = {
+          ...cur,
+          findingTriage: { ...cur.findingTriage, [fp]: status },
+          ...(nextDismissals !== undefined ? { dismissals: nextDismissals } : {}),
+        };
       } else if (action === 'toggle_chapter') {
         const key = asString(args['chapterKey']);
         if (!key) throw new Error('toggle_chapter requires `chapterKey`.');
@@ -1049,6 +1183,52 @@ export class DadMcpServer {
         score: res.score,
         findings: res.findings,
         sources: res.sources,
+      };
+    }
+
+    if (name === 'dad_open_drafts') {
+      const key = assertLocalDeskTarget(asString(args['pr']), 'dad_open_drafts');
+      const rawWait = asNum(args['waitMs']) ?? 0;
+      const waitMs = Math.max(0, Math.min(rawWait, MAX_DESK_WAIT_MS));
+      const deadline = Date.now() + waitMs;
+      let awaiting = draftsAwaitingAgent((await this.#stateStore.load(key)).stagedDrafts);
+      while (awaiting.length === 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(200, Math.max(10, deadline - Date.now()))));
+        awaiting = draftsAwaitingAgent((await this.#stateStore.load(key)).stagedDrafts);
+      }
+      return {
+        prKey: key,
+        count: awaiting.length,
+        drafts: awaiting,
+        brief: formatDeskBrief(awaiting),
+      };
+    }
+
+    if (name === 'dad_reply_draft') {
+      const key = assertLocalDeskTarget(asString(args['pr']), 'dad_reply_draft');
+      const draftId = asString(args['draftId']);
+      const body = asString(args['body']);
+      const author: StagedDraftReply['author'] = args['author'] === 'reviewer' ? 'reviewer' : 'agent';
+      if (!draftId || !body) throw new Error('dad_reply_draft requires `draftId` and `body`.');
+      const cur = await this.#stateStore.load(key);
+      const idx = cur.stagedDrafts.findIndex((d) => d.id === draftId);
+      if (idx === -1) throw new Error(`Draft "${draftId}" was not found under "${key}".`);
+      const reply: StagedDraftReply = { author, body, createdAt: new Date().toISOString() };
+      const updatedDraft: StagedDraftComment = {
+        ...cur.stagedDrafts[idx]!,
+        replies: [...(cur.stagedDrafts[idx]!.replies ?? []), reply],
+      };
+      const nextDrafts = cur.stagedDrafts.map((d, i) => (i === idx ? updatedDraft : d));
+      await this.#stateStore.save(key, { ...cur, stagedDrafts: nextDrafts });
+      const remaining = draftsAwaitingAgent(nextDrafts).length;
+      return {
+        prKey: key,
+        draft: updatedDraft,
+        remainingAwaitingAgent: remaining,
+        message:
+          remaining > 0
+            ? `Recorded ${author} reply on ${draftId}. ${remaining} draft(s) still awaiting agent action.`
+            : `Recorded ${author} reply on ${draftId}. No drafts currently awaiting agent action.`,
       };
     }
 
