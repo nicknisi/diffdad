@@ -116,14 +116,18 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
       assert.ok(visibleWidth(line) <= 120, `line exceeded 120 cols: "${stripAnsi(line)}"`);
     }
     assert.match(wideText, /dad/);
-    assert.match(wideText, /▀/); // half-block pixel-art DadMark in wide truecolor header
-    assert.equal(wideLines.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 10, 'single 10-row hero DadMark');
+    assert.match(wideText, /▀/); // compact 6-row pixel-art DadMark in wide truecolor header
+    assert.equal(wideLines.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 6, 'single 6-row header DadMark');
     assert.equal(wideText.includes('(ಠ≈ಠ)'), false, 'do not double-render kaomoji next to pixel art');
     assert.equal(/secondlook/i.test(wideText), false, 'zero leftover secondlook branding');
     assert.match(wideText, /\[1 Findings \(4\)\]/);
     assert.match(wideText, /RISKY/);
     assert.match(wideText, /Score 2\/5/);
     assert.match(wideText, /Impact high \(4\/5\)/);
+    assert.ok(
+      wideText.indexOf('Score 2/5') < wideText.indexOf('[1 Findings (4)]'),
+      'scores must appear before navigation in the header',
+    );
     assert.match(wideText, /Verified Findings/);
     assert.match(wideText, /Non-atomic check-then-mark/);
 
@@ -513,8 +517,8 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     assert.equal(session.getModel().mode.kind, 'celebration');
     assert.equal(
       celebrationLines.filter((l) => /[▀▄]/.test(stripAnsi(l))).length,
-      10,
-      'celebration must render hero pixel art once (in the header), not twice',
+      6,
+      'celebration must render 6-row header pixel art once, not twice',
     );
     assert.ok(celebrationLines[0]!.includes('253;224;71'), 'header hero pixel art switches to winking sparkle');
     assert.equal(celebrationText.includes('(◎≈^)'), false, 'no duplicate winking kaomoji alongside hero pixel art');
@@ -603,7 +607,7 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
     session.close();
     await session.done;
 
-    // 1. Workbench loading modal (e.g. on-demand Recap) renders pixel art once and never repeats tagline
+    // 1. Workbench loading modal (e.g. on-demand Recap) renders 6-row pixel art once and never repeats tagline
     const loadingWide = renderFrame({
       ...baseModel,
       cols: 120,
@@ -611,7 +615,7 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
       mode: { kind: 'loading', label: 'Generating PR Recap...', tick: 4 },
     });
     const loadingWidePlain = plainFrame(loadingWide);
-    assert.equal(loadingWide.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 10);
+    assert.equal(loadingWide.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 6);
     assert.equal(loadingWidePlain.match(/Measure twice, merge once/g)?.length ?? 0, 1);
     assert.equal(/\([◔◑◐]≈[◔◑◐]\)/.test(loadingWidePlain), false);
 
@@ -626,14 +630,14 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
     assert.equal(plainFrame(celebrationCompactPixel).includes('(◎≈^)'), false);
     assert.equal(plainFrame(celebrationCompactPixel).match(/Measure twice/g)?.length ?? 0, 1);
 
-    // 3. --no-color wide Overview renders inline kaomoji once with zero second 3-line dadPortrait below it
+    // 3. --no-color wide Overview renders inline kaomoji once with zero second 3-line dadPortrait and scores before nav
     const noColorStyle = createStyleKit({ color: false, truecolor: false, ascii: false, accentId: 'dadcore' });
     const noColorOverview = plainFrame(
       renderFrame({ ...baseModel, activeTab: 'overview', cols: 120, rows: 34, style: noColorStyle }),
     );
     assert.equal(noColorOverview.match(/\(ಠ≈ಠ\)/g)?.length ?? 0, 1);
     assert.equal(noColorOverview.includes('╭───╮'), false);
-    assert.equal(noColorOverview.match(/Measure twice, merge once\./g)?.length ?? 0, 1);
+    assert.ok(noColorOverview.indexOf('Score 2/5') < noColorOverview.indexOf('[2 Overview]'));
 
     // 3b. --no-color wide Findings (default tab 1) renders single inline kaomoji and Score
     const noColorFindings = plainFrame(

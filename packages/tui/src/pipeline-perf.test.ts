@@ -381,7 +381,11 @@ rl.on('line', (line) => {
     assert.equal(session.getModel().activeTab, 'findings');
     assert.match(frames[0]!, /\[1 Findings \(0\)\]/);
     assert.match(frames[0]!, /Score …/);
-    assert.match(frames[0]!, /Reviewing in background:/);
+    assert.equal(
+      frames[0]!.match(/Reviewing in background:/g)?.length ?? 0,
+      1,
+      'Reviewing in background notice must render once (never duplicated in banner + empty Findings pane)',
+    );
     assert.ok(session.getModel().review.sources.includes('pending'));
 
     // Releasing review hot-swaps verified findings, pre-checks open logic findings, updates score, and clears background banner.
