@@ -606,6 +606,55 @@ function renderChapterDetailLines(model: RenderModel, width: number, uncovered: 
   return lines;
 }
 
+function formatScoreStrip(
+  review: ReviewResult,
+  verdict: RenderModel['story']['verdict'],
+  s: StyleKit,
+  width: number,
+): readonly [labels: string, values: string] {
+  const filledGlyph = s.ascii ? '*' : '●';
+  const emptyGlyph = s.ascii ? '.' : '○';
+
+  let confVal: string;
+  if (review.sources.includes('failed')) {
+    confVal = s.pill('err', ' Score ! ');
+  } else if (review.sources.includes('pending')) {
+    confVal = `${s.pill('dim', ' Score … ')} ${s.dim(emptyGlyph.repeat(5))}`;
+  } else {
+    const tone: 'ok' | 'warn' | 'err' = review.score >= 4 ? 'ok' : review.score === 3 ? 'warn' : 'err';
+    const pipFn = tone === 'ok' ? s.ok : tone === 'warn' ? s.warn : s.err;
+    const pips = `${pipFn(filledGlyph.repeat(review.score))}${s.dim(emptyGlyph.repeat(5 - review.score))}`;
+    confVal = `${s.pill(tone, ` Score ${review.score}/5 `)} ${pips}`;
+  }
+
+  const impactTone: 'ok' | 'warn' | 'err' =
+    review.impact.band === 'high' ? 'err' : review.impact.band === 'medium' ? 'warn' : 'ok';
+  const impactPipFn = impactTone === 'ok' ? s.ok : impactTone === 'warn' ? s.warn : s.err;
+  const impactLevel = Math.max(0, Math.min(5, review.impact.level));
+  const impactPips = `${impactPipFn(filledGlyph.repeat(impactLevel))}${s.dim(emptyGlyph.repeat(5 - impactLevel))}`;
+  const impactVal = `${s.pill(impactTone, ` ${review.impact.band} ${review.impact.level}/5 `)} ${impactPips}`;
+
+  const verdictTone: 'ok' | 'warn' | 'err' = verdict === 'safe' ? 'ok' : verdict === 'caution' ? 'warn' : 'err';
+  const verdictVal = s.pill(verdictTone, ` ${verdict.toUpperCase()} `);
+
+  const colsSpec: { readonly label: string; readonly value: string; readonly w: number }[] = [
+    { label: 'CONFIDENCE', value: confVal, w: 20 },
+    { label: 'IMPACT', value: impactVal, w: 21 },
+    { label: 'VERDICT', value: verdictVal, w: 12 },
+  ];
+  if (review.effort && width >= 66) {
+    colsSpec.push({
+      label: 'EFFORT',
+      value: `${s.bold(`~${review.effort.minutes}m`)} ${s.dim(review.effort.level)}`,
+      w: 16,
+    });
+  }
+
+  const labels = colsSpec.map((c) => fitStyled(s.dim(c.label), c.w)).join('  ');
+  const values = colsSpec.map((c) => fitStyled(c.value, c.w)).join('  ');
+  return [labels, values];
+}
+
 function formatScoreRow(review: ReviewResult, verdict: RenderModel['story']['verdict'], s: StyleKit): string {
   const filledGlyph = s.ascii ? '*' : '●';
   const emptyGlyph = s.ascii ? '.' : '○';
@@ -1136,10 +1185,38 @@ export function renderFrame(model: RenderModel): string[] {
   const navRow = `${tab('findings', `1 Findings (${openFindingsCount})`)}  ${tab('overview', '2 Overview')}  ${tab('recap', '3 Recap')}`;
   const statusMeta = `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`;
 
-  const usePixelHeader = s.color && !s.ascii && cols >= 80 && rows >= 20;
+  const useHeroHeader = s.color && !s.ascii && cols >= 88 && rows >= 28;
+  const useCompactPixelHeader = !useHeroHeader && s.color && !s.ascii && cols >= 80 && rows >= 20;
   const headerLines: string[] = [];
 
-  if (usePixelHeader) {
+  if (useHeroHeader) {
+    const art = renderDadPixelArt({
+      mood,
+      size: 'hero',
+      color: s.color,
+      truecolor: s.truecolor,
+      ascii: s.ascii,
+      accent: s.accent,
+      tick,
+    });
+    const [scoreLabels, scoreValues] = formatScoreStrip(review, model.story.verdict, s, Math.max(24, cols - 25));
+    const rightRows: readonly string[] = [
+      `${s.accentBold('dad')}  ${s.bold(prRef)}  ${s.dim(`[${sha}]`)}`,
+      s.bold(sanitizeOneLine(snapshot.pr.title)),
+      '',
+      scoreLabels,
+      scoreValues,
+      '',
+      navRow,
+      '',
+      statusMeta,
+      '',
+    ];
+    for (let i = 0; i < art.length; i++) {
+      headerLines.push(fitStyled(` ${art[i]}  ${rightRows[i] ?? ''}`, cols));
+    }
+    headerLines.push(rule(cols, s));
+  } else if (useCompactPixelHeader) {
     const art = renderDadPixelArt({
       mood,
       size: 'header',
