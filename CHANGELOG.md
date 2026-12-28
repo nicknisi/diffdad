@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.2](https://github.com/nicknisi/diffdad/compare/v0.21.1...v0.21.2) (2026-12-28)
+
+
+### Performance Improvements
+
+* **tui:** speed up review pipeline, put Findings first, and add clipboard copy ([#102](https://github.com/nicknisi/diffdad/issues/102)) ([ea87154](https://github.com/nicknisi/diffdad/commit/ea87154c589e89b0231df9d366027182338e91d0))
+
 ## [0.21.1](https://github.com/nicknisi/diffdad/compare/v0.21.0...v0.21.1) (2026-12-26)
 
 
