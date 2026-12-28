@@ -68,6 +68,8 @@ export interface RenderModel {
   readonly statusMessage: string | null;
   /** Active live background review progress notice while interactive workbench is open early. */
   readonly backgroundReviewNote?: string | null;
+  /** Terminal error from a failed background review (distinct from a clean 0-finding diff). */
+  readonly backgroundReviewError?: string | null;
   /** Active live reply conflict banner (persisted until acknowledged or composer closed). */
   readonly conflictNotice: LiveConflictNotice | null;
   /** Whether simulated demo event hotkeys are active. */
@@ -604,6 +606,12 @@ function renderChapterDetailLines(model: RenderModel, width: number, uncovered: 
   return lines;
 }
 
+function formatScoreBadge(review: ReviewResult, s: StyleKit): string {
+  if (review.sources.includes('failed')) return s.err('Score !');
+  if (review.sources.includes('pending')) return s.dim('Score …');
+  return s.bold(`Score ${review.score}/5`);
+}
+
 function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSummary: boolean): string[] {
   const { cols, snapshot, review, story, localState, style: s } = model;
   const wide = cols >= 100;
@@ -615,7 +623,7 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
       (f) => (localState.findingTriage[f.fingerprint] ?? 'open') === 'open',
     ).length;
     const verdictStr = s.verdict(story.verdict, story.verdict.toUpperCase());
-    const scoreStr = review.sources.includes('pending') ? s.dim('Score …') : s.bold(`Score ${review.score}/5`);
+    const scoreStr = formatScoreBadge(review, s);
     const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
 
     if (wide) {
@@ -695,12 +703,12 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number, headerHasSumm
   ).length;
   const checkedTotal = checkedFindings ? review.findings.filter((f) => checkedFindings.has(f.fingerprint)).length : 0;
   const unanchoredTotal = review.findings.filter((f) => f.line === undefined).length;
-  const scoreBit = !headerHasSummary
-    ? `  ·  ${review.sources.includes('pending') ? s.dim('Score …') : s.bold(`Score ${review.score}/5`)}`
-    : '';
+  const scoreBit = !headerHasSummary ? `  ·  ${formatScoreBadge(review, s)}` : '';
+  const copyHint =
+    checkedTotal > 0 ? `Space/A check · c copy (${checkedTotal}) · y copy 1` : 'Space/A check · c copy 1';
   lines.push(
     fitStyled(
-      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length} · ${checkedTotal} checked${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''})${scoreBit}  ${s.dim('Space check · c copy')}`,
+      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length} · ${checkedTotal} checked${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''})${scoreBit}  ${s.dim(copyHint)}`,
       cols,
     ),
   );
@@ -708,7 +716,15 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number, headerHasSumm
 
   const remaining = Math.max(4, bodyHeight - lines.length);
   if (items.length === 0) {
-    if (model.backgroundReviewNote) {
+    if (model.backgroundReviewError) {
+      lines.push(fitStyled(s.err(`  Review failed: ${sanitizeOneLine(model.backgroundReviewError)}`), cols));
+      lines.push(
+        fitStyled(
+          s.dim('  Findings could not be verified for this run · Press 2 for Overview or reopen to retry.'),
+          cols,
+        ),
+      );
+    } else if (model.backgroundReviewNote) {
       lines.push(fitStyled(s.warn(`  ${sanitizeOneLine(model.backgroundReviewNote)}`), cols));
       lines.push(
         fitStyled(
@@ -1151,7 +1167,7 @@ export function renderFrame(model: RenderModel): string[] {
     const reviewedCount = model.story.chapters.filter((c) => localState.reviewedChapterKeys.includes(c.key)).length;
     const rightW = Math.max(24, cols - 25);
     const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
-    const scoreStr = review.sources.includes('pending') ? s.dim('Score …') : s.bold(`Score ${review.score}/5`);
+    const scoreStr = formatScoreBadge(review, s);
     const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
     const tldrLines = wrapPlain(model.story.tldr, rightW);
     const checksInline = snapshot.checks
@@ -1190,7 +1206,7 @@ export function renderFrame(model: RenderModel): string[] {
     const reviewedCount = model.story.chapters.filter((c) => localState.reviewedChapterKeys.includes(c.key)).length;
     const rightW = Math.max(24, cols - 19);
     const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
-    const scoreStr = review.sources.includes('pending') ? s.dim('Score …') : s.bold(`Score ${review.score}/5`);
+    const scoreStr = formatScoreBadge(review, s);
     const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
     const tldrLines = wrapPlain(model.story.tldr, rightW);
     const checksInline = snapshot.checks
@@ -1267,19 +1283,23 @@ export function renderFrame(model: RenderModel): string[] {
   const quitHint = model.returnToDashboard ? 'q back · Q quit' : 'q quit';
   const demoHint = model.demoMode ? ' · ! sim' : '';
   const demoShort = model.demoMode ? ' · !' : '';
+  const checkedCount = model.checkedFindings
+    ? review.findings.filter((f) => model.checkedFindings!.has(f.fingerprint)).length
+    : 0;
+  const copyAllLabel = checkedCount > 0 ? `c copy (${checkedCount})` : 'c copy';
   const footerHints =
     model.mode.kind === 'browsing'
       ? model.activeTab === 'findings'
         ? cols >= 100
-          ? `1/2/3 · Space check · c/y copy · f filter · d/a/u · p post · C/W GH${demoHint} · ? · ${quitHint}`
-          : `1/2/3 · j/k · Space · c/y copy · f · d/a/u · p/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+          ? `1/2/3 · Space/A · ${copyAllLabel} · y 1 · f filter · d/a/u · p/C/W${demoHint} · ? · ${quitHint}`
+          : `1/2/3 · Space/A · ${copyAllLabel} · y 1 · d/a/u · p/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
         : model.activeTab === 'overview'
           ? cols >= 100
-            ? `1/2/3 · [/] line · V range · F files · v rev · c copy · r/x/C/W · S${demoHint} · ? · ${quitHint}`
-            : `1/2/3 · j/k · [/] · F · c copy · r/x/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+            ? `1/2/3 · [/] line · V range · F files · v rev · ${copyAllLabel} · r/x/C/W · S${demoHint} · ? · ${quitHint}`
+            : `1/2/3 · j/k · [/] · F · ${copyAllLabel} · r/x/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
           : cols >= 100
-            ? `1/2/3 · j/k · g refresh · c copy · W review · S sync${demoHint} · ? · ${quitHint}`
-            : `1/2/3 · j/k · g · c copy · W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+            ? `1/2/3 · j/k · g refresh · ${copyAllLabel} · W review · S sync${demoHint} · ? · ${quitHint}`
+            : `1/2/3 · j/k · g · ${copyAllLabel} · W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
       : 'Esc back/cancel · q quit';
   const footer = fitStyled(s.dim(footerHints), cols);
 

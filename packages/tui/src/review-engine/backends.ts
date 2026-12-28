@@ -585,6 +585,7 @@ export function spawnPiRpc(
       }
       if (event.type === 'agent_settled') {
         settled = true;
+        clearTimeout(timeoutTimer);
         requestOrderlyShutdown();
       }
     };

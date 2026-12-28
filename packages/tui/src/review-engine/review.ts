@@ -1323,7 +1323,7 @@ export async function review(input: Input, host: Host): Promise<Result> {
         const { items: openItems, openPaths, hasUnscoped } = openItemsForReply(batch.unit, covered, unchecked);
         if (openItems.length === 0 || openItems.length >= prevOpen) break;
         prevOpen = openItems.length;
-        const closingStage = `closing:${lens.name}${turn > 0 ? `#${turn + 1}` : ''}`;
+        const closingStage = `closing:${stageKey.replace(/^lens:/, '')}${turn > 0 ? `#${turn + 1}` : ''}`;
         host.progress?.({
           stage: closingStage,
           label: `${lens.name} closing: ${openItems.length} open item${openItems.length === 1 ? '' : 's'}`,

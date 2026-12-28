@@ -526,16 +526,21 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   };
 
   while (!loadCancelled) {
-    loadAbort = new AbortController();
+    const attemptAbort = new AbortController();
+    loadAbort = attemptAbort;
     loadStartedAt = now();
     loadTick = 0;
     loadStages = [];
     loadError = undefined;
     pendingReviewPromise = null;
     reviewSettled = false;
+    const pushAttemptProgress = (event: ProgressEvent): void => {
+      if (attemptAbort.signal.aborted) return;
+      pushProgress(event);
+    };
     if (useAltScreen) io.write(OSC_PROGRESS_INDETERMINATE);
     startLoadTimer();
-    pushProgress({
+    pushAttemptProgress({
       stage: 'github',
       label: `fetching ${loadingTargetLabel} metadata, diff, and threads`,
       state: 'start',
@@ -548,7 +553,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       prKey = `${snapshot.pr.owner}/${snapshot.pr.repo}#${snapshot.pr.number}`;
       loadingTargetLabel = prKey;
       loadingTargetTitle = snapshot.pr.title;
-      pushProgress({
+      pushAttemptProgress({
         stage: 'github',
         label: `fetched ${prKey} (${snapshot.files.length} file${snapshot.files.length === 1 ? '' : 's'}, +${snapshot.pr.additions}/-${snapshot.pr.deletions})`,
         state: 'done',
@@ -561,11 +566,12 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       // Overlap review and story generation so story never sits serially behind the full multi-lens review.
       const preliminary = buildPreliminaryReview(snapshot);
       let settledReview: ReviewResult | undefined;
-      const reviewPromise = reviewEngine.runReview(snapshot, pushProgress, loadAbort.signal).then((rev) => {
+      const reviewPromise = reviewEngine.runReview(snapshot, pushAttemptProgress, attemptAbort.signal).then((rev) => {
+        if (attemptAbort.signal.aborted) return rev;
         settledReview = rev;
         reviewSettled = true;
         if (loadStages.some((st) => st.stage === 'review' && st.state === 'start')) {
-          pushProgress({
+          pushAttemptProgress({
             stage: 'review',
             label: `review complete · score ${rev.score}/5 (${rev.findings.length} finding${rev.findings.length === 1 ? '' : 's'})`,
             state: 'done',
@@ -574,10 +580,11 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
         return rev;
       });
       const storyPromise = storyEngine
-        .generateStory(snapshot, preliminary, pushProgress, loadAbort.signal)
+        .generateStory(snapshot, preliminary, pushAttemptProgress, attemptAbort.signal)
         .then((st) => {
+          if (attemptAbort.signal.aborted) return st;
           if (loadStages.some((entry) => entry.stage === 'story' && entry.state === 'start')) {
-            pushProgress({
+            pushAttemptProgress({
               stage: 'story',
               label: `organized ${st.chapters.length} chapter${st.chapters.length === 1 ? '' : 's'}`,
               state: 'done',
@@ -610,15 +617,16 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       }
 
       if (preloadRecap) {
-        pushProgress({ stage: 'recap', label: 'building PR recap and checking local traces', state: 'start' });
+        pushAttemptProgress({ stage: 'recap', label: 'building PR recap and checking local traces', state: 'start' });
         const generated = await raceCancel(recapEngine.generateRecap(snapshot));
         if (loadCancelled || !generated) break;
         recap = generated.recap;
         traces = generated.traces;
-        pushProgress({ stage: 'recap', label: 'recap ready', state: 'done' });
+        pushAttemptProgress({ stage: 'recap', label: 'recap ready', state: 'done' });
       }
       break;
     } catch (err) {
+      attemptAbort.abort();
       if (loadCancelled) break;
       stopLoadTimer();
       if (useAltScreen) io.write(OSC_PROGRESS_CLEAR);
@@ -785,6 +793,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let statusMessage: string | null = null;
   let backgroundReviewNote: string | null =
     pendingReviewPromise && !reviewSettled ? formatBackgroundReviewNote(loadStages, now()) : null;
+  let backgroundReviewError: string | null = null;
   let conflictNotice: LiveConflictNotice | null = null;
   let syncStatus: SyncStatus = {
     state: 'synced',
@@ -828,6 +837,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       detailScroll,
       statusMessage,
       backgroundReviewNote,
+      backgroundReviewError,
       conflictNotice,
       demoMode,
       returnToDashboard,
@@ -1403,7 +1413,11 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
     const prRef = `${snapshot.pr.owner}/${snapshot.pr.repo}#${snapshot.pr.number}`;
     const prompt = formatFixPrompt(chosen, { prRef });
-    const okMsg = `✓ Copied fix prompt for ${chosen.length} ${chosen.length === 1 ? 'finding' : 'findings'} to clipboard`;
+    const checkedCount = review.findings.filter((f) => checkedFindings.has(f.fingerprint)).length;
+    const okMsg =
+      copyMode === 'current' && checkedCount > 1
+        ? `✓ Copied 1 finding (current) to clipboard · press c to copy all ${checkedCount} checked`
+        : `✓ Copied fix prompt for ${chosen.length} ${chosen.length === 1 ? 'finding' : 'findings'} to clipboard`;
     void Promise.resolve(copyToClipboard(prompt)).then(
       () => {
         if (finished) return;
@@ -1766,8 +1780,13 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     if (key === ' ' && activeTab === 'findings') {
       const finding = activeFinding();
       if (!finding) return;
-      if (checkedFindings.has(finding.fingerprint)) checkedFindings.delete(finding.fingerprint);
-      else checkedFindings.add(finding.fingerprint);
+      if (checkedFindings.has(finding.fingerprint)) {
+        checkedFindings.delete(finding.fingerprint);
+        statusMessage = `Unchecked #${finding.fingerprint.slice(0, 6)} (${checkedFindings.size} checked)`;
+      } else {
+        checkedFindings.add(finding.fingerprint);
+        statusMessage = `Checked #${finding.fingerprint.slice(0, 6)} (${checkedFindings.size} checked · press c to copy)`;
+      }
       render();
       return;
     }
@@ -1779,6 +1798,9 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
         if (allChecked) checkedFindings.delete(item.fingerprint);
         else checkedFindings.add(item.fingerprint);
       }
+      statusMessage = allChecked
+        ? 'Cleared selection (press A to select all, or c to copy current finding).'
+        : `Checked all ${checkedFindings.size} findings · press c to copy all.`;
       render();
       return;
     }
@@ -1948,6 +1970,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
             seedCheckedFindings(finalReview.findings);
             story = reconcileStoryVerdict(story, finalReview);
             backgroundReviewNote = null;
+            backgroundReviewError = null;
             statusMessage = `Verified review ready · score ${finalReview.score}/5 (${finalReview.findings.length} finding${finalReview.findings.length === 1 ? '' : 's'})`;
             clampCursors();
             render();
@@ -1958,8 +1981,14 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
           stopBgReviewTimer();
           onBackgroundProgress = null;
           if (!finished && !loadAbort.signal.aborted) {
+            const msg = err instanceof Error ? err.message : String(err);
             backgroundReviewNote = null;
-            applySyncError(`Review failed: ${err instanceof Error ? err.message : String(err)}`);
+            backgroundReviewError = msg;
+            review = {
+              ...review,
+              sources: [...review.sources.filter((s) => s !== 'pending' && s !== 'failed'), 'failed'],
+            };
+            applySyncError(`Review failed: ${msg}`);
           }
           return review;
         },

@@ -397,6 +397,7 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
 
     const prior = this.#priorByPr.get(prKey) ?? this.#options.priorResult;
     const context = this.#options.contextOverride ?? [snapshot.pr.title, snapshot.pr.body].filter(Boolean).join('\n\n');
+    if (signal?.aborted) throw signal.reason ?? new Error('review cancelled');
     const result = await runCoreReview(
       {
         diff: noise.diff,
@@ -412,6 +413,7 @@ export class LiveReviewEngine implements ReviewEngineAdapter {
       },
       host,
     );
+    if (signal?.aborted) throw signal.reason ?? new Error('review cancelled');
     this.#priorByPr.set(prKey, result);
     this.#options.onCoreResult?.(result);
 
@@ -625,6 +627,7 @@ export class LiveStoryEngine implements StoryEngineAdapter {
       .join('\n');
 
     try {
+      if (signal?.aborted) throw signal.reason ?? new Error('story cancelled');
       const reply = await this.#host.complete({
         system: 'You structure code diffs into clear, high-signal semantic review chapters. Output valid JSON only.',
         prompt,
@@ -632,6 +635,7 @@ export class LiveStoryEngine implements StoryEngineAdapter {
         ...(!this.#host.thinking ? { thinking: 'minimal' } : {}),
         ...(signal ? { signal } : {}),
       });
+      if (signal?.aborted) throw signal.reason ?? new Error('story cancelled');
       const parsed = extractJsonObject<{
         readonly tldr?: string;
         readonly verdict?: string;
@@ -712,7 +716,8 @@ export class LiveStoryEngine implements StoryEngineAdapter {
         narratedSha: snapshot.pr.headSha,
         droppedRefs: [],
       };
-    } catch {
+    } catch (err) {
+      if (signal?.aborted) throw err;
       const fb = buildHeuristicStory(snapshot, review);
       onProgress?.({
         stage: 'story',
@@ -908,7 +913,9 @@ export function withDiskCache(options: {
           return hit;
         }
         const fresh = await reviewEngine.runReview(snapshot, onProgress, signal);
-        await cache.set(snapshot, 'review', modelKey, fresh).catch(() => {});
+        if (!signal?.aborted) {
+          await cache.set(snapshot, 'review', modelKey, fresh).catch(() => {});
+        }
         return fresh;
       },
     },
@@ -924,7 +931,9 @@ export function withDiskCache(options: {
           return hit;
         }
         const fresh = await storyEngine.generateStory(snapshot, review, onProgress, signal);
-        await cache.set(snapshot, 'story', modelKey, fresh).catch(() => {});
+        if (!signal?.aborted) {
+          await cache.set(snapshot, 'story', modelKey, fresh).catch(() => {});
+        }
         return fresh;
       },
     },

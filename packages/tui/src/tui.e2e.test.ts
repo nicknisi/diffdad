@@ -767,13 +767,14 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
     assert.equal(/secondlook/i.test(copied[0]!), false);
     assert.match(plainFrame(session.getLastFrame()), /Copied fix prompt for 3 findings to clipboard/);
 
-    // `y` copies only the currently highlighted finding (P0)
+    // `y` copies only the currently highlighted finding (P0) and reminds the user `c` copies all checked
     harness.sendKey('y');
     await flush();
     assert.equal(copied.length, 2);
     assert.match(copied[1]!, /Please address this review finding from dad \(workos\/authkit-node#412\):/);
     assert.match(copied[1]!, /Non-atomic check-then-mark/);
     assert.equal(copied[1]!.includes('Non-constant-time comparison'), false);
+    assert.match(plainFrame(session.getLastFrame()), /press c to copy all 3 checked/);
 
     // `Space` unchecks P0, then `A` checks all 4 visible findings (including the downgraded syntax note), then `Y` copies them
     harness.sendKey(' ');

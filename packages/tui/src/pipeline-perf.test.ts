@@ -4,7 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { FakeGitHubSyncAdapter, MemoryStateStore } from './adapters.ts';
-import { lensSessionBudget, LiveStoryEngine } from './engines.ts';
+import { ReviewDiskCache } from './cache.ts';
+import {
+  HeuristicStoryEngine,
+  lensSessionBudget,
+  LiveRecapEngine,
+  LiveReviewEngine,
+  LiveStoryEngine,
+  withDiskCache,
+} from './engines.ts';
 import { buildDemoFixture, createDemoEngines } from './fixture.ts';
 import { DEFAULT_PI_THINKING, piArgs, piReply, piRpcArgs, SESSION_MS, spawnPiRpc } from './review-engine/backends.ts';
 import { review } from './review-engine/review.ts';
@@ -441,5 +449,154 @@ rl.on('line', (line) => {
     });
     await engineWithExplicit.generateStory(bundle.snapshot, bundle.review);
     assert.deepEqual(explicitSeen, [undefined]);
+  });
+
+  it('rethrows on abort in LiveStoryEngine and LiveReviewEngine and never poisons withDiskCache', async () => {
+    const bundle = buildDemoFixture();
+    const dir = mkdtempSync(join(tmpdir(), 'dad-abort-cache-'));
+    try {
+      const cache = new ReviewDiskCache(dir);
+      const ac = new AbortController();
+
+      const cached = withDiskCache({
+        cache,
+        modelKey: 'pi:test:medium:full:tools:signals',
+        reviewEngine: new LiveReviewEngine({
+          reviewHost: {
+            tools: [],
+            readBase: async () => undefined,
+            async run() {
+              ac.abort(new Error('review cancelled'));
+              throw new Error('review cancelled');
+            },
+          },
+        }),
+        storyEngine: new LiveStoryEngine({
+          host: {
+            backend: 'pi',
+            async complete(req) {
+              if (req.signal?.aborted) throw new Error('story cancelled');
+              ac.abort(new Error('story cancelled'));
+              throw new Error('story cancelled');
+            },
+          },
+        }),
+        recapEngine: new LiveRecapEngine({ host: null }),
+      });
+
+      await assert.rejects(
+        () => cached.storyEngine.generateStory(bundle.snapshot, bundle.review, undefined, ac.signal),
+        /story cancelled/,
+      );
+      assert.equal(
+        await cache.get(bundle.snapshot, 'story', 'pi:test:medium:full:tools:signals'),
+        null,
+        'aborted LiveStoryEngine must not persist heuristic fallback into disk cache',
+      );
+
+      const acReview = new AbortController();
+      const reviewCached = withDiskCache({
+        cache,
+        modelKey: 'pi:test:medium:full:tools:signals',
+        reviewEngine: new LiveReviewEngine({
+          reviewHost: {
+            tools: [],
+            readBase: async () => undefined,
+            async run() {
+              acReview.abort(new Error('review cancelled'));
+              throw new Error('review cancelled');
+            },
+          },
+        }),
+        storyEngine: new HeuristicStoryEngine(),
+        recapEngine: new LiveRecapEngine({ host: null }),
+      });
+
+      await assert.rejects(
+        () => reviewCached.reviewEngine.runReview(bundle.snapshot, undefined, acReview.signal),
+        /review cancelled/,
+      );
+      assert.equal(
+        await cache.get(bundle.snapshot, 'review', 'pi:test:medium:full:tools:signals'),
+        null,
+        'aborted LiveReviewEngine must not persist incomplete/empty review into disk cache',
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('shows Review failed and Score ! when progressive background review rejects, and aborts sibling work on retry', async () => {
+    const bundle = buildDemoFixture();
+    const demoEngines = createDemoEngines(bundle);
+
+    // 1. Background review rejection under progressiveReview must never show green "Clean diff" or stuck "Score …".
+    let failReview!: (err: Error) => void;
+    const reviewGate = new Promise<never>((_resolve, reject) => {
+      failReview = reject;
+    });
+    const frames: string[] = [];
+    const harness = makeFakeTuiIO();
+    const session = await startDadTui({
+      io: harness.io,
+      github: new FakeGitHubSyncAdapter(bundle.snapshot),
+      reviewEngine: { runReview: () => reviewGate },
+      storyEngine: demoEngines.storyEngine,
+      recapEngine: demoEngines.recapEngine,
+      progressiveReview: true,
+      onFrame(lines) {
+        frames.push(stripAnsi(lines.join('\n')));
+      },
+    });
+    failReview(new Error('backend quota exhausted'));
+    await session.waitForReview();
+    const last = frames.at(-1)!;
+    assert.match(last, /Score !/);
+    assert.match(last, /Review failed: backend quota exhausted/);
+    assert.equal(last.includes('Clean diff'), false, 'failed background review must not render Clean diff');
+    assert.equal(last.includes('Score …'), false, 'failed background review must not remain stuck on Score …');
+    session.close();
+    await session.done;
+
+    // 2. Loading failure/retry aborts the in-flight sibling review so attempt 1 cannot leak into attempt 2.
+    let attempt1Aborted = false;
+    let reviewCalls = 0;
+    let storyCalls = 0;
+    const harness2 = makeFakeTuiIO();
+    const sessionPromise = startDadTui({
+      io: harness2.io,
+      github: new FakeGitHubSyncAdapter(bundle.snapshot),
+      reviewEngine: {
+        runReview(_snap, _onProgress, signal) {
+          reviewCalls += 1;
+          if (reviewCalls === 1) {
+            return new Promise((_resolve, reject) => {
+              signal?.addEventListener('abort', () => {
+                attempt1Aborted = true;
+                reject(new Error('aborted'));
+              });
+            });
+          }
+          return demoEngines.reviewEngine.runReview(bundle.snapshot);
+        },
+      },
+      storyEngine: {
+        async generateStory(snap, rev) {
+          storyCalls += 1;
+          if (storyCalls === 1) throw new Error('transient story failure');
+          return demoEngines.storyEngine.generateStory(snap, rev);
+        },
+      },
+      recapEngine: demoEngines.recapEngine,
+      progressiveReview: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(attempt1Aborted, true, 'catch block in loading loop must abort in-flight sibling review before retry');
+    harness2.sendKey('r');
+    const retriedSession = await sessionPromise;
+    await retriedSession.waitForReview();
+    assert.equal(retriedSession.getModel().review.score, 2);
+    retriedSession.close();
+    await retriedSession.done;
   });
 });
