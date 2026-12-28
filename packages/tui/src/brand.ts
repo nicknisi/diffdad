@@ -151,6 +151,7 @@ export interface StyleKit {
   warn(text: string): string;
   err(text: string): string;
   info(text: string): string;
+  pill(tone: 'ok' | 'warn' | 'err' | 'accent' | 'dim', text: string): string;
   diffAdd(text: string): string;
   diffRemove(text: string): string;
   diffHighlight(text: string): string;
@@ -196,6 +197,7 @@ export function createStyleKit(options: {
       warn: id,
       err: id,
       info: id,
+      pill: (_tone, t) => t,
       diffAdd: id,
       diffRemove: id,
       diffHighlight: id,
@@ -227,6 +229,18 @@ export function createStyleKit(options: {
     warn: (t) => (truecolor ? fgRgb([251, 191, 36], t) : ansi('33', t)),
     err: (t) => (truecolor ? fgRgb([248, 113, 113], t, true) : ansi('1;31', t)),
     info: (t) => (truecolor ? fgRgb([125, 211, 252], t) : ansi('36', t)),
+    pill: (tone, t) => {
+      if (tone === 'ok') return truecolor ? bgRgb([14, 52, 32], [134, 239, 172], t, true) : ansi('1;32', t);
+      if (tone === 'warn') return truecolor ? bgRgb([88, 46, 8], [253, 230, 138], t, true) : ansi('1;33', t);
+      if (tone === 'err') return truecolor ? bgRgb([92, 16, 20], [254, 202, 202], t, true) : ansi('1;31', t);
+      if (tone === 'accent') {
+        const [r, g, b] = accent.rgb;
+        return truecolor
+          ? bgRgb([Math.round(r * 0.24), Math.round(g * 0.24), Math.round(b * 0.24)], accent.rgb, t, true)
+          : ansi(`1;${accent.ansi16}`, t);
+      }
+      return truecolor ? bgRgb([34, 38, 48], [186, 196, 212], t) : ansi('2', t);
+    },
     diffAdd: (t) => (truecolor ? bgRgb([10, 44, 24], [187, 247, 208], t) : ansi('32', t)),
     diffRemove: (t) => (truecolor ? bgRgb([56, 16, 22], [254, 202, 202], t) : ansi('31', t)),
     diffHighlight: (t) => (truecolor ? bgRgb([34, 48, 72], [248, 250, 252], t, true) : ansi('7', t)),

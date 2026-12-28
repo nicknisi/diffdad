@@ -99,7 +99,11 @@ export interface ProgressEvent {
 
 /** Pluggable verified-findings review engine (e.g. absorbed Greptile-grade review core). */
 export interface ReviewEngineAdapter {
-  runReview(snapshot: PrSnapshot, onProgress?: (event: ProgressEvent) => void): Promise<ReviewResult>;
+  runReview(
+    snapshot: PrSnapshot,
+    onProgress?: (event: ProgressEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<ReviewResult>;
 }
 
 /** Pluggable PR comprehension / narrative planner-writer engine. */
@@ -108,6 +112,7 @@ export interface StoryEngineAdapter {
     snapshot: PrSnapshot,
     review: ReviewResult,
     onProgress?: (event: ProgressEvent) => void,
+    signal?: AbortSignal,
   ): Promise<StoryDocument>;
 }
 

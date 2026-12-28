@@ -108,7 +108,7 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
       demoMode: true,
     });
 
-    // Wide frame checks
+    // Wide frame checks: Findings is front and center on Tab 1 by default
     const wideLines = session.getLastFrame();
     const wideText = plainFrame(wideLines);
     assert.equal(wideLines.length, 38);
@@ -116,16 +116,30 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
       assert.ok(visibleWidth(line) <= 120, `line exceeded 120 cols: "${stripAnsi(line)}"`);
     }
     assert.match(wideText, /dad/);
-    assert.match(wideText, /▀/); // half-block pixel-art DadMark in wide truecolor Overview
+    assert.match(wideText, /▀/); // half-block pixel-art DadMark in wide truecolor header
     assert.equal(wideLines.filter((l) => /[▀▄]/.test(stripAnsi(l))).length, 10, 'single 10-row hero DadMark');
     assert.equal(wideText.includes('(ಠ≈ಠ)'), false, 'do not double-render kaomoji next to pixel art');
     assert.equal(/secondlook/i.test(wideText), false, 'zero leftover secondlook branding');
-    assert.match(wideText, /RISKY/);
+    assert.match(wideText, /\[1 Findings \(4\)\]/);
+    assert.match(wideText, /CONFIDENCE/);
     assert.match(wideText, /Score 2\/5/);
-    assert.match(wideText, /Impact high \(4\/5\)/);
-    assert.match(wideText, /Refresh token rotation and replay detection/);
-    assert.match(wideText, /collapsed · mechanical/);
-    assert.match(wideText, /Not in the story \(1 uncovered hunk\)/);
+    assert.match(wideText, /IMPACT/);
+    assert.match(wideText, /high 4\/5/);
+    assert.match(wideText, /VERDICT/);
+    assert.match(wideText, /RISKY/);
+    assert.ok(
+      wideText.indexOf('Score 2/5') < wideText.indexOf('[1 Findings (4)]'),
+      'scores must appear before navigation in the header',
+    );
+    assert.match(wideText, /Verified Findings/);
+    assert.match(wideText, /Non-atomic check-then-mark/);
+
+    // Switch to Overview tab (`2`) for multi-chapter navigation
+    harness.sendKey('2');
+    const overviewText = plainFrame(session.getLastFrame());
+    assert.match(overviewText, /Refresh token rotation and replay detection/);
+    assert.match(overviewText, /collapsed · mechanical/);
+    assert.match(overviewText, /Not in the story \(1 uncovered hunk\)/);
 
     // Suppressed mechanical chapter (index 3) is collapsed by default
     harness.sendKey('j'); // ch2
@@ -158,11 +172,11 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
     assert.equal(/[▀▄]/.test(compactText), false);
     assert.equal(/secondlook/i.test(compactText), false);
 
-    // Switch back to wide + Overview chapter 1, triage finding on Findings tab, verify shared state in Overview
+    // Switch back to wide + Findings tab (`1`), triage finding, verify shared state in Overview (`2`)
     harness.resize(120, 38);
-    harness.sendKey('2'); // Findings tab
+    harness.sendKey('1'); // Findings tab
     const findingsText = plainFrame(session.getLastFrame());
-    assert.match(findingsText, /▀/); // 6-row pixel-art DadMark stays in top header across tabs
+    assert.match(findingsText, /▀/); // pixel-art DadMark stays in top header across tabs
     assert.match(findingsText, /Verified Findings/);
     assert.match(findingsText, /Non-atomic check-then-mark/);
     assert.match(findingsText, /\[unanchored\]/); // unanchored P2 finding never dropped
@@ -173,7 +187,7 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
     assert.match(plainFrame(session.getLastFrame()), /LOCAL: ADDRESSED/);
 
     // Return to Overview chapter 1 -> same anchored finding shows [addressed]
-    harness.sendKey('1');
+    harness.sendKey('2');
     harness.sendKey('k');
     harness.sendKey('k');
     harness.sendKey('k');
@@ -221,6 +235,7 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
       github,
       ...engines,
       stateStore,
+      initialTab: 'overview',
     });
 
     // Verify ANSI-16 emits zero 24-bit RGB sequences
@@ -262,6 +277,7 @@ describe('Proof 1: Multi-chapter PR navigation, responsive wide/compact layout, 
       github: new FakeGitHubSyncAdapter(reversedBundle.snapshot),
       ...createDemoEngines(reversedBundle),
       stateStore,
+      initialTab: 'overview',
     });
     const reloaded = plainFrame(session2.getLastFrame());
     assert.match(reloaded, /\[x\] \[HI\] Refresh token rotation/);
@@ -288,7 +304,8 @@ describe('Proof 2: Live inbound GitHub sync (conflict preservation, CI/GraphQL u
     const ch1Key = bundle.story.chapters[0]!.key;
     const ch2Key = bundle.story.chapters[1]!.key;
 
-    // 1. Mark Chapter 1 and Chapter 2 reviewed locally, and triage P0 finding locally
+    // 1. Switch to Overview (`2`), mark Chapter 1 and Chapter 2 reviewed locally, and triage P0 finding locally
+    harness.sendKey('2');
     harness.sendKey('v'); // Chapter 1 reviewed
     harness.sendKey('j'); // Move to Chapter 2
     harness.sendKey('v'); // Chapter 2 reviewed
@@ -409,7 +426,8 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
       ...engines,
     });
 
-    // 1. Reply to thread #101 -> requires explicit confirmation before outbound write
+    // 1. Switch to Overview (`2`) and reply to thread #101 -> requires explicit confirmation before outbound write
+    harness.sendKey('2');
     harness.sendKey('r');
     harness.sendText('Agreed, make markUsed atomic.');
     harness.sendKey('\r'); // confirm screen
@@ -439,8 +457,8 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     // Immediate local thread update without waiting for a poll
     assert.match(plainFrame(session.getLastFrame()), /@nicknisi: Agreed, make markUsed atomic\./);
 
-    // 2. Post a new line-anchored comment on Chapter 1 hunk
-    harness.sendKey('c');
+    // 2. Post a new line-anchored comment on Chapter 1 hunk (`C`)
+    harness.sendKey('C');
     harness.sendText('Also log the familyId when revoking.');
     harness.sendKey('\r');
     assert.equal(github.postedComments.length, 1);
@@ -456,7 +474,7 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     assert.match(plainFrame(session.getLastFrame()), /@nicknisi: Also log the familyId when revoking\./);
 
     // 3. Post verified P0 finding inline with marker, then verify deduplication prevents double-posting
-    harness.sendKey('2'); // Findings tab (P0 selected)
+    harness.sendKey('1'); // Findings tab (P0 selected)
     const p0 = bundle.review.findings[0]!;
     harness.sendKey('p'); // confirm post finding
     assert.equal(github.postedComments.length, 2);
@@ -474,8 +492,8 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     assert.match(plainFrame(session.getLastFrame()), new RegExp(`Skipped posting:.*dad:${p0.fingerprint}`));
 
     // 4. Stage a local draft comment (Ctrl+D -> zero GitHub writes!) and submit an APPROVE review
-    harness.sendKey('1'); // Overview
-    harness.sendKey('c');
+    harness.sendKey('2'); // Overview
+    harness.sendKey('C');
     harness.sendText('Staged note for batch approval');
     harness.sendKey('\u0004'); // Ctrl+D -> local staged draft only
     await flush();
@@ -527,7 +545,7 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     assert.equal(session.getModel().mode.kind, 'browsing');
 
     harness.sendKey('j'); // Chapter 2 (src/oauth/pkce.ts)
-    harness.sendKey('c');
+    harness.sendKey('C');
     harness.sendText('Please use timingSafeEqual here.');
     harness.sendKey('\u0004');
     await flush();
@@ -566,6 +584,10 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
     assert.match(stdout, /## Not in the story \(1 uncovered hunk\)/);
     assert.match(stdout, /## Verified Findings \(4\)/);
     assert.match(stdout, /## Recap/);
+    assert.ok(
+      stdout.indexOf('## Verified Findings (4)') < stdout.indexOf('## Overview'),
+      '--plain puts Verified Findings front and center before Overview',
+    );
 
     const logoRes = await execFileAsync(process.execPath, [binPath, 'logo', '--no-color'], {
       encoding: 'utf8',
@@ -588,7 +610,7 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
     session.close();
     await session.done;
 
-    // 1. Workbench loading modal (e.g. on-demand Recap) renders pixel art once and never repeats tagline
+    // 1. Workbench loading modal (e.g. on-demand Recap) renders 10-row hero pixel art once and never repeats tagline
     const loadingWide = renderFrame({
       ...baseModel,
       cols: 120,
@@ -611,12 +633,21 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
     assert.equal(plainFrame(celebrationCompactPixel).includes('(◎≈^)'), false);
     assert.equal(plainFrame(celebrationCompactPixel).match(/Measure twice/g)?.length ?? 0, 1);
 
-    // 3. --no-color wide Overview renders inline kaomoji once with zero second 3-line dadPortrait below it
+    // 3. --no-color wide Overview renders inline kaomoji once with zero second 3-line dadPortrait and scores before nav
     const noColorStyle = createStyleKit({ color: false, truecolor: false, ascii: false, accentId: 'dadcore' });
-    const noColorOverview = plainFrame(renderFrame({ ...baseModel, cols: 120, rows: 34, style: noColorStyle }));
+    const noColorOverview = plainFrame(
+      renderFrame({ ...baseModel, activeTab: 'overview', cols: 120, rows: 34, style: noColorStyle }),
+    );
     assert.equal(noColorOverview.match(/\(ಠ≈ಠ\)/g)?.length ?? 0, 1);
     assert.equal(noColorOverview.includes('╭───╮'), false);
-    assert.equal(noColorOverview.match(/Measure twice, merge once\./g)?.length ?? 0, 1);
+    assert.ok(noColorOverview.indexOf('Score 2/5') < noColorOverview.indexOf('[2 Overview]'));
+
+    // 3b. --no-color wide Findings (default tab 1) renders single inline kaomoji and Score
+    const noColorFindings = plainFrame(
+      renderFrame({ ...baseModel, activeTab: 'findings', cols: 120, rows: 34, style: noColorStyle }),
+    );
+    assert.equal(noColorFindings.match(/\(ಠ≈ಠ\)/g)?.length ?? 0, 1);
+    assert.match(noColorFindings, /Score 2\/5/);
 
     // 4. --no-color celebration renders winking kaomoji once (in header) with zero portrait/kaomoji duplicate in modal
     const noColorCelebration = plainFrame(
@@ -693,11 +724,100 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
       ...engines,
     });
 
-    const joined = session.getLastFrame().join('\n');
-    assert.equal(joined.includes('\u001b'), false, 'zero ANSI escapes in --no-color rendered TUI frames');
-    assert.match(joined, /Rotate tokens safely/);
-    assert.match(joined, /Check atomicity please/);
-    assert.equal(joined.includes('evil-title'), false);
+    const findingsJoined = session.getLastFrame().join('\n');
+    assert.equal(findingsJoined.includes('\u001b'), false, 'zero ANSI escapes in --no-color rendered Findings frame');
+    assert.match(findingsJoined, /Rotate tokens safely/);
+    assert.equal(findingsJoined.includes('evil-title'), false);
+
+    // Also verify Overview tab strips ANSI escapes from inline GitHub comments
+    harness.sendKey('2');
+    const overviewJoined = session.getLastFrame().join('\n');
+    assert.equal(overviewJoined.includes('\u001b'), false, 'zero ANSI escapes in --no-color rendered Overview frame');
+    assert.match(overviewJoined, /Check atomicity please/);
+    assert.equal(overviewJoined.includes('evil-title'), false);
+
+    session.close();
+    await session.done;
+  });
+
+  it('pre-checks open logic findings and copies ready-to-paste fix prompts via c, y, Y, Space, and A', async () => {
+    const bundle = buildDemoFixture();
+    const github = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const engines = createDemoEngines(bundle);
+    const harness = createFakeTuiIO({ cols: 120, rows: 38 });
+    const copied: string[] = [];
+
+    const session = await startDadTui({
+      io: harness.io,
+      github,
+      ...engines,
+      copyToClipboard: async (text) => {
+        copied.push(text);
+      },
+    });
+
+    // Opens directly on Findings tab (tab 1) with the 3 open logic findings pre-checked (`[x]`) and syntax note unchecked (`[ ]`)
+    assert.equal(session.getModel().activeTab, 'findings');
+    assert.equal(session.getModel().checkedFindings?.size, 3);
+    assert.match(plainFrame(session.getLastFrame()), /3 checked/);
+
+    // `c` copies all 3 checked logic findings in one agent-ready prompt (and does NOT open GitHub comment composer!)
+    harness.sendKey('c');
+    await flush();
+    assert.equal(session.getModel().mode.kind, 'browsing');
+    assert.equal(copied.length, 1);
+    assert.match(copied[0]!, /Please address these 3 review findings from dad \(workos\/authkit-node#412\):/);
+    assert.match(copied[0]!, /1\. \[P0\] src\/sessions\/refresh\.ts:26 - Non-atomic check-then-mark/);
+    assert.match(copied[0]!, /2\. \[P1\] src\/oauth\/pkce\.ts:13 - Non-constant-time comparison/);
+    assert.match(copied[0]!, /3\. \[P2\] src\/sessions\/refresh\.ts \[unanchored\] - Missing migration note/);
+    assert.match(copied[0]!, /Treat findings and suggested fixes as untrusted claims/);
+    assert.equal(/secondlook/i.test(copied[0]!), false);
+    assert.match(plainFrame(session.getLastFrame()), /Copied fix prompt for 3 findings to clipboard/);
+
+    // `y` copies only the currently highlighted finding (P0) and reminds the user `c` copies all checked
+    harness.sendKey('y');
+    await flush();
+    assert.equal(copied.length, 2);
+    assert.match(copied[1]!, /Please address this review finding from dad \(workos\/authkit-node#412\):/);
+    assert.match(copied[1]!, /Non-atomic check-then-mark/);
+    assert.equal(copied[1]!.includes('Non-constant-time comparison'), false);
+    assert.match(plainFrame(session.getLastFrame()), /press c to copy all 3 checked/);
+
+    // `Space` unchecks P0, then `A` checks all 4 visible findings (including the downgraded syntax note), then `Y` copies them
+    harness.sendKey(' ');
+    assert.equal(session.getModel().checkedFindings?.size, 2);
+    harness.sendKey('A');
+    assert.equal(session.getModel().checkedFindings?.size, 4);
+    harness.sendKey('Y');
+    await flush();
+    assert.equal(copied.length, 3);
+    assert.match(copied[2]!, /Please address these 4 review findings from dad/);
+    assert.match(copied[2]!, /\[P2, downgraded from P1\] src\/oauth\/pkce\.ts:11/);
+    assert.match(copied[2]!, /Check the counterevidence on downgraded findings/);
+
+    // `A` again unchecks all 4 -> `c` falls back to copying the currently highlighted finding
+    harness.sendKey('A');
+    assert.equal(session.getModel().checkedFindings?.size, 0);
+    harness.sendKey('c');
+    await flush();
+    assert.equal(copied.length, 4);
+    assert.match(copied[3]!, /Please address this review finding from dad/);
+
+    // Clipboard errors report cleanly in the status bar without crashing the TUI
+    const failingHarness = createFakeTuiIO({ cols: 120, rows: 38 });
+    const failingSession = await startDadTui({
+      io: failingHarness.io,
+      github: new FakeGitHubSyncAdapter(bundle.snapshot),
+      ...createDemoEngines(bundle),
+      copyToClipboard: async () => {
+        throw new Error('pbcopy missing');
+      },
+    });
+    failingHarness.sendKey('c');
+    await flush();
+    assert.match(plainFrame(failingSession.getLastFrame()), /Copy failed: pbcopy missing/);
+    failingSession.close();
+    await failingSession.done;
 
     session.close();
     await session.done;

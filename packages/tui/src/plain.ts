@@ -80,6 +80,25 @@ export function formatPlainReview(input: PlainRenderInput): string {
   const manualOverrides = new Map<string, boolean>();
   const uncovered = computeUncoveredHunks(snapshot.files, story.chapters);
 
+  if (includeFindings) {
+    lines.push(s.bold(`## Verified Findings (${review.findings.length})`));
+    if (review.findings.length === 0) {
+      lines.push(DAD_COPY.noFindings);
+    } else {
+      for (const f of review.findings) {
+        const st = localState.findingTriage[f.fingerprint] ?? 'open';
+        const loc =
+          f.line !== undefined ? `${sanitizeOneLine(f.path)}:${f.line}` : `${sanitizeOneLine(f.path)} [unanchored]`;
+        lines.push(`- [${f.priority}] [${st}] ${loc} - ${sanitizeOneLine(f.title)} (#${f.fingerprint.slice(0, 6)})`);
+        for (const wl of wrapPlain(f.why, width - 4)) lines.push(`    ${wl}`);
+        if (f.fix) {
+          for (const fl of wrapPlain(`Fix: ${f.fix}`, width - 4)) lines.push(`    ${fl}`);
+        }
+      }
+    }
+    lines.push('');
+  }
+
   if (includeOverview) {
     lines.push(s.bold('## Overview'));
     const effortText = review.effort ? `  |  Effort: ~${review.effort.minutes}m (${review.effort.level})` : '';
@@ -147,25 +166,6 @@ export function formatPlainReview(input: PlainRenderInput): string {
       );
       for (const item of uncovered) {
         lines.push(`- ${sanitizeOneLine(item.file)} ${item.hunk.header}`);
-      }
-    }
-    lines.push('');
-  }
-
-  if (includeFindings) {
-    lines.push(s.bold(`## Verified Findings (${review.findings.length})`));
-    if (review.findings.length === 0) {
-      lines.push(DAD_COPY.noFindings);
-    } else {
-      for (const f of review.findings) {
-        const st = localState.findingTriage[f.fingerprint] ?? 'open';
-        const loc =
-          f.line !== undefined ? `${sanitizeOneLine(f.path)}:${f.line}` : `${sanitizeOneLine(f.path)} [unanchored]`;
-        lines.push(`- [${f.priority}] [${st}] ${loc} - ${sanitizeOneLine(f.title)} (#${f.fingerprint.slice(0, 6)})`);
-        for (const wl of wrapPlain(f.why, width - 4)) lines.push(`    ${wl}`);
-        if (f.fix) {
-          for (const fl of wrapPlain(`Fix: ${f.fix}`, width - 4)) lines.push(`    ${fl}`);
-        }
       }
     }
     lines.push('');

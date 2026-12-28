@@ -27,11 +27,13 @@ import { createDashboardMemory, runDashboard } from './dashboard.ts';
 import { runDadMcpStdio } from './mcp.ts';
 import { parsePrRef, synthesizeUnifiedDiff, type ParsedPrRef } from './diff-parser.ts';
 import {
+  buildPreliminaryReview,
   HeuristicReviewEngine,
   HeuristicStoryEngine,
   LiveRecapEngine,
   LiveReviewEngine,
   LiveStoryEngine,
+  reconcileStoryVerdict,
   withDiskCache,
 } from './engines.ts';
 import { buildDemoFixture, createDemoEngines } from './fixture.ts';
@@ -96,7 +98,7 @@ Options:
   --ansi16                  Force ANSI-16 palette instead of 24-bit truecolor
   --ascii                   Use pure ASCII glasses + mustache dad mascot and borders
   --accent <name>           Warm dad accent: ${ACCENT_PALETTES.map((a) => a.id).join(', ')} (default: dadcore)
-  --tab <name>              Starting PR workbench view: overview, findings, recap (default: overview)
+  --tab <name>              Starting PR workbench view: findings, overview, recap (default: findings)
   --escalate-demo           Attach an open P1 blocker to the suppressed mechanical chapter in demo mode
   -h, --help                Show this help
 
@@ -107,12 +109,13 @@ Dashboard keys:
   e           Edit ~/.config/dad/config.json     D      Offline demo   t  Accent   ?  Help   q  Quit
 
 PR workbench keys:
-  1 / 2 / 3   Overview · Findings · Recap        [ / ]  Diff line cursor   V  Multi-line range
-  j / k       Move selection                     F      Toggle Chapters / All Files raw diff
-  v / Space   Toggle chapter reviewed locally    d/a/u  Triage finding locally (dismiss/addressed/open)
-  r / x       Reply / resolve GitHub thread      c      New line or range comment (Ctrl+G: $EDITOR)
-  p           Post verified finding (deduped)    W      Submit batched GitHub review
-  S           Sync live GitHub state now         !      Demo simulated live sync events   q/Q  Back/Quit
+  1 / 2 / 3   Findings · Overview · Recap        Space / A  Check finding / all in filter
+  c / y / Y   Copy fix prompt (checked/current)  d / a / u  Triage finding (dismiss/addressed/open)
+  j / k       Move selection                     f          Filter findings (all/open/handled)
+  [ / ] / V   Diff line cursor & range           F          Toggle Chapters / All Files raw diff
+  v / Space   Toggle chapter reviewed (Overview) r / x      Reply / resolve GitHub thread
+  C           New line/range comment ($EDITOR)   p          Post verified finding (deduped)
+  W           Submit batched GitHub review       S          Sync live GitHub state   q/Q  Back/Quit
 `;
 
 export interface CliRuntime {
@@ -195,7 +198,7 @@ function buildLiveEngines(options: {
         ...(options.fetch ? { fetch: options.fetch } : {}),
       },
     });
-    modelKey = `${host.backend}:${host.model ?? 'default'}:${options.quick ? 'quick' : 'full'}:${options.noTools ? 'notools' : 'tools'}:${options.impact}`;
+    modelKey = `${host.backend}:${host.model ?? 'default'}:${options.thinking ?? 'default'}:${options.quick ? 'quick' : 'full'}:${options.noTools ? 'notools' : 'tools'}:${options.impact}`;
     note = `${host.backend}${host.model ? ` (${host.model})` : ''}`;
   } catch (err) {
     if (options.backend !== 'auto') throw err;
@@ -264,8 +267,12 @@ async function runPlainOrJson(options: {
   readonly stdout: (chunk: string) => void;
 }): Promise<number> {
   const snapshot: PrSnapshot = await options.github.fetchSnapshot();
-  const review: ReviewResult = await options.reviewEngine.runReview(snapshot);
-  const story: StoryDocument = await options.storyEngine.generateStory(snapshot, review);
+  const preliminary = buildPreliminaryReview(snapshot);
+  const [review, rawStory]: readonly [ReviewResult, StoryDocument] = await Promise.all([
+    options.reviewEngine.runReview(snapshot),
+    options.storyEngine.generateStory(snapshot, preliminary),
+  ]);
+  const story: StoryDocument = reconcileStoryVerdict(rawStory, review);
 
   const coreResult: ReviewCoreResult = options.getCoreResult?.() ?? {
     version: 1,
@@ -415,7 +422,7 @@ export async function runCli(
         ansi16: { type: 'boolean', default: false },
         ascii: { type: 'boolean', default: false },
         accent: { type: 'string' },
-        tab: { type: 'string', default: 'overview' },
+        tab: { type: 'string', default: 'findings' },
         'escalate-demo': { type: 'boolean', default: false },
         help: { type: 'boolean', short: 'h', default: false },
       },
@@ -440,9 +447,9 @@ export async function runCli(
   }
   const accentId = rawAccent as AccentId;
 
-  const rawTab = String(parsed.values.tab ?? 'overview').toLowerCase();
+  const rawTab = String(parsed.values.tab ?? 'findings').toLowerCase();
   if (!VALID_TABS.has(rawTab)) {
-    runtime.stderr(`dad: unknown --tab "${rawTab}". Valid: overview, findings, recap\n`);
+    runtime.stderr(`dad: unknown --tab "${rawTab}". Valid: findings, overview, recap\n`);
     return 2;
   }
   const initialTab = rawTab as ActiveTab;
@@ -838,6 +845,7 @@ export async function runCli(
       ...(targetMeta?.title ? { targetTitle: targetMeta.title } : {}),
       backendNote: engines.note,
       preloadRecap: false,
+      progressiveReview: !parsed.values['no-ai'],
       pollIntervalMs: livePollMs,
     });
     const outcome = await session.done;

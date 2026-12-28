@@ -60,10 +60,16 @@ export interface RenderModel {
   /** Selected index in Findings list (filtered). */
   readonly findingCursor: number;
   readonly findingFilter: FindingFilter;
+  /** Finding fingerprints currently checked `[x]` for clipboard copy (`c` / `Y`). */
+  readonly checkedFindings?: ReadonlySet<string>;
   /** Vertical scroll offset inside active detail pane. */
   readonly detailScroll: number;
   /** Transient status toast (dedup warning, comment sent, local state change, etc.). */
   readonly statusMessage: string | null;
+  /** Active live background review progress notice while interactive workbench is open early. */
+  readonly backgroundReviewNote?: string | null;
+  /** Terminal error from a failed background review (distinct from a clean 0-finding diff). */
+  readonly backgroundReviewError?: string | null;
   /** Active live reply conflict banner (persisted until acknowledged or composer closed). */
   readonly conflictNotice: LiveConflictNotice | null;
   /** Whether simulated demo event hotkeys are active. */
@@ -600,45 +606,88 @@ function renderChapterDetailLines(model: RenderModel, width: number, uncovered: 
   return lines;
 }
 
-function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSummary: boolean): string[] {
-  const { cols, snapshot, review, story, localState, style: s } = model;
+function formatScoreStrip(
+  review: ReviewResult,
+  verdict: RenderModel['story']['verdict'],
+  s: StyleKit,
+  width: number,
+): readonly [labels: string, values: string] {
+  const filledGlyph = s.ascii ? '*' : '●';
+  const emptyGlyph = s.ascii ? '.' : '○';
+
+  let confVal: string;
+  if (review.sources.includes('failed')) {
+    confVal = s.pill('err', ' Score ! ');
+  } else if (review.sources.includes('pending')) {
+    confVal = `${s.pill('dim', ' Score … ')} ${s.dim(emptyGlyph.repeat(5))}`;
+  } else {
+    const tone: 'ok' | 'warn' | 'err' = review.score >= 4 ? 'ok' : review.score === 3 ? 'warn' : 'err';
+    const pipFn = tone === 'ok' ? s.ok : tone === 'warn' ? s.warn : s.err;
+    const pips = `${pipFn(filledGlyph.repeat(review.score))}${s.dim(emptyGlyph.repeat(5 - review.score))}`;
+    confVal = `${s.pill(tone, ` Score ${review.score}/5 `)} ${pips}`;
+  }
+
+  const impactTone: 'ok' | 'warn' | 'err' =
+    review.impact.band === 'high' ? 'err' : review.impact.band === 'medium' ? 'warn' : 'ok';
+  const impactPipFn = impactTone === 'ok' ? s.ok : impactTone === 'warn' ? s.warn : s.err;
+  const impactLevel = Math.max(0, Math.min(5, review.impact.level));
+  const impactPips = `${impactPipFn(filledGlyph.repeat(impactLevel))}${s.dim(emptyGlyph.repeat(5 - impactLevel))}`;
+  const impactVal = `${s.pill(impactTone, ` ${review.impact.band} ${review.impact.level}/5 `)} ${impactPips}`;
+
+  const verdictTone: 'ok' | 'warn' | 'err' = verdict === 'safe' ? 'ok' : verdict === 'caution' ? 'warn' : 'err';
+  const verdictVal = s.pill(verdictTone, ` ${verdict.toUpperCase()} `);
+
+  const colsSpec: { readonly label: string; readonly value: string; readonly w: number }[] = [
+    { label: 'CONFIDENCE', value: confVal, w: 20 },
+    { label: 'IMPACT', value: impactVal, w: 21 },
+    { label: 'VERDICT', value: verdictVal, w: 12 },
+  ];
+  if (review.effort && width >= 66) {
+    colsSpec.push({
+      label: 'EFFORT',
+      value: `${s.bold(`~${review.effort.minutes}m`)} ${s.dim(review.effort.level)}`,
+      w: 16,
+    });
+  }
+
+  const labels = colsSpec.map((c) => fitStyled(s.dim(c.label), c.w)).join('  ');
+  const values = colsSpec.map((c) => fitStyled(c.value, c.w)).join('  ');
+  return [labels, values];
+}
+
+function formatScoreRow(review: ReviewResult, verdict: RenderModel['story']['verdict'], s: StyleKit): string {
+  const filledGlyph = s.ascii ? '*' : '●';
+  const emptyGlyph = s.ascii ? '.' : '○';
+  let scoreStr: string;
+  if (review.sources.includes('failed')) {
+    scoreStr = s.pill('err', ' Score ! ');
+  } else if (review.sources.includes('pending')) {
+    scoreStr = `${s.dim(emptyGlyph.repeat(5))} ${s.pill('dim', ' Score … ')}`;
+  } else {
+    const tone: 'ok' | 'warn' | 'err' = review.score >= 4 ? 'ok' : review.score === 3 ? 'warn' : 'err';
+    const pipFn = tone === 'ok' ? s.ok : tone === 'warn' ? s.warn : s.err;
+    const pips = `${pipFn(filledGlyph.repeat(review.score))}${s.dim(emptyGlyph.repeat(5 - review.score))}`;
+    scoreStr = `${pips} ${s.pill(tone, ` Score ${review.score}/5 `)}`;
+  }
+
+  const verdictStr = s.verdict(verdict, verdict.toUpperCase());
+  const impactFn = review.impact.band === 'high' ? s.err : review.impact.band === 'medium' ? s.warn : s.ok;
+  const impactStr = impactFn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
+  const effortStr = review.effort ? `  ·  ${s.dim(`Effort ~${review.effort.minutes}m`)}` : '';
+  return `${scoreStr}  ·  ${verdictStr}  ·  ${impactStr}${effortStr}`;
+}
+
+function renderOverviewTab(model: RenderModel, bodyHeight: number): string[] {
+  const { cols, snapshot, story, style: s } = model;
   const wide = cols >= 100;
   const uncovered = computeUncoveredHunks(snapshot.files, story.chapters);
   const lines: string[] = [];
 
-  if (!headerHasSummary) {
-    const openCount = review.findings.filter(
-      (f) => (localState.findingTriage[f.fingerprint] ?? 'open') === 'open',
-    ).length;
-    const verdictStr = s.verdict(story.verdict, story.verdict.toUpperCase());
-    const scoreStr = s.bold(`Score ${review.score}/5`);
-    const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
-
-    if (wide) {
-      const tldrLines = wrapPlain(story.tldr, cols);
-      const checksLine = snapshot.checks
-        .map((c) => {
-          const icon = c.conclusion === 'success' ? s.ok('✓') : c.conclusion === 'failure' ? s.err('✗') : s.warn('…');
-          return `${icon} ${sanitizeOneLine(c.name)}`;
-        })
-        .join('  ');
-
-      lines.push(fitStyled(`${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${openCount} open findings`, cols));
-      lines.push(fitStyled(tldrLines[0] ?? '', cols));
-      lines.push(
-        fitStyled(
-          `${tldrLines[1] ? `${tldrLines[1]}  ` : ''}${s.dim(DAD_COPY.tagline)}${checksLine ? `  ·  ${checksLine}` : ''}`,
-          cols,
-        ),
-      );
-    } else {
-      lines.push(fitStyled(`${verdictStr} · ${scoreStr} · ${impactStr}`, cols));
-      for (const tl of wrapPlain(story.tldr, cols)) {
-        lines.push(fitStyled(tl, cols));
-      }
-    }
-    lines.push(rule(cols, s));
+  const tldrLines = wrapPlain(story.tldr, cols).slice(0, 2);
+  for (const tl of tldrLines) {
+    lines.push(fitStyled(tl, cols));
   }
+  if (tldrLines.length > 0) lines.push(rule(cols, s));
 
   const remaining = Math.max(4, bodyHeight - lines.length);
 
@@ -680,7 +729,7 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
 }
 
 function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
-  const { cols, review, snapshot, localState, findingFilter, findingCursor, style: s } = model;
+  const { cols, review, snapshot, localState, findingFilter, findingCursor, checkedFindings, style: s } = model;
   const wide = cols >= 100;
   const items = filteredFindings(review.findings, localState, findingFilter);
   const openMarkers = openFindingMarkers(model.threads);
@@ -689,10 +738,13 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
   const openTotal = review.findings.filter(
     (f) => (localState.findingTriage[f.fingerprint] ?? 'open') === 'open',
   ).length;
+  const checkedTotal = checkedFindings ? review.findings.filter((f) => checkedFindings.has(f.fingerprint)).length : 0;
   const unanchoredTotal = review.findings.filter((f) => f.line === undefined).length;
+  const copyHint =
+    checkedTotal > 0 ? `Space/A check · c copy (${checkedTotal}) · y copy 1` : 'Space/A check · c copy 1';
   lines.push(
     fitStyled(
-      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length}${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''})  ${s.dim('Local triage != GitHub comments')}`,
+      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length} · ${checkedTotal} checked${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''})  ${s.dim(copyHint)}`,
       cols,
     ),
   );
@@ -700,7 +752,27 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
 
   const remaining = Math.max(4, bodyHeight - lines.length);
   if (items.length === 0) {
-    lines.push(fitStyled(s.ok(`  ${DAD_COPY.noFindings}`), cols));
+    if (model.backgroundReviewError) {
+      lines.push(fitStyled(s.err(`  Review failed: ${sanitizeOneLine(model.backgroundReviewError)}`), cols));
+      lines.push(
+        fitStyled(
+          s.dim('  Findings could not be verified for this run · Press 2 for Overview or reopen to retry.'),
+          cols,
+        ),
+      );
+    } else if (model.backgroundReviewNote) {
+      lines.push(fitStyled(s.warn(`  ${sanitizeOneLine(model.backgroundReviewNote)}`), cols));
+      lines.push(
+        fitStyled(
+          s.dim(
+            '  Findings appear here automatically when verification finishes · Press 2 for Overview while waiting.',
+          ),
+          cols,
+        ),
+      );
+    } else {
+      lines.push(fitStyled(s.ok(`  ${DAD_COPY.noFindings}`), cols));
+    }
     return lines;
   }
 
@@ -712,12 +784,13 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
     items.forEach((f, idx) => {
       const isSel = idx === clampedCursor;
       const ptr = isSel ? (s.ascii ? '>' : '▸') : ' ';
+      const box = checkedFindings?.has(f.fingerprint) ? s.ok('[x]') : s.dim('[ ]');
       const status = localState.findingTriage[f.fingerprint] ?? 'open';
       const st = status === 'open' ? 'o' : status === 'addressed' ? '✓' : '×';
       const loc =
         f.line !== undefined ? `${sanitizeOneLine(f.path)}:${f.line}` : `${sanitizeOneLine(f.path)} [unanchored]`;
       const posted = openMarkers.has(f.fingerprint) ? ' [GH]' : '';
-      const row = `${ptr} [${f.priority}][${st}]${posted} ${sanitizeOneLine(f.title)}`;
+      const row = `${ptr} ${box} [${f.priority}][${st}]${posted} ${sanitizeOneLine(f.title)}`;
       out.push(isSel ? s.selectedRow(fitStyled(row, w)) : fitStyled(row, w));
       out.push(s.dim(fitStyled(`    ${loc} · ${f.lens} · #${f.fingerprint.slice(0, 6)}`, w)));
     });
@@ -923,7 +996,7 @@ function renderRecapTab(model: RenderModel, bodyHeight: number): string[] {
 const LOADING_SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const;
 const LOADING_ASCII_SPINNER = ['|', '/', '-', '\\'] as const;
 
-function renderModalLines(model: RenderModel, bodyHeight: number, headerHasSummary: boolean): string[] {
+function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
   const { mode, cols, snapshot, localState, style: s } = model;
   const lines: string[] = [];
   const boxW = Math.max(24, Math.min(cols - 2, 86));
@@ -1031,7 +1104,7 @@ function renderModalLines(model: RenderModel, bodyHeight: number, headerHasSumma
       s.ok(s.bold(mode.message)),
       '',
       sanitizeOneLine(mode.detail),
-      ...(!headerHasSummary ? [s.dim(DAD_COPY.tagline)] : []),
+      s.dim(DAD_COPY.tagline),
       '',
       s.dim('Press Enter or Esc to return to the PR.'),
     ];
@@ -1050,10 +1123,7 @@ function renderModalLines(model: RenderModel, bodyHeight: number, headerHasSumma
     ];
     pushBox('Demo Live GitHub Event Simulator', inner);
   } else if (mode.kind === 'loading') {
-    const loadingFrames = headerHasSummary
-      ? DAD_COPY.loadingFrames.filter((f) => !f.startsWith('Measure twice'))
-      : DAD_COPY.loadingFrames;
-    const msg = loadingFrames[mode.tick % loadingFrames.length]!;
+    const msg = DAD_COPY.loadingFrames[mode.tick % DAD_COPY.loadingFrames.length]!;
     const spinnerPool = s.ascii ? LOADING_ASCII_SPINNER : LOADING_SPINNER_FRAMES;
     const spin = spinnerPool[mode.tick % spinnerPool.length] ?? '*';
     const inner: string[] = ['', `${s.accentBold(spin)} ${s.bold(sanitizeOneLine(mode.label))}`, '', s.dim(msg)];
@@ -1061,20 +1131,22 @@ function renderModalLines(model: RenderModel, bodyHeight: number, headerHasSumma
   } else if (mode.kind === 'help') {
     const inner: string[] = [
       s.accentBold('Navigation'),
-      '  1/2/3       Switch tabs: Overview · Findings · Recap',
+      '  1/2/3       Switch tabs: Findings · Overview · Recap',
       '  j/k or ↑/↓  Move selection   J/K or PgUp/PgDn  Scroll detail pane',
       '  [ / ]       Step diff line cursor   V  Toggle multi-line range   F  Chapters / All Files',
       '  Enter       Expand/collapse suppressed mechanical chapter',
       '  t           Cycle warm dad accent palette',
       '',
-      s.accentBold('Local Reviewer State (saved by content hash, never sent to GitHub)'),
-      '  v / Space   Toggle chapter reviewed locally',
-      '  d / a / u   Triage finding: dismiss / addressed / reopen   f  Filter findings',
-      '  c -> Ctrl+D Stage local draft comment for batched review submission',
+      s.accentBold('Findings & Copy to Agent (clipboard)'),
+      '  Space / A   Toggle [x] selection on current finding / all in filter',
+      '  c           Copy fix prompt for all [x] checked findings (or current if none)',
+      '  y / Y       Copy current finding only / checked findings in current filter',
+      '  d / a / u   Triage finding locally: dismiss / addressed / reopen   f  Filter',
+      '  v / Space   Toggle chapter reviewed locally (on Overview tab)',
       '',
       s.accentBold('Published GitHub Actions (always require explicit confirmation)'),
       '  r           Reply to active GitHub inline thread   x  Resolve/unresolve thread (GraphQL)',
-      '  c           Post new line or multi-line range comment (Ctrl+G opens $EDITOR)',
+      '  C           Post new line or range comment (Ctrl+G: $EDITOR · Ctrl+D: stage draft)',
       '  p           Post verified finding inline (with marker deduplication)',
       '  W           Submit batched GitHub review (Approve / Request Changes / Comment)',
       '  S           Sync live GitHub state now   !  Demo simulated sync events',
@@ -1105,14 +1177,16 @@ export function renderFrame(model: RenderModel): string[] {
   ).length;
 
   const tab = (id: ActiveTab, label: string): string =>
-    model.activeTab === id ? s.accentBold(`[${label}]`) : s.dim(` ${label} `);
+    model.activeTab === id ? s.pill('accent', `[${label}]`) : s.dim(` ${label} `);
 
   const draftBadge =
-    localState.stagedDrafts.length > 0 ? ` · ${s.accentFg(`${localState.stagedDrafts.length} staged`)}` : '';
+    localState.stagedDrafts.length > 0 ? `  ·  ${s.accentFg(`${localState.stagedDrafts.length} staged`)}` : '';
+  const scoreRow = formatScoreRow(review, model.story.verdict, s);
+  const navRow = `${tab('findings', `1 Findings (${openFindingsCount})`)}  ${tab('overview', '2 Overview')}  ${tab('recap', '3 Recap')}`;
+  const statusMeta = `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`;
 
   const useHeroHeader = s.color && !s.ascii && cols >= 88 && rows >= 28;
   const useCompactPixelHeader = !useHeroHeader && s.color && !s.ascii && cols >= 80 && rows >= 20;
-  const usePixelHeader = useHeroHeader || useCompactPixelHeader;
   const headerLines: string[] = [];
 
   if (useHeroHeader) {
@@ -1125,30 +1199,18 @@ export function renderFrame(model: RenderModel): string[] {
       accent: s.accent,
       tick,
     });
-    const reviewedCount = model.story.chapters.filter((c) => localState.reviewedChapterKeys.includes(c.key)).length;
-    const rightW = Math.max(24, cols - 25);
-    const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
-    const scoreStr = s.bold(`Score ${review.score}/5`);
-    const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
-    const tldrLines = wrapPlain(model.story.tldr, rightW);
-    const checksInline = snapshot.checks
-      .map((c) => {
-        const icon = c.conclusion === 'success' ? s.ok('✓') : c.conclusion === 'failure' ? s.err('✗') : s.warn('…');
-        return `${icon} ${sanitizeOneLine(c.name)}`;
-      })
-      .join('  ');
-
+    const [scoreLabels, scoreValues] = formatScoreStrip(review, model.story.verdict, s, Math.max(24, cols - 25));
     const rightRows: readonly string[] = [
       `${s.accentBold('dad')}  ${s.bold(prRef)}  ${s.dim(`[${sha}]`)}`,
       s.bold(sanitizeOneLine(snapshot.pr.title)),
-      `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
-      `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
-      `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${reviewedCount}/${model.story.chapters.length} chapters reviewed`,
       '',
-      tldrLines[0] ?? '',
-      tldrLines[1] ?? '',
-      checksInline,
-      `${s.dim(`${DAD_COPY.tagline}  (${s.accent.name} · t accent${model.demoMode ? ' · ! demo events' : ''})`)}`,
+      scoreLabels,
+      scoreValues,
+      '',
+      navRow,
+      '',
+      statusMeta,
+      '',
     ];
     for (let i = 0; i < art.length; i++) {
       headerLines.push(fitStyled(` ${art[i]}  ${rightRows[i] ?? ''}`, cols));
@@ -1164,26 +1226,13 @@ export function renderFrame(model: RenderModel): string[] {
       accent: s.accent,
       tick,
     });
-    const reviewedCount = model.story.chapters.filter((c) => localState.reviewedChapterKeys.includes(c.key)).length;
-    const rightW = Math.max(24, cols - 19);
-    const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
-    const scoreStr = s.bold(`Score ${review.score}/5`);
-    const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
-    const tldrLines = wrapPlain(model.story.tldr, rightW);
-    const checksInline = snapshot.checks
-      .map((c) => {
-        const icon = c.conclusion === 'success' ? s.ok('✓') : c.conclusion === 'failure' ? s.err('✗') : s.warn('…');
-        return `${icon} ${sanitizeOneLine(c.name)}`;
-      })
-      .join('  ');
-
     const rightRows: readonly string[] = [
-      `${s.accentBold('dad')}  ${s.bold(prRef)}  ${sanitizeOneLine(snapshot.pr.title)}  ${s.dim(`[${sha}]`)}`,
-      `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
-      `${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}`,
-      `${verdictStr}  ·  ${scoreStr}  ·  ${impactStr}  ·  ${reviewedCount}/${model.story.chapters.length} chapters reviewed`,
-      tldrLines[0] ?? '',
-      `${checksInline}  ·  ${s.dim(`${DAD_COPY.tagline} (${s.accent.name} · t)`)}`,
+      `${s.accentBold('dad')}  ${s.bold(prRef)}  ${s.dim(`[${sha}]`)}`,
+      s.bold(sanitizeOneLine(snapshot.pr.title)),
+      scoreRow,
+      '',
+      navRow,
+      statusMeta,
     ];
     for (let i = 0; i < art.length; i++) {
       headerLines.push(fitStyled(` ${art[i]}  ${rightRows[i] ?? ''}`, cols));
@@ -1196,12 +1245,9 @@ export function renderFrame(model: RenderModel): string[] {
         cols,
       ),
     );
-    headerLines.push(
-      fitStyled(
-        `${tab('overview', '1 Overview')} ${tab('findings', `2 Findings (${openFindingsCount})`)} ${tab('recap', '3 Recap')}  ${checksBadge(snapshot.checks, s)}  ·  ${roundBadge(round, s)}  ·  ${syncBadge(syncStatus, s)}${draftBadge}`,
-        cols,
-      ),
-    );
+    headerLines.push(fitStyled(scoreRow, cols));
+    headerLines.push(fitStyled(`${navRow}  ·  ${statusMeta}`, cols));
+    headerLines.push(rule(cols, s));
   }
 
   const banners: string[] = [];
@@ -1234,16 +1280,38 @@ export function renderFrame(model: RenderModel): string[] {
       ),
     );
   }
+  // Avoid double-rendering background review status when the empty Findings tab already displays it.
+  const findingsShowsBgNote =
+    model.mode.kind === 'browsing' &&
+    model.activeTab === 'findings' &&
+    filteredFindings(review.findings, localState, model.findingFilter).length === 0;
+  if (model.backgroundReviewNote && !findingsShowsBgNote) {
+    banners.push(fitStyled(s.warn(sanitizeOneLine(model.backgroundReviewNote)), cols));
+  }
   if (model.statusMessage) {
     banners.push(fitStyled(s.info(sanitizeOneLine(model.statusMessage)), cols));
   }
 
   const quitHint = model.returnToDashboard ? 'q back · Q quit' : 'q quit';
+  const demoHint = model.demoMode ? ' · ! sim' : '';
+  const demoShort = model.demoMode ? ' · !' : '';
+  const checkedCount = model.checkedFindings
+    ? review.findings.filter((f) => model.checkedFindings!.has(f.fingerprint)).length
+    : 0;
+  const copyAllLabel = checkedCount > 0 ? `c copy (${checkedCount})` : 'c copy';
   const footerHints =
     model.mode.kind === 'browsing'
-      ? cols >= 100
-        ? `1/2/3 · j/k · [/] line · V range · F files · v rev · d/a/u · r/x/c/p/W GH · S sync${model.demoMode ? ' · ! sim' : ''} · ? · ${quitHint}`
-        : `1/2/3 · j/k · [/] · F · r/x/c/W · S${model.demoMode ? ' · !' : ''} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+      ? model.activeTab === 'findings'
+        ? cols >= 100
+          ? `1/2/3 · Space/A · ${copyAllLabel} · y 1 · f filter · d/a/u · p/C/W${demoHint} · ? · ${quitHint}`
+          : `1/2/3 · Space/A · ${copyAllLabel} · y 1 · d/a/u · p/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+        : model.activeTab === 'overview'
+          ? cols >= 100
+            ? `1/2/3 · [/] line · V range · F files · v rev · ${copyAllLabel} · r/x/C/W · S${demoHint} · ? · ${quitHint}`
+            : `1/2/3 · j/k · [/] · F · ${copyAllLabel} · r/x/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+          : cols >= 100
+            ? `1/2/3 · j/k · g refresh · ${copyAllLabel} · W review · S sync${demoHint} · ? · ${quitHint}`
+            : `1/2/3 · j/k · g · ${copyAllLabel} · W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
       : 'Esc back/cancel · q quit';
   const footer = fitStyled(s.dim(footerHints), cols);
 
@@ -1252,11 +1320,11 @@ export function renderFrame(model: RenderModel): string[] {
 
   const body =
     model.mode.kind !== 'browsing'
-      ? renderModalLines(model, bodyHeight, usePixelHeader)
-      : model.activeTab === 'overview'
-        ? renderOverviewTab(model, bodyHeight, usePixelHeader)
-        : model.activeTab === 'findings'
-          ? renderFindingsTab(model, bodyHeight)
+      ? renderModalLines(model, bodyHeight)
+      : model.activeTab === 'findings'
+        ? renderFindingsTab(model, bodyHeight)
+        : model.activeTab === 'overview'
+          ? renderOverviewTab(model, bodyHeight)
           : renderRecapTab(model, bodyHeight);
 
   const paddedBody = body.slice(0, bodyHeight);
