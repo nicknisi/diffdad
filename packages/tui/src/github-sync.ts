@@ -228,6 +228,7 @@ export class GhGitHubSyncAdapter implements GitHubSyncAdapter {
   #cachedPr: PrMetadata | null = null;
   #cachedDiffSha: string | null = null;
   #cachedRawDiff = '';
+  #nextOptimisticCommentId = -1;
   #cachedFiles: readonly DiffFile[] = [];
 
   constructor(options: GhGitHubSyncAdapterOptions) {
@@ -654,8 +655,8 @@ export class GhGitHubSyncAdapter implements GitHubSyncAdapter {
       submittedAt: now,
     };
     // Re-fetch comments on next sync; return optimistic entries immediately for UI consistency.
-    const comments: PrComment[] = input.comments.map((c, idx) => ({
-      id: -(idx + 1),
+    const comments: PrComment[] = input.comments.map((c) => ({
+      id: this.#nextOptimisticCommentId--,
       author: this.viewerLogin,
       body: c.body,
       createdAt: now,

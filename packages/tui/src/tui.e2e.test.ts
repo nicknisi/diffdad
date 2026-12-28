@@ -473,23 +473,64 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     assert.equal(github.postedComments[1]!.inReplyToId, undefined);
     assert.match(plainFrame(session.getLastFrame()), /@nicknisi: Also log the familyId when revoking\./);
 
-    // 3. Post verified P0 finding inline with marker, then verify deduplication prevents double-posting
-    harness.sendKey('1'); // Findings tab (P0 selected)
+    // 3. Batch-post all 3 checked logic findings in one COMMENT review (2 inline + 1 unanchored summary fallback),
+    //    then verify deduplication prevents double-posting both in batch and single-finding fallback mode.
+    harness.sendKey('1'); // Findings tab (3 open logic findings pre-checked: P0 inline, P1 inline, P2 unanchored)
     const p0 = bundle.review.findings[0]!;
-    harness.sendKey('p'); // confirm post finding
-    assert.equal(github.postedComments.length, 2);
+    const p1 = bundle.review.findings[1]!;
+    const unanchoredP2 = bundle.review.findings[3]!;
+    assert.match(plainFrame(session.getLastFrame()), /p post \(3\)/);
+    harness.sendKey('p'); // open batched confirm modal
+    assert.equal(session.getModel().mode.kind, 'confirmPostFindings');
+    assert.equal(github.submittedReviews.length, 0, 'batch finding post must wait for explicit confirmation');
+    assert.match(plainFrame(session.getLastFrame()), /Batched COMMENT review \(2 inline, 1 in summary\)/);
     harness.sendKey('y');
     await flush();
 
-    assert.equal(github.postedComments.length, 3);
-    assert.ok(github.postedComments[2]!.body.includes(inlineMarker(p0.fingerprint)));
+    assert.equal(github.submittedReviews.length, 1);
+    const findingReview = github.submittedReviews[0]!;
+    assert.equal(findingReview.event, 'COMMENT');
+    assert.equal(findingReview.commitId, DEMO_HEAD_SHA_V1);
+    assert.equal(findingReview.comments.length, 2, 'anchored in-hunk findings post inline');
+    assert.ok(findingReview.comments[0]!.body.includes(inlineMarker(p0.fingerprint)));
+    assert.ok(findingReview.comments[1]!.body.includes(inlineMarker(p1.fingerprint)));
+    assert.match(findingReview.body, /## Confidence Score: 2\/5/);
+    assert.ok(
+      findingReview.body.includes(unanchoredP2.title),
+      'unanchored finding is folded into the review summary body',
+    );
+    assert.match(plainFrame(session.getLastFrame()), /p post \(0\)/);
+    assert.match(plainFrame(session.getLastFrame()), /GITHUB: OPEN THREAD \(deduped\)/);
 
-    // Pressing `p` again on the already-open finding must NOT open confirm or double-post
+    // Pressing `p` again with all 3 already posted must NOT open confirm or double-post
     harness.sendKey('p');
     await flush();
-    assert.equal(github.postedComments.length, 3, 'marker dedup must prevent double-posting');
+    assert.equal(github.submittedReviews.length, 1, 'marker dedup must prevent double-posting');
     assert.equal(session.getModel().mode.kind, 'browsing');
+    assert.match(plainFrame(session.getLastFrame()), /Skipped posting: all 3 selected findings are already posted/);
+
+    // Clearing selection (`A` twice: check all 4 -> clear all) and pressing `p` on P0 hits single-finding dedup notice
+    harness.sendKey('A');
+    harness.sendKey('A');
+    assert.equal(session.getModel().checkedFindings?.size, 0);
+    harness.sendKey('p');
+    await flush();
+    assert.equal(github.submittedReviews.length, 1);
     assert.match(plainFrame(session.getLastFrame()), new RegExp(`Skipped posting:.*dad:${p0.fingerprint}`));
+
+    // With 0 checked, moving to the unposted P2 syntax note (src/oauth/pkce.ts:11) and pressing `p` posts just that 1 finding
+    harness.sendKey('j'); // P1 pkce.ts:13
+    harness.sendKey('j'); // P2 syntax pkce.ts:11
+    harness.sendKey('p');
+    assert.equal(session.getModel().mode.kind, 'confirmPostFindings');
+    assert.match(plainFrame(session.getLastFrame()), /Location: src\/oauth\/pkce\.ts:11 \(RIGHT\)/);
+    harness.sendKey('y');
+    await flush();
+    assert.equal(github.submittedReviews.length, 2);
+    assert.equal(github.submittedReviews[1]!.event, 'COMMENT');
+    assert.equal(github.submittedReviews[1]!.comments.length, 1);
+    assert.equal(github.submittedReviews[1]!.comments[0]!.path, 'src/oauth/pkce.ts');
+    assert.equal(github.submittedReviews[1]!.comments[0]!.line, 11);
 
     // 4. Stage a local draft comment (Ctrl+D -> zero GitHub writes!) and submit an APPROVE review
     harness.sendKey('2'); // Overview
@@ -497,22 +538,22 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     harness.sendText('Staged note for batch approval');
     harness.sendKey('\u0004'); // Ctrl+D -> local staged draft only
     await flush();
-    assert.equal(github.postedComments.length, 3, 'staging draft must not write to GitHub');
+    assert.equal(github.postedComments.length, 2, 'staging draft must not write to GitHub');
     assert.equal(session.getModel().localState.stagedDrafts.length, 1);
 
     harness.sendKey('W'); // Open Submit Review (defaults to APPROVE)
     harness.sendText('Looks solid once the minor note is in.');
     harness.sendKey('\r'); // Enter confirmation step
-    assert.equal(github.submittedReviews.length, 0, 'review must wait for explicit confirmation');
+    assert.equal(github.submittedReviews.length, 2, 'review must wait for explicit confirmation');
     harness.sendKey('y');
     await flush();
 
-    assert.equal(github.submittedReviews.length, 1);
-    assert.equal(github.submittedReviews[0]!.event, 'APPROVE');
-    assert.equal(github.submittedReviews[0]!.body, 'Looks solid once the minor note is in.');
-    assert.equal(github.submittedReviews[0]!.commitId, DEMO_HEAD_SHA_V1);
-    assert.equal(github.submittedReviews[0]!.comments.length, 1);
-    assert.equal(github.submittedReviews[0]!.comments[0]!.body, 'Staged note for batch approval');
+    assert.equal(github.submittedReviews.length, 3);
+    assert.equal(github.submittedReviews[2]!.event, 'APPROVE');
+    assert.equal(github.submittedReviews[2]!.body, 'Looks solid once the minor note is in.');
+    assert.equal(github.submittedReviews[2]!.commitId, DEMO_HEAD_SHA_V1);
+    assert.equal(github.submittedReviews[2]!.comments.length, 1);
+    assert.equal(github.submittedReviews[2]!.comments[0]!.body, 'Staged note for batch approval');
 
     // Dad's winking approval celebration updates the header DadMark without double-rendering art, kaomoji, or tagline
     const celebrationLines = session.getLastFrame();
@@ -558,12 +599,12 @@ describe('Proof 3: Outbound GitHub collaboration (confirmation gates, dedup mark
     harness.sendKey('y');
     await flush();
 
-    assert.equal(github.submittedReviews.length, 2);
-    assert.equal(github.submittedReviews[1]!.event, 'REQUEST_CHANGES');
-    assert.equal(github.submittedReviews[1]!.body, 'Needs atomic token rotation before merge.');
-    assert.equal(github.submittedReviews[1]!.comments.length, 1);
-    assert.equal(github.submittedReviews[1]!.comments[0]!.path, 'src/oauth/pkce.ts');
-    assert.equal(github.submittedReviews[1]!.comments[0]!.body, 'Please use timingSafeEqual here.');
+    assert.equal(github.submittedReviews.length, 4);
+    assert.equal(github.submittedReviews[3]!.event, 'REQUEST_CHANGES');
+    assert.equal(github.submittedReviews[3]!.body, 'Needs atomic token rotation before merge.');
+    assert.equal(github.submittedReviews[3]!.comments.length, 1);
+    assert.equal(github.submittedReviews[3]!.comments[0]!.path, 'src/oauth/pkce.ts');
+    assert.equal(github.submittedReviews[3]!.comments[0]!.body, 'Please use timingSafeEqual here.');
 
     session.close();
     await session.done;
@@ -821,5 +862,150 @@ describe('Proof 4: --plain, --no-color, and raw ANSI escape injection controls',
 
     session.close();
     await session.done;
+  });
+
+  it('supports Tab/Shift+Tab, g/G, Ctrl+D/U, ? toggle, o browser deep-link, list scrolling, and local-mode post guard', async () => {
+    const bundle = buildDemoFixture();
+    // Add extra findings so the left pane overflows on a compact height and must scroll to keep cursor visible.
+    const extraFindings = Array.from({ length: 8 }, (_, idx) => ({
+      priority: 'P2' as const,
+      type: 'logic' as const,
+      path: 'src/sessions/refresh.ts',
+      line: 26,
+      title: `Extra overflow finding #${idx + 1}`,
+      why: 'Long explanation to ensure detail pane also overflows vertically for scroll hint testing.',
+      fix: 'Apply targeted fix.',
+      lens: 'general',
+      fingerprint: `eeee0000000${idx}`,
+    }));
+    const manyReview = { ...bundle.review, findings: [...bundle.review.findings, ...extraFindings] };
+    const github = new FakeGitHubSyncAdapter(bundle.snapshot);
+    const engines = {
+      ...createDemoEngines(bundle),
+      reviewEngine: { runReview: async () => manyReview },
+    };
+    const openedUrls: string[] = [];
+    const harness = createFakeTuiIO({ cols: 112, rows: 24 });
+
+    const session = await startDadTui({
+      io: harness.io,
+      github,
+      ...engines,
+      openBrowser: (url) => openedUrls.push(url),
+    });
+
+    // Findings right pane shows scroll hint when Diff Context extends below viewport, and left pane shows overflow hint.
+    const initialFrame = plainFrame(session.getLastFrame());
+    assert.match(initialFrame, /more below/);
+    assert.match(initialFrame, /more line.*J\/K to scroll/);
+
+    // `G` jumps to the last finding and scrolls the left pane so the last finding is visible (with `more above` hint).
+    harness.sendKey('G');
+    const bottomFrame = plainFrame(session.getLastFrame());
+    assert.match(bottomFrame, /Extra overflow finding #8/);
+    assert.match(bottomFrame, /more above/);
+
+    // `g` jumps back to the first finding (P0).
+    harness.sendKey('g');
+    assert.equal(session.getModel().findingCursor, 0);
+
+    // `Ctrl+D` / `Ctrl+U` scroll detail pane down and back up.
+    harness.sendKey('\u0004');
+    assert.ok(session.getModel().detailScroll >= 5);
+    harness.sendKey('\u0015');
+    assert.equal(session.getModel().detailScroll, 0);
+
+    // `o` opens the highlighted finding's GitHub diff line URL in browser.
+    harness.sendKey('o');
+    assert.equal(openedUrls.length, 1);
+    assert.match(
+      openedUrls[0]!,
+      /^https:\/\/github\.com\/workos\/authkit-node\/pull\/412\/files#diff-[a-f0-9]{64}R26$/,
+    );
+
+    // `?` opens Help and pressing `?` again toggles Help closed.
+    harness.sendKey('?');
+    assert.equal(session.getModel().mode.kind, 'help');
+    harness.sendKey('?');
+    assert.equal(session.getModel().mode.kind, 'browsing');
+
+    // `Tab` / `Shift+Tab` cycle tabs: findings -> overview -> recap -> findings (and back).
+    harness.sendKey('\t');
+    assert.equal(session.getModel().activeTab, 'overview');
+    harness.sendKey('\t');
+    assert.equal(session.getModel().activeTab, 'recap');
+    harness.sendKey('\u001b[Z');
+    assert.equal(session.getModel().activeTab, 'overview');
+    harness.sendKey('\u001b[Z');
+    assert.equal(session.getModel().activeTab, 'findings');
+
+    // All Files detail header advertises uppercase `C comment` (not lowercase `c`).
+    harness.sendKey('2');
+    harness.sendKey('F');
+    assert.match(plainFrame(session.getLastFrame()), /C comment/);
+
+    session.close();
+    await session.done;
+
+    // Local branch mode blocks `p` immediately before opening any confirmation modal, and omits `p post` from hints.
+    const localSnap = { ...bundle.snapshot, source: 'local' as const, pr: { ...bundle.snapshot.pr, url: '' } };
+    const localGithub = new FakeGitHubSyncAdapter(localSnap);
+    const localHarness = createFakeTuiIO({ cols: 120, rows: 34 });
+    const localSession = await startDadTui({
+      io: localHarness.io,
+      github: localGithub,
+      ...createDemoEngines(bundle),
+      openBrowser: (url) => openedUrls.push(url),
+    });
+    assert.equal(plainFrame(localSession.getLastFrame()).includes('p post'), false);
+    localHarness.sendKey('p');
+    assert.equal(localSession.getModel().mode.kind, 'browsing');
+    assert.match(plainFrame(localSession.getLastFrame()), /Local git branch mode is read-only/);
+    localHarness.sendKey('o');
+    assert.equal(openedUrls.length, 1, 'o must not open empty URL in local mode');
+    localSession.close();
+    await localSession.done;
+
+    // Partial deduplication: when P0 already has an open GitHub marker thread, `p` skips P0 and posts only P1 inline + P2 in summary.
+    const p0 = bundle.review.findings[0]!;
+    const p1 = bundle.review.findings[1]!;
+    const partialSnap = {
+      ...bundle.snapshot,
+      comments: [
+        ...bundle.snapshot.comments,
+        {
+          id: 9001,
+          author: 'nicknisi',
+          body: `${inlineMarker(p0.fingerprint)}\nAlready posted P0`,
+          createdAt: '2026-12-24T12:00:00Z',
+          updatedAt: '2026-12-24T12:00:00Z',
+          path: p0.path,
+          line: p0.line,
+          side: 'RIGHT' as const,
+        },
+      ],
+    };
+    const partialGithub = new FakeGitHubSyncAdapter(partialSnap);
+    const partialHarness = createFakeTuiIO({ cols: 120, rows: 34 });
+    const partialSession = await startDadTui({
+      io: partialHarness.io,
+      github: partialGithub,
+      ...createDemoEngines(bundle),
+    });
+    assert.match(plainFrame(partialSession.getLastFrame()), /p post \(2\)/);
+    partialHarness.sendKey('p');
+    assert.equal(partialSession.getModel().mode.kind, 'confirmPostFindings');
+    assert.match(
+      plainFrame(partialSession.getLastFrame()),
+      /Batched COMMENT review \(1 inline, 1 in summary, 1 duplicate skipped\)/,
+    );
+    partialHarness.sendKey('y');
+    await flush();
+    assert.equal(partialGithub.submittedReviews.length, 1);
+    assert.equal(partialGithub.submittedReviews[0]!.comments.length, 1);
+    assert.ok(partialGithub.submittedReviews[0]!.comments[0]!.body.includes(inlineMarker(p1.fingerprint)));
+    assert.match(plainFrame(partialSession.getLastFrame()), /1 duplicate skipped/);
+    partialSession.close();
+    await partialSession.done;
   });
 });
