@@ -27,11 +27,13 @@ import { createDashboardMemory, runDashboard } from './dashboard.ts';
 import { runDadMcpStdio } from './mcp.ts';
 import { parsePrRef, synthesizeUnifiedDiff, type ParsedPrRef } from './diff-parser.ts';
 import {
+  buildPreliminaryReview,
   HeuristicReviewEngine,
   HeuristicStoryEngine,
   LiveRecapEngine,
   LiveReviewEngine,
   LiveStoryEngine,
+  reconcileStoryVerdict,
   withDiskCache,
 } from './engines.ts';
 import { buildDemoFixture, createDemoEngines } from './fixture.ts';
@@ -195,7 +197,7 @@ function buildLiveEngines(options: {
         ...(options.fetch ? { fetch: options.fetch } : {}),
       },
     });
-    modelKey = `${host.backend}:${host.model ?? 'default'}:${options.quick ? 'quick' : 'full'}:${options.noTools ? 'notools' : 'tools'}:${options.impact}`;
+    modelKey = `${host.backend}:${host.model ?? 'default'}:${options.thinking ?? 'default'}:${options.quick ? 'quick' : 'full'}:${options.noTools ? 'notools' : 'tools'}:${options.impact}`;
     note = `${host.backend}${host.model ? ` (${host.model})` : ''}`;
   } catch (err) {
     if (options.backend !== 'auto') throw err;
@@ -264,8 +266,12 @@ async function runPlainOrJson(options: {
   readonly stdout: (chunk: string) => void;
 }): Promise<number> {
   const snapshot: PrSnapshot = await options.github.fetchSnapshot();
-  const review: ReviewResult = await options.reviewEngine.runReview(snapshot);
-  const story: StoryDocument = await options.storyEngine.generateStory(snapshot, review);
+  const preliminary = buildPreliminaryReview(snapshot);
+  const [review, rawStory]: readonly [ReviewResult, StoryDocument] = await Promise.all([
+    options.reviewEngine.runReview(snapshot),
+    options.storyEngine.generateStory(snapshot, preliminary),
+  ]);
+  const story: StoryDocument = reconcileStoryVerdict(rawStory, review);
 
   const coreResult: ReviewCoreResult = options.getCoreResult?.() ?? {
     version: 1,
@@ -838,6 +844,7 @@ export async function runCli(
       ...(targetMeta?.title ? { targetTitle: targetMeta.title } : {}),
       backendNote: engines.note,
       preloadRecap: false,
+      progressiveReview: !parsed.values['no-ai'],
       pollIntervalMs: livePollMs,
     });
     const outcome = await session.done;

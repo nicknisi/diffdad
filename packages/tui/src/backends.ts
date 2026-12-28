@@ -35,6 +35,7 @@ export interface ModelReply {
 export interface ModelHost {
   readonly backend: Backend;
   readonly model?: string;
+  readonly thinking?: string;
   complete(request: ModelRequest): Promise<ModelReply>;
 }
 
@@ -153,6 +154,7 @@ export function createModelHost(
   return {
     backend,
     ...(defaultModel ? { model: defaultModel } : {}),
+    ...(options.thinking ? { thinking: options.thinking } : {}),
     async complete(req: ModelRequest): Promise<ModelReply> {
       const model = req.model ?? defaultModel;
       const thinking = req.thinking ?? options.thinking;

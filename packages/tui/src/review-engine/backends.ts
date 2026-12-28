@@ -12,11 +12,16 @@ export type BackendChoice = Backend | 'auto';
 export const BACKENDS: readonly Backend[] = ['pi', 'claude', 'codex', 'anthropic', 'openai'];
 export const DEFAULT_ANTHROPIC_MODEL = 'claude-sonnet-4-6';
 export const DEFAULT_OPENAI_MODEL = 'gpt-5.4';
+export const DEFAULT_PI_THINKING = 'medium';
+export const DEFAULT_MAX_TOOL_TURNS = 10;
 
 // shortcut: fixed limits, make them flags if a machine or a plan needs other numbers.
-const SESSION_MS = 30 * 60_000;
+export const SESSION_MS = 5 * 60_000;
 const API_REQUEST_MS = 5 * 60_000;
 const MAX_API_TURNS = 24;
+const RPC_SHUTDOWN_GRACE_MS = 5_000;
+const TOOL_BUDGET_STEER =
+  'Tool call budget reached. Do not call any more tools. Synthesize all confirmed findings from what you have already read and reply now with the complete final JSON only.';
 const MAX_READ_LINES = 400;
 const MAX_READ_BYTES = 32 * 1024;
 const MAX_REPO_FILE_BYTES = 4 * 1024 * 1024;
@@ -37,6 +42,10 @@ export interface BackendSession {
   thinking: string | undefined;
   backend?: BackendChoice;
   signal?: AbortSignal;
+  /** Maximum tool-calling turns before steering/forcing a final JSON reply. */
+  maxToolTurns?: number;
+  /** Per-subprocess wall-clock timeout override in ms (defaults to SESSION_MS). */
+  timeoutMs?: number;
 }
 
 export interface SpawnResult {
@@ -217,7 +226,7 @@ function spawnCli(
   args: readonly string[],
   cwd: string,
   stdinText: string,
-  options: { signal?: AbortSignal; env: NodeJS.ProcessEnv; spawn?: SpawnProcess },
+  options: { signal?: AbortSignal; env: NodeJS.ProcessEnv; spawn?: SpawnProcess; timeoutMs?: number },
 ): Promise<string> {
   if (options.spawn) {
     if (options.signal?.aborted) return Promise.reject(new Error('review cancelled'));
@@ -247,7 +256,7 @@ function spawnCli(
     // shortcut: macOS and Linux only for CLI subprocesses. On Windows npm installs CLIs as *.cmd, which spawn can't start without a shell.
     const child = spawn(command, [...args], {
       cwd,
-      timeout: SESSION_MS,
+      timeout: options.timeoutMs ?? SESSION_MS,
       env: sanitizedEnv(options.env),
       detached: useGroup,
     });
@@ -405,12 +414,10 @@ function addPiTurn(
   return { input, output, cacheRead, cacheWrite, turns: counts.turns + 1, toolCalls };
 }
 
-/** Build isolated `pi -p` arguments. Loads nothing from the repository or the user's pi setup. */
-export function piArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinking'>): string[] {
+function piCommonArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinking'>): string[] {
+  // Always pass --thinking so pi does not inherit user-level defaults like xhigh from ~/.pi/agent/settings.json.
+  const thinking = session.thinking?.trim() || DEFAULT_PI_THINKING;
   return [
-    '-p',
-    '--mode',
-    'json',
     '--no-session',
     '--no-extensions',
     '--no-skills',
@@ -426,8 +433,215 @@ export function piArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinki
     '--no-approve',
     ...(session.tools.length > 0 ? ['--tools', session.tools.join(',')] : ['--no-tools']),
     ...(session.model ? ['--model', session.model] : []),
-    ...(session.thinking ? ['--thinking', session.thinking] : []),
+    '--thinking',
+    thinking,
   ];
+}
+
+/** Build isolated `pi -p` arguments. Loads nothing from the repository or the user's pi setup. */
+export function piArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinking'>): string[] {
+  return ['-p', '--mode', 'json', ...piCommonArgs(session)];
+}
+
+/** Build isolated `pi --mode rpc` arguments for turn-budgeted tool sessions. */
+export function piRpcArgs(session: Pick<BackendSession, 'tools' | 'model' | 'thinking'>): string[] {
+  return ['--mode', 'rpc', ...piCommonArgs(session)];
+}
+
+function hasToolCall(content: unknown): boolean {
+  return Array.isArray(content) && content.some((part) => isRecord(part) && part['type'] === 'toolCall');
+}
+
+/**
+ * Run a tool-enabled `pi` session over JSONL RPC so we can enforce a hard turn budget
+ * gracefully via `steer` (delivering final tool results + wrap-up instruction) instead of
+ * letting a session wander for 30+ turns or killing it mid-thought.
+ */
+export function spawnPiRpc(
+  args: readonly string[],
+  cwd: string,
+  promptText: string,
+  options: {
+    readonly signal?: AbortSignal;
+    readonly env: NodeJS.ProcessEnv;
+    readonly maxToolTurns?: number;
+    readonly timeoutMs?: number;
+    readonly command?: string;
+  },
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error('review cancelled'));
+      return;
+    }
+    const maxToolTurns = Math.max(1, options.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS);
+    const timeoutMs = options.timeoutMs ?? SESSION_MS;
+    const useGroup = process.platform !== 'win32';
+    const command = options.command ?? 'pi';
+    const child = spawn(command, [...args], {
+      cwd,
+      env: sanitizedEnv(options.env),
+      detached: useGroup,
+    });
+
+    let stdoutLines = '';
+    let lineBuf = '';
+    let stderr = '';
+    let toolTurns = 0;
+    let steered = false;
+    let hardAborted = false;
+    let settled = false;
+    let timedOut = false;
+    let promptError: string | undefined;
+    let done = false;
+    let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const killTree = (): void => {
+      if (useGroup && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+          return;
+        } catch {
+          // Process group may already have exited; fall back to direct child kill.
+        }
+      }
+      child.kill('SIGKILL');
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      killTree();
+    }, timeoutMs);
+    timeoutTimer.unref?.();
+
+    const clearTimers = (): void => {
+      clearTimeout(timeoutTimer);
+      if (shutdownTimer !== undefined) {
+        clearTimeout(shutdownTimer);
+        shutdownTimer = undefined;
+      }
+    };
+
+    const finish = (err?: Error): void => {
+      if (done) return;
+      done = true;
+      clearTimers();
+      options.signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve(stdoutLines);
+    };
+
+    const onAbort = (): void => {
+      killTree();
+      finish(new Error('review cancelled'));
+    };
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const sendCommand = (record: Record<string, unknown>): void => {
+      if (done || child.stdin.destroyed || child.stdin.writableEnded) return;
+      child.stdin.write(`${JSON.stringify(record)}\n`);
+    };
+
+    const requestOrderlyShutdown = (): void => {
+      if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+        child.stdin.end();
+      }
+      if (shutdownTimer === undefined) {
+        shutdownTimer = setTimeout(() => {
+          killTree();
+        }, RPC_SHUTDOWN_GRACE_MS);
+        shutdownTimer.unref?.();
+      }
+    };
+
+    const handleLine = (rawLine: string): void => {
+      const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+      if (!line) return;
+      stdoutLines += `${line}\n`;
+      if (!line.startsWith('{')) return;
+      let event: PiEvent & { command?: string; success?: boolean; error?: string };
+      try {
+        event = JSON.parse(line) as PiEvent & { command?: string; success?: boolean; error?: string };
+      } catch {
+        return;
+      }
+      if (event.type === 'response' && event.command === 'prompt' && event.success === false) {
+        promptError = event.error ?? 'pi rejected prompt';
+        requestOrderlyShutdown();
+        return;
+      }
+      if (event.type === 'message_end' && event.message?.role === 'assistant') {
+        if (hasToolCall(event.message.content)) {
+          toolTurns += 1;
+          if (toolTurns === maxToolTurns && !steered) {
+            steered = true;
+            sendCommand({ type: 'steer', message: TOOL_BUDGET_STEER });
+          } else if (toolTurns > maxToolTurns + 1 && !hardAborted) {
+            hardAborted = true;
+            sendCommand({ type: 'abort' });
+          }
+        }
+        return;
+      }
+      if (event.type === 'agent_settled') {
+        settled = true;
+        requestOrderlyShutdown();
+      }
+    };
+
+    // Split strictly on LF; never use readline, which splits on U+2028/U+2029 inside JSON strings.
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      lineBuf += chunk;
+      let nl: number;
+      while ((nl = lineBuf.indexOf('\n')) !== -1) {
+        const line = lineBuf.slice(0, nl);
+        lineBuf = lineBuf.slice(nl + 1);
+        handleLine(line);
+      }
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') {
+        finish(new Error(missingCliHint('pi')));
+        return;
+      }
+      finish(new Error(`could not start pi: ${error.message}`));
+    });
+
+    child.on('close', (code, signal) => {
+      if (lineBuf) {
+        handleLine(lineBuf);
+        lineBuf = '';
+      }
+      if (options.signal?.aborted) {
+        finish(new Error('review cancelled'));
+        return;
+      }
+      if (timedOut) {
+        finish(new Error(`pi timed out after ${Math.round(timeoutMs / 1000)}s`));
+        return;
+      }
+      if (promptError !== undefined) {
+        finish(new Error(promptError));
+        return;
+      }
+      if (settled && (code === 0 || signal === 'SIGKILL')) {
+        finish();
+        return;
+      }
+      if (code !== 0) {
+        finish(
+          new Error(`pi ${signal ? `was stopped by ${signal}` : `exited with ${code}`}: ${stderr.trim().slice(-400)}`),
+        );
+        return;
+      }
+      finish();
+    });
+
+    child.stdin.on('error', () => {});
+    sendCommand({ id: 'prompt-1', type: 'prompt', message: promptText });
+  });
 }
 
 /** The last assistant text of a `pi --mode json` run, and what the whole run used. */
@@ -1067,9 +1281,10 @@ export async function anthropicSession(session: BackendSession, runtime: Backend
 
   const messages: { role: 'user' | 'assistant'; content: unknown }[] = [{ role: 'user', content: session.prompt }];
   let totalTokens: number | undefined = 0;
+  const maxTurns = session.maxToolTurns !== undefined ? Math.max(2, session.maxToolTurns + 1) : MAX_API_TURNS;
 
-  for (let turn = 0; turn < MAX_API_TURNS; turn++) {
-    const finalTurn = turn === MAX_API_TURNS - 1;
+  for (let turn = 0; turn < maxTurns; turn++) {
+    const finalTurn = turn === maxTurns - 1;
     const body: Record<string, unknown> = {
       model,
       max_tokens: maxTokens,
@@ -1111,7 +1326,7 @@ export async function anthropicSession(session: BackendSession, runtime: Backend
           content: await dispatchRepoTool(session, call.name!, isRecord(call.input) ? call.input : {}),
         })),
       );
-      if (turn === MAX_API_TURNS - 2) {
+      if (turn === maxTurns - 2) {
         messages.push({
           role: 'user',
           content: [...results, { type: 'text', text: 'Tool call limit reached. Reply now with the final JSON only.' }],
@@ -1200,9 +1415,10 @@ export async function openaiSession(session: BackendSession, runtime: BackendRun
     { role: 'user', content: session.prompt },
   ];
   let totalTokens: number | undefined = 0;
+  const maxTurns = session.maxToolTurns !== undefined ? Math.max(2, session.maxToolTurns + 1) : MAX_API_TURNS;
 
-  for (let turn = 0; turn < MAX_API_TURNS; turn++) {
-    const finalTurn = turn === MAX_API_TURNS - 1;
+  for (let turn = 0; turn < maxTurns; turn++) {
+    const finalTurn = turn === maxTurns - 1;
     const body: Record<string, unknown> = {
       model,
       messages,
@@ -1269,7 +1485,7 @@ export async function openaiSession(session: BackendSession, runtime: BackendRun
         }),
       );
       messages.push(...results);
-      if (turn === MAX_API_TURNS - 2) {
+      if (turn === maxTurns - 2) {
         messages.push({ role: 'user', content: 'Tool call limit reached. Reply now with the final JSON only.' });
       }
       continue;
@@ -1297,6 +1513,7 @@ export async function runBackendSession(session: BackendSession, runtime: Backen
       env,
       ...(session.signal ? { signal: session.signal } : {}),
       ...(runtime.spawn ? { spawn: runtime.spawn } : {}),
+      ...(session.timeoutMs !== undefined ? { timeoutMs: session.timeoutMs } : {}),
     });
     return claudeReply(stdout);
   }
@@ -1305,13 +1522,24 @@ export async function runBackendSession(session: BackendSession, runtime: Backen
       env,
       ...(session.signal ? { signal: session.signal } : {}),
       ...(runtime.spawn ? { spawn: runtime.spawn } : {}),
+      ...(session.timeoutMs !== undefined ? { timeoutMs: session.timeoutMs } : {}),
     });
     return codexReply(stdout);
+  }
+  if (!runtime.spawn && session.tools.length > 0) {
+    const stdout = await spawnPiRpc(piRpcArgs(session), session.cwd, session.prompt, {
+      env,
+      ...(session.signal ? { signal: session.signal } : {}),
+      ...(session.maxToolTurns !== undefined ? { maxToolTurns: session.maxToolTurns } : {}),
+      ...(session.timeoutMs !== undefined ? { timeoutMs: session.timeoutMs } : {}),
+    });
+    return piReply(stdout);
   }
   const stdout = await spawnCli('pi', piArgs(session), session.cwd, session.prompt, {
     env,
     ...(session.signal ? { signal: session.signal } : {}),
     ...(runtime.spawn ? { spawn: runtime.spawn } : {}),
+    ...(session.timeoutMs !== undefined ? { timeoutMs: session.timeoutMs } : {}),
   });
   return piReply(stdout);
 }

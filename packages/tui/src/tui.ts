@@ -13,6 +13,7 @@ import type {
 } from './adapters.ts';
 import { EMPTY_LOCAL_STATE, FakeGitHubSyncAdapter, MemoryStateStore } from './adapters.ts';
 import { createStyleKit, DAD_COPY, nextAccentId } from './brand.ts';
+import { buildPreliminaryReview, reconcileStoryVerdict } from './engines.ts';
 import {
   buildDemoChecksWithFailure,
   buildDemoFilesV2,
@@ -114,6 +115,8 @@ export interface RunDadTuiOptions {
   readonly backendNote?: string;
   /** Preload Recap instead of waiting for tab entry (default false: generated on demand). */
   readonly preloadRecap?: boolean;
+  /** Open the interactive workbench as soon as Story is ready while Review finishes live in the background. */
+  readonly progressiveReview?: boolean;
   /** Optional periodic polling interval in ms (disabled when 0 or omitted). */
   readonly pollIntervalMs?: number;
   /** Optional hook receiving every rendered frame (lines) for deterministic test inspection. */
@@ -167,7 +170,74 @@ export interface DadTuiSession {
   readonly getModel: () => RenderModel;
   readonly getLastFrame: () => readonly string[];
   readonly syncNow: () => Promise<void>;
+  /** Resolves once the verified review engine completes (already resolved when progressiveReview is false). */
+  readonly waitForReview: () => Promise<ReviewResult>;
   readonly close: () => void;
+}
+
+/**
+ * Apply one `ProgressEvent` to the stage timeline without masking per-stage wall time:
+ * when a new `start` arrives for an active stage with a different label, close the prior
+ * sub-phase (`endedAt: at`) and append a fresh entry with `startedAt: at`.
+ */
+export function applyProgressEvent(
+  stages: readonly LoadingStageEntry[],
+  event: ProgressEvent,
+  at: number,
+): LoadingStageEntry[] {
+  const existingIdx = stages.findIndex((s) => s.stage === event.stage && s.state === 'start');
+  if (existingIdx >= 0) {
+    const prev = stages[existingIdx]!;
+    if (event.state === 'start' && prev.label !== event.label) {
+      return [
+        ...stages.slice(0, existingIdx),
+        { ...prev, state: 'done', endedAt: at },
+        ...stages.slice(existingIdx + 1),
+        { stage: event.stage, label: event.label, state: 'start', startedAt: at },
+      ];
+    }
+    return [
+      ...stages.slice(0, existingIdx),
+      {
+        stage: event.stage,
+        label: event.label,
+        state: event.state,
+        startedAt: prev.startedAt,
+        ...(event.state !== 'start' ? { endedAt: at } : {}),
+      },
+      ...stages.slice(existingIdx + 1),
+    ];
+  }
+  return [
+    ...stages,
+    {
+      stage: event.stage,
+      label: event.label,
+      state: event.state,
+      startedAt: at,
+      ...(event.state !== 'start' ? { endedAt: at } : {}),
+    },
+  ];
+}
+
+function formatStageDuration(ms: number): string {
+  const safe = Math.max(0, ms);
+  if (safe < 60_000) return `${(safe / 1000).toFixed(1)}s`;
+  const secs = Math.floor(safe / 1000);
+  return `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`;
+}
+
+function formatBackgroundReviewNote(stages: readonly LoadingStageEntry[], nowMs: number): string {
+  const active = stages.filter((s) => s.state === 'start' && s.stage !== 'story' && s.stage !== 'github');
+  if (active.length > 0) {
+    const summary = active
+      .slice(-3)
+      .map((s) => `${s.label} (${formatStageDuration(nowMs - s.startedAt)})`)
+      .join(' · ');
+    return `Reviewing in background: ${summary}`;
+  }
+  const latest = [...stages].reverse().find((s) => s.stage !== 'story' && s.stage !== 'github');
+  return latest ? `Reviewing in background: ${latest.label}` : 'Reviewing in background…';
 }
 
 /**
@@ -190,6 +260,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     targetTitle: initialTargetTitle,
     backendNote,
     preloadRecap = false,
+    progressiveReview = false,
     pollIntervalMs = 0,
     onFrame,
     onLoadingFrame,
@@ -216,6 +287,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let loadError: string | undefined;
   let lastLoadingFrame: readonly string[] = [];
   let loadCancelled = false;
+  let loadAbort = new AbortController();
   let cancelExitReason: 'back' | 'quit' = returnToDashboard ? 'back' : 'quit';
   let loadTimer: ReturnType<typeof globalThis.setInterval> | undefined;
   let resolveCancel!: () => void;
@@ -263,41 +335,23 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
   };
 
+  let inLoadingScreen = true;
+  let onBackgroundProgress: ((event: ProgressEvent) => void) | null = null;
+
   const pushProgress = (event: ProgressEvent): void => {
     if (loadCancelled) return;
-    const at = now();
-    const existingIdx = loadStages.findIndex((s) => s.stage === event.stage && s.state === 'start');
-    if (existingIdx >= 0) {
-      const prev = loadStages[existingIdx]!;
-      loadStages = [
-        ...loadStages.slice(0, existingIdx),
-        {
-          stage: event.stage,
-          label: event.label,
-          state: event.state,
-          startedAt: prev.startedAt,
-          ...(event.state !== 'start' ? { endedAt: at } : {}),
-        },
-        ...loadStages.slice(existingIdx + 1),
-      ];
+    loadStages = applyProgressEvent(loadStages, event, now());
+    if (inLoadingScreen) {
+      renderLoading();
     } else {
-      loadStages = [
-        ...loadStages,
-        {
-          stage: event.stage,
-          label: event.label,
-          state: event.state,
-          startedAt: at,
-          ...(event.state !== 'start' ? { endedAt: at } : {}),
-        },
-      ];
+      onBackgroundProgress?.(event);
     }
-    renderLoading();
   };
 
   const triggerCancel = (reason: 'back' | 'quit'): void => {
     if (loadCancelled) return;
     loadCancelled = true;
+    loadAbort.abort();
     cancelExitReason = reason;
     stopLoadTimer();
     resolveCancel();
@@ -357,8 +411,11 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let story!: StoryDocument;
   let recap: RecapDocument | null = null;
   let traces: readonly TraceSessionSummary[] = [];
+  let pendingReviewPromise: Promise<ReviewResult> | null = null;
+  let reviewSettled = false;
 
   const cleanupLoading = (exitAltScreen: boolean): void => {
+    inLoadingScreen = false;
     stopLoadTimer();
     unsubLoadKey();
     unsubLoadResize?.();
@@ -368,10 +425,13 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   };
 
   while (!loadCancelled) {
+    loadAbort = new AbortController();
     loadStartedAt = now();
     loadTick = 0;
     loadStages = [];
     loadError = undefined;
+    pendingReviewPromise = null;
+    reviewSettled = false;
     if (useAltScreen) io.write(OSC_PROGRESS_INDETERMINATE);
     startLoadTimer();
     pushProgress({
@@ -397,28 +457,55 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       if (loadCancelled || !loadedLocal) break;
       localState = loadedLocal;
 
-      pushProgress({ stage: 'review', label: 'running verified review engine', state: 'start' });
-      const rev = await raceCancel(reviewEngine.runReview(snapshot, pushProgress));
-      if (loadCancelled || !rev) break;
-      review = rev;
-      if (loadStages.some((st) => st.stage === 'review' && st.state === 'start')) {
-        pushProgress({
-          stage: 'review',
-          label: `review complete · score ${review.score}/5 (${review.findings.length} finding${review.findings.length === 1 ? '' : 's'})`,
-          state: 'done',
+      // Overlap review and story generation so story never sits serially behind the full multi-lens review.
+      const preliminary = buildPreliminaryReview(snapshot);
+      let settledReview: ReviewResult | undefined;
+      const reviewPromise = reviewEngine.runReview(snapshot, pushProgress, loadAbort.signal).then((rev) => {
+        settledReview = rev;
+        reviewSettled = true;
+        if (loadStages.some((st) => st.stage === 'review' && st.state === 'start')) {
+          pushProgress({
+            stage: 'review',
+            label: `review complete · score ${rev.score}/5 (${rev.findings.length} finding${rev.findings.length === 1 ? '' : 's'})`,
+            state: 'done',
+          });
+        }
+        return rev;
+      });
+      const storyPromise = storyEngine
+        .generateStory(snapshot, preliminary, pushProgress, loadAbort.signal)
+        .then((st) => {
+          if (loadStages.some((entry) => entry.stage === 'story' && entry.state === 'start')) {
+            pushProgress({
+              stage: 'story',
+              label: `organized ${st.chapters.length} chapter${st.chapters.length === 1 ? '' : 's'}`,
+              state: 'done',
+            });
+          }
+          return st;
         });
-      }
 
-      pushProgress({ stage: 'story', label: 'writing PR overview and narrative chapters', state: 'start' });
-      const st = await raceCancel(storyEngine.generateStory(snapshot, review, pushProgress));
-      if (loadCancelled || !st) break;
-      story = st;
-      if (loadStages.some((entry) => entry.stage === 'story' && entry.state === 'start')) {
-        pushProgress({
-          stage: 'story',
-          label: `organized ${story.chapters.length} chapter${story.chapters.length === 1 ? '' : 's'}`,
-          state: 'done',
-        });
+      if (progressiveReview) {
+        // Prevent unhandled rejection if background review fails while awaiting story.
+        reviewPromise.catch(() => {});
+        const st = await raceCancel(storyPromise);
+        if (loadCancelled || !st) break;
+        if (settledReview) {
+          review = settledReview;
+          story = reconcileStoryVerdict(st, settledReview);
+          pendingReviewPromise = null;
+        } else {
+          review = preliminary;
+          story = st;
+          pendingReviewPromise = reviewPromise;
+        }
+      } else {
+        const both = await raceCancel(Promise.all([reviewPromise, storyPromise]));
+        if (loadCancelled || !both) break;
+        const [rev, st] = both;
+        review = rev;
+        story = reconcileStoryVerdict(st, rev);
+        pendingReviewPromise = null;
       }
 
       if (preloadRecap) {
@@ -539,6 +626,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       }),
       getLastFrame: () => lastLoadingFrame,
       syncNow: async () => {},
+      waitForReview: async () => emptyReview,
       close: () => {},
     };
   }
@@ -584,6 +672,8 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let findingFilter: FindingFilter = 'all';
   let detailScroll = 0;
   let statusMessage: string | null = null;
+  let backgroundReviewNote: string | null =
+    pendingReviewPromise && !reviewSettled ? formatBackgroundReviewNote(loadStages, now()) : null;
   let conflictNotice: LiveConflictNotice | null = null;
   let syncStatus: SyncStatus = {
     state: 'synced',
@@ -625,6 +715,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       findingFilter,
       detailScroll,
       statusMessage,
+      backgroundReviewNote,
       conflictNotice,
       demoMode,
       returnToDashboard,
@@ -884,10 +975,21 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
   let unsubResize: (() => void) | undefined;
   let unsubSync: (() => void) | undefined;
   let pollTimer: ReturnType<typeof globalThis.setInterval> | undefined;
+  let bgReviewTimer: ReturnType<typeof globalThis.setInterval> | undefined;
+
+  const stopBgReviewTimer = (): void => {
+    if (bgReviewTimer !== undefined) {
+      unschedule(bgReviewTimer);
+      bgReviewTimer = undefined;
+    }
+  };
 
   const cleanupAndResolve = (): void => {
     if (finished) return;
     finished = true;
+    loadAbort.abort();
+    onBackgroundProgress = null;
+    stopBgReviewTimer();
     unsubKey?.();
     unsubResize?.();
     unsubSync?.();
@@ -1652,6 +1754,50 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }, pollIntervalMs);
   }
 
+  const reviewDonePromise: Promise<ReviewResult> = pendingReviewPromise
+    ? pendingReviewPromise.then(
+        (finalReview) => {
+          stopBgReviewTimer();
+          onBackgroundProgress = null;
+          if (!finished) {
+            review = finalReview;
+            story = reconcileStoryVerdict(story, finalReview);
+            backgroundReviewNote = null;
+            statusMessage = `Verified review ready · score ${finalReview.score}/5 (${finalReview.findings.length} finding${finalReview.findings.length === 1 ? '' : 's'})`;
+            clampCursors();
+            render();
+          }
+          return finalReview;
+        },
+        (err) => {
+          stopBgReviewTimer();
+          onBackgroundProgress = null;
+          if (!finished && !loadAbort.signal.aborted) {
+            backgroundReviewNote = null;
+            applySyncError(`Review failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          return review;
+        },
+      )
+    : Promise.resolve(review);
+
+  if (pendingReviewPromise && !reviewSettled) {
+    onBackgroundProgress = () => {
+      if (finished || reviewSettled) return;
+      backgroundReviewNote = formatBackgroundReviewNote(loadStages, now());
+      render();
+    };
+    bgReviewTimer = schedule(() => {
+      if (finished || reviewSettled) {
+        stopBgReviewTimer();
+        return;
+      }
+      backgroundReviewNote = formatBackgroundReviewNote(loadStages, now());
+      render();
+    }, 1000);
+    (bgReviewTimer as unknown as { unref?: () => void })?.unref?.();
+  }
+
   render();
 
   return {
@@ -1659,6 +1805,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     getModel: buildModel,
     getLastFrame: () => lastFrame,
     syncNow,
+    waitForReview: () => reviewDonePromise,
     close: () => dispatch({ type: 'quit' }),
   };
 }

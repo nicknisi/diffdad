@@ -64,6 +64,8 @@ export interface RenderModel {
   readonly detailScroll: number;
   /** Transient status toast (dedup warning, comment sent, local state change, etc.). */
   readonly statusMessage: string | null;
+  /** Active live background review progress notice while interactive workbench is open early. */
+  readonly backgroundReviewNote?: string | null;
   /** Active live reply conflict banner (persisted until acknowledged or composer closed). */
   readonly conflictNotice: LiveConflictNotice | null;
   /** Whether simulated demo event hotkeys are active. */
@@ -611,7 +613,7 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number, headerHasSumm
       (f) => (localState.findingTriage[f.fingerprint] ?? 'open') === 'open',
     ).length;
     const verdictStr = s.verdict(story.verdict, story.verdict.toUpperCase());
-    const scoreStr = s.bold(`Score ${review.score}/5`);
+    const scoreStr = review.sources.includes('pending') ? s.dim('Score …') : s.bold(`Score ${review.score}/5`);
     const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
 
     if (wide) {
@@ -700,7 +702,11 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
 
   const remaining = Math.max(4, bodyHeight - lines.length);
   if (items.length === 0) {
-    lines.push(fitStyled(s.ok(`  ${DAD_COPY.noFindings}`), cols));
+    if (model.backgroundReviewNote) {
+      lines.push(fitStyled(s.warn(`  ${sanitizeOneLine(model.backgroundReviewNote)}`), cols));
+    } else {
+      lines.push(fitStyled(s.ok(`  ${DAD_COPY.noFindings}`), cols));
+    }
     return lines;
   }
 
@@ -1128,7 +1134,7 @@ export function renderFrame(model: RenderModel): string[] {
     const reviewedCount = model.story.chapters.filter((c) => localState.reviewedChapterKeys.includes(c.key)).length;
     const rightW = Math.max(24, cols - 25);
     const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
-    const scoreStr = s.bold(`Score ${review.score}/5`);
+    const scoreStr = review.sources.includes('pending') ? s.dim('Score …') : s.bold(`Score ${review.score}/5`);
     const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
     const tldrLines = wrapPlain(model.story.tldr, rightW);
     const checksInline = snapshot.checks
@@ -1167,7 +1173,7 @@ export function renderFrame(model: RenderModel): string[] {
     const reviewedCount = model.story.chapters.filter((c) => localState.reviewedChapterKeys.includes(c.key)).length;
     const rightW = Math.max(24, cols - 19);
     const verdictStr = s.verdict(model.story.verdict, model.story.verdict.toUpperCase());
-    const scoreStr = s.bold(`Score ${review.score}/5`);
+    const scoreStr = review.sources.includes('pending') ? s.dim('Score …') : s.bold(`Score ${review.score}/5`);
     const impactStr = s.warn(`Impact ${review.impact.band} (${review.impact.level}/5)`);
     const tldrLines = wrapPlain(model.story.tldr, rightW);
     const checksInline = snapshot.checks
@@ -1233,6 +1239,9 @@ export function renderFrame(model: RenderModel): string[] {
         cols,
       ),
     );
+  }
+  if (model.backgroundReviewNote) {
+    banners.push(fitStyled(s.warn(sanitizeOneLine(model.backgroundReviewNote)), cols));
   }
   if (model.statusMessage) {
     banners.push(fitStyled(s.info(sanitizeOneLine(model.statusMessage)), cols));
