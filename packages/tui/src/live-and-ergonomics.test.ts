@@ -745,20 +745,21 @@ describe('A3: TUI diff line cursor, multi-line range comment, $EDITOR handoff, G
       openEditor: async (initial) => `${initial} [edited in $EDITOR]`.trim(),
     });
 
-    // 1. Toggle All Files view (`F`) and back to Chapters (`F`).
+    // 1. Switch to Overview (`2`), toggle All Files view (`F`), and back to Chapters (`F`).
+    harness.sendKey('2');
     harness.sendKey('F');
     assert.match(stripAnsi(session.getLastFrame().join('\n')), /All Files \(/);
     harness.sendKey('F');
     assert.match(stripAnsi(session.getLastFrame().join('\n')), /Chapters \(/);
 
-    // 2. Step line cursor (`]`, `]`), start visual range (`V`), extend (`]`, `]`), open comment (`c`),
+    // 2. Step line cursor (`]`, `]`), start visual range (`V`), extend (`]`, `]`), open comment (`C`),
     //    hand off to $EDITOR (`Ctrl+G`), confirm (`Enter` -> `y`).
     harness.sendKey(']');
     harness.sendKey(']');
     harness.sendKey('V');
     harness.sendKey(']');
     harness.sendKey(']');
-    harness.sendKey('c');
+    harness.sendKey('C');
     harness.sendKey('\u0007'); // Ctrl+G -> $EDITOR via io.suspend()
     await new Promise((r) => setTimeout(r, 15));
     assert.equal(harness.suspendCount, 1);

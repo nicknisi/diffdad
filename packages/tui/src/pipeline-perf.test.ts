@@ -368,20 +368,23 @@ rl.on('line', (line) => {
       },
     });
 
-    // Interactive workbench is already painted before reviewGate releases!
+    // Interactive workbench is already painted on Findings (Tab 1) before reviewGate releases!
     assert.ok(frames.length >= 1, 'must paint interactive workbench before background review settles');
-    assert.match(frames[0]!, /Overview/);
+    assert.equal(session.getModel().activeTab, 'findings');
+    assert.match(frames[0]!, /\[1 Findings \(0\)\]/);
     assert.match(frames[0]!, /Score …/);
     assert.match(frames[0]!, /Reviewing in background:/);
     assert.ok(session.getModel().review.sources.includes('pending'));
 
-    // Releasing review hot-swaps verified findings, score, and clears background banner.
+    // Releasing review hot-swaps verified findings, pre-checks open logic findings, updates score, and clears background banner.
     releaseReview();
     const finalReview = await session.waitForReview();
     assert.equal(finalReview.score, 2);
     assert.equal(session.getModel().review.score, 2);
     assert.equal(session.getModel().backgroundReviewNote, null);
+    assert.equal(session.getModel().checkedFindings?.size, 3);
     assert.match(frames.at(-1)!, /Score 2\/5/);
+    assert.match(frames.at(-1)!, /Non-atomic check-then-mark/);
     session.close();
     await session.done;
 
