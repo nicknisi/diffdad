@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/nicknisi/diffdad/compare/v0.21.2...v0.22.0) (2026-12-28)
+
+
+### Features
+
+* **tui:** batch-post checked findings on p and improve workbench ergonomics ([#104](https://github.com/nicknisi/diffdad/issues/104)) ([e305acf](https://github.com/nicknisi/diffdad/commit/e305acf4b180d9451fa0bcdcb79658ce56ad8a3e))
+
 ## [0.21.2](https://github.com/nicknisi/diffdad/compare/v0.21.1...v0.21.2) (2026-12-28)
 
 
