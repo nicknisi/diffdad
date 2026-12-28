@@ -1,0 +1,62 @@
+namespace dad.proc
+
+test "sanitized_env strips GitHub token variables" {
+    let base = std.sys.EnvMap.from([
+        ("PATH", "/usr/bin"),
+        ("GH_TOKEN", "secret1"),
+        ("GITHUB_TOKEN", "secret2"),
+        ("DIFFDAD_GITHUB_TOKEN", "secret3"),
+        ("KEEP_ME", "ok"),
+    ])?
+    provide { std.sys.Env.Fixed(move base) } {
+        let env = sanitized_env()
+        assert env.contains("KEEP_ME=ok")
+        assert env.contains("PATH=/usr/bin")
+        assert !env.contains("GH_TOKEN=secret1")
+        assert !env.contains("GITHUB_TOKEN=secret2")
+        assert !env.contains("DIFFDAD_GITHUB_TOKEN=secret3")
+    }
+}
+
+test "parse_curl_response handles redirects and etag" {
+    let raw = "HTTP/1.1 302 Found\r\nLocation: https://example.com/2\r\n\r\nHTTP/2 200\r\nETag: W/\"abc123\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}"
+    let res = parse_curl_response(raw)?
+    assert res.status == 200
+    assert res.etag == .Some("W/\"abc123\"")
+    assert res.body == "{\"ok\":true}"
+}
+
+test "xdg paths respect XDG env overrides" {
+    let base = std.sys.EnvMap.from([
+        ("HOME", "/Users/tester"),
+        ("XDG_CONFIG_HOME", "/tmp/c"),
+        ("XDG_STATE_HOME", "/tmp/s"),
+        ("XDG_CACHE_HOME", "/tmp/k"),
+    ])?
+    provide { std.sys.Env.Fixed(move base) } {
+        assert xdg_config_path() == "/tmp/c/dad/config.json"
+        assert xdg_state_path() == "/tmp/s/dad/review-state.json"
+        assert xdg_cache_dir() == "/tmp/k/dad"
+    }
+}
+
+test "types JSON serialization uses camelCase keys" {
+    let f = dad.VerifiedFinding {
+        priority: "P0"
+        finding_type: "logic"
+        path: "src/a.ts"
+        line: .Some(42)
+        title: "Race"
+        why: "Because"
+        fix: .Some("Lock")
+        lens: "edge-cases"
+        check: .Some("Verified")
+        was: .None
+        fingerprint: "abcdef123456"
+    }
+    let encoded = std.json.encode(f)
+    assert encoded.contains("\"type\":\"logic\"")
+    assert encoded.contains("\"priority\":\"P0\"")
+    assert encoded.contains("\"line\":42")
+    assert !encoded.contains("\"was\"")
+}

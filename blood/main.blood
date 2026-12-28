@@ -1,0 +1,8 @@
+namespace dad
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let _ = try std.sys.Stdio.write_out("dad 0.22.0\n")
+        0
+    }
+}

@@ -1,0 +1,14 @@
+Package {
+    name: "dad"
+    version: "0.22.0"
+    entry: "dad.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+}

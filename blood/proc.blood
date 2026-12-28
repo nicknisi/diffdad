@@ -1,0 +1,393 @@
+namespace dad.proc
+
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq)
+pub struct HttpRequest {
+    pub method: str
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: Option<str> = .None
+    pub timeout_secs: u64 = 60
+}
+
+@derive(Eq)
+pub struct HttpResponse {
+    pub status: u64
+    pub body: str
+    pub etag: Option<str> = .None
+}
+
+pub shareable service HttpClient default CurlHttpClient {
+    fn send(req: HttpRequest) -> HttpResponse fails { dad.DadError }
+}
+
+priv fn escape_curl_config_value(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_curl_response(raw: str) -> HttpResponse fails { dad.DadError } {
+    // Parse final HTTP header block (handling redirects / 100 Continue) followed by body.
+    let status: u64 = 0
+    let etag: Option<str> = .None
+    let sep = "\r\n\r\n"
+    let pos: u64 = 0
+    let body_start: u64 = 0
+    let found_header = false
+
+    while pos < raw.len() {
+        let rest: view str = raw[pos..]
+        if !rest.starts_with("HTTP/") {
+            break
+        }
+        let end_rel = rest.find(sep) catch { NotFound => break }
+        let header_block = rest[..end_rel].clone()
+        found_header = true
+        etag = .None
+        let lines = header_block.split("\r\n")
+        if lines.len() > 0 {
+            let status_parts = lines[0].split(" ")
+            if status_parts.len() >= 2 {
+                status = std.num.parse_u64(status_parts[1].trim()) ?? status
+            }
+            for li in 1..lines.len() {
+                let line = lines[li]
+                let lower = std.text.ascii_lower_str(line)
+                if lower.starts_with("etag:") {
+                    let v = line[5..].trim()
+                    if v.len() > 0 {
+                        etag = .Some(v)
+                    }
+                }
+            }
+        }
+        pos = pos + end_rel + 4
+        body_start = pos
+    }
+
+    if !found_header {
+        // Fallback: try LF-only header separator
+        let lf_sep = "\n\n"
+        if raw.starts_with("HTTP/") {
+            let end_rel = raw.find(lf_sep) catch { NotFound => fail dad.dad_err("Malformed HTTP response from curl") }
+            let header_block = raw[..end_rel].clone()
+            let lines = header_block.split("\n")
+            if lines.len() > 0 {
+                let status_parts = lines[0].split(" ")
+                if status_parts.len() >= 2 {
+                    status = std.num.parse_u64(status_parts[1].trim()) ?? 0
+                }
+                for li in 1..lines.len() {
+                    let line = lines[li]
+                    let lower = std.text.ascii_lower_str(line)
+                    if lower.starts_with("etag:") {
+                        let v = line[5..].trim()
+                        if v.len() > 0 { etag = .Some(v) }
+                    }
+                }
+            }
+            body_start = end_rel + 2
+        }
+    }
+
+    let body = if body_start <= raw.len() { raw[body_start..].clone() } else { "" }
+    HttpResponse { status, body, etag }
+}
+
+pub layer CurlHttpClient: HttpClient needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    fn send(req: HttpRequest) -> HttpResponse fails { dad.DadError } {
+        // Build curl --config - stdin payload so secrets (Authorization headers) never appear in argv.
+        let cfg = std.bytes.Bytes.new()
+        cfg.push_str("silent\nshow-error\nlocation\ninclude\n")
+        cfg.push_str("max-time = ")
+        cfg.push_u64(req.timeout_secs)
+        cfg.push_str("\nrequest = \"")
+        cfg.push_str(escape_curl_config_value(req.method))
+        cfg.push_str("\"\nurl = \"")
+        cfg.push_str(escape_curl_config_value(req.url))
+        cfg.push_str("\"\n")
+        for h in req.headers {
+            cfg.push_str("header = \"")
+            cfg.push_str(escape_curl_config_value("${h.name}: ${h.value}"))
+            cfg.push_str("\"\n")
+        }
+
+        let body_tmp: Option<str> = .None
+        if req.body is .Some(body_str) {
+            let pid = std.sys.Process.pid()
+            let now_ns = std.sys.Clock.now()
+            let tmp_path = "/tmp/dad-curl-body-${pid}-${now_ns}.json"
+            std.sys.Fs.write_atomic(tmp_path, body_str) catch {
+                std.sys.IoError { .. } => fail dad.dad_err("Failed to stage HTTP request body temp file")
+            }
+            cfg.push_str("data-binary = \"@")
+            cfg.push_str(escape_curl_config_value(tmp_path))
+            cfg.push_str("\"\n")
+            body_tmp = .Some(tmp_path)
+        }
+        defer {
+            if body_tmp is .Some(p) {
+                let _ = try std.sys.Fs.remove(p)
+            }
+        }
+
+        let cfg_text = cfg.to_str() catch { std.Malformed { .. } => fail dad.dad_err("Invalid UTF-8 in curl config") }
+        let args: Vec<str> = ["--config", "-"]
+        let out = run_cmd_with_stdin("curl", args, "", .None, cfg_text, req.timeout_secs * 1_000_000_000 + 5_000_000_000) catch {
+            dad.DadError { message } => fail dad.dad_err("HTTP request failed: ${message}")
+        }
+        let ok_exit = match out.status {
+            .Code { code } => code == 0
+            _ => false
+        }
+        if !ok_exit {
+            let err_msg = out.stderr.trim()
+            fail dad.dad_err("curl failed for ${req.url}: ${err_msg}")
+        }
+        parse_curl_response(out.stdout)?
+    }
+}
+
+/// Returns process environment entries as KEY=VALUE strings with GitHub tokens stripped.
+pub fn sanitized_env() -> Vec<str> needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let out: Vec<str> = []
+    for pair in vars {
+        let k = pair.0
+        let v = pair.1
+        if k == "GH_TOKEN" || k == "GITHUB_TOKEN" || k == "DIFFDAD_GITHUB_TOKEN" {
+            continue
+        }
+        out.push("${k}=${v}")
+    }
+    out
+}
+
+/// Runs a subprocess with piped stdin, optional cwd, optional exact env, and optional timeout.
+pub fn run_cmd_with_stdin(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    stdin_data: str,
+    timeout_ns: u64,
+) -> std.sys.Output needs { std.sys.Process } fails { dad.DadError } {
+    let cmd = std.sys.command(program)
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let full_cmd = std.sys.Command { env: env.clone(), ..cmd }
+    let child = std.sys.spawn_io(full_cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail dad.dad_err("Failed to spawn ${program}")
+    }
+    if stdin_data.len() > 0 {
+        let _ = try child.write_all(stdin_data)
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        std.sys.IoError { .. } => fail dad.dad_err("Failed waiting for ${program}")
+    }
+    out
+}
+
+/// Runs a subprocess without stdin, returning its Output (any exit code).
+pub fn run_cmd_status(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Option<Vec<str>>,
+    timeout_ns: u64,
+) -> std.sys.Output needs { std.sys.Process } fails { dad.DadError } {
+    let cmd = std.sys.command(program)
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if timeout_ns > 0 {
+        std.sys.timeout(mut cmd, timeout_ns)
+    }
+    let full_cmd = std.sys.Command { env: env.clone(), ..cmd }
+    std.sys.Process.run_status(full_cmd) catch {
+        std.sys.IoError { .. } => fail dad.dad_err("Failed to run ${program}")
+    }
+}
+
+/// Runs a subprocess and requires exit code 0, returning stdout.
+pub fn run_cmd_ok(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+) -> str needs { std.sys.Process } fails { dad.DadError } {
+    let out = run_cmd_status(program, args, cwd, .None, 0)?
+    let ok = match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !ok {
+        let msg = out.stderr.trim()
+        if msg.len() > 0 {
+            fail dad.dad_err("${program} exited non-zero: ${msg}")
+        }
+        fail dad.dad_err("${program} exited non-zero")
+    }
+    out.stdout
+}
+
+/// Checks if an executable exists on PATH (or as an explicit path).
+pub fn command_exists(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if name.len() == 0 {
+        return false
+    }
+    if name.contains("/") {
+        return (std.sys.Fs.exists(name) catch { std.sys.IoError { .. } => false })
+    }
+    let path_val = std.sys.Env.var("PATH") ?? ""
+    if path_val.len() == 0 {
+        return false
+    }
+    for dir in path_val.split(":") {
+        if dir.len() == 0 {
+            continue
+        }
+        let candidate = std.path.join(dir, name)
+        let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if exists {
+            let st_ok = try {
+                let st = std.sys.Fs.stat(candidate)?
+                // Executable bit (any of 0o111 = 73) and not a directory
+                st.kind == std.sys.FileKind.File && (st.mode & 73u16) != 0u16
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if st_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn now_iso_utc() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "."
+}
+
+pub fn xdg_config_path() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if v.trim().len() > 0 => v.trim()
+        _ => std.path.join(home_dir(), ".config")
+    }
+    std.path.join(std.path.join(base, "dad"), "config.json")
+}
+
+pub fn xdg_state_path() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) if v.trim().len() > 0 => v.trim()
+        _ => std.path.join(std.path.join(home_dir(), ".local"), "state")
+    }
+    std.path.join(std.path.join(base, "dad"), "review-state.json")
+}
+
+pub fn xdg_cache_dir() -> str needs { std.sys.Env } {
+    let base = match std.sys.Env.var("XDG_CACHE_HOME") {
+        .Some(v) if v.trim().len() > 0 => v.trim()
+        _ => std.path.join(home_dir(), ".cache")
+    }
+    std.path.join(base, "dad")
+}
+
+pub fn write_atomic_str(path: str, text: str) needs { std.sys.Fs } fails { dad.DadError } {
+    let parent_opt = (try std.path.parent(path)).ok()
+    if parent_opt is .Some(parent) {
+        if parent.len() > 0 {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail dad.dad_err("Failed to create parent directory for ${path}")
+            }
+        }
+    }
+    std.sys.Fs.write_atomic(path, text) catch {
+        std.sys.IoError { .. } => fail dad.dad_err("Failed to write ${path}")
+    }
+}
+
+pub fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let candidates: Vec<(str, Vec<str>)> = [
+        ("pbcopy", []),
+        ("wl-copy", []),
+        ("xclip", ["-selection", "clipboard"]),
+        ("xsel", ["--clipboard", "--input"]),
+    ]
+    for item in candidates {
+        if command_exists(item.0) {
+            let res = try {
+                let out = run_cmd_with_stdin(item.0, item.1, "", .None, text, 5_000_000_000)?
+                match out.status {
+                    .Code { code } => code == 0
+                    _ => false
+                }
+            } catch {
+                dad.DadError { .. } => false
+            }
+            if res {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn open_url_in_browser(url: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return false
+    }
+    let opener = if command_exists("open") {
+        "open"
+    } else if command_exists("xdg-open") {
+        "xdg-open"
+    } else {
+        return false
+    }
+    let cmd = std.sys.command(opener)
+    std.sys.arg(mut cmd, url)
+    let full = std.sys.Command { stdout: .Null, stderr: .Null, timeout_ns: 5_000_000_000, ..cmd }
+    let out = std.sys.Process.run_status(full) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+}
