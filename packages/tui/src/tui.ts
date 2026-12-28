@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +14,7 @@ import type {
 } from './adapters.ts';
 import { EMPTY_LOCAL_STATE, FakeGitHubSyncAdapter, MemoryStateStore } from './adapters.ts';
 import { createStyleKit, DAD_COPY, nextAccentId } from './brand.ts';
+import { isLineInDiff } from './diff-parser.ts';
 import { buildPreliminaryReview, reconcileStoryVerdict } from './engines.ts';
 import {
   buildDemoChecksWithFailure,
@@ -21,6 +23,7 @@ import {
   DEMO_THREAD_PKCE_ID,
   DEMO_THREAD_REFRESH_ID,
 } from './fixture.ts';
+import { openUrlInBrowser } from './github-sync.ts';
 import { inlineMarker, normalizePath } from './hash.ts';
 import {
   transitionDadTui,
@@ -127,6 +130,70 @@ export interface RunDadTuiOptions {
   readonly openEditor?: (initialText: string, headerComment: string) => Promise<string | null>;
   /** Optional custom clipboard writer (defaults to platform-native pbcopy / wl-copy / xclip / xsel / clip). */
   readonly copyToClipboard?: (text: string) => Promise<void>;
+  /** Optional custom browser launcher (defaults to platform-native open / xdg-open / start). */
+  readonly openBrowser?: (url: string) => void;
+}
+
+const EMPTY_FINGERPRINT_SET: ReadonlySet<string> = new Set();
+
+function formatFindingInlineBody(finding: VerifiedFinding): string {
+  return [
+    inlineMarker(finding.fingerprint),
+    `**${finding.priority}** · **${finding.title}**`,
+    '',
+    finding.why,
+    ...(finding.fix ? ['', `Suggested fix: ${finding.fix}`] : []),
+  ].join('\n');
+}
+
+function formatFindingsReviewSummary(options: {
+  readonly review: ReviewResult;
+  readonly headSha: string;
+  readonly inlineCount: number;
+  readonly fallback: readonly VerifiedFinding[];
+  readonly skippedDuplicates: number;
+}): string {
+  const { review, headSha, inlineCount, fallback, skippedDuplicates } = options;
+  const hasFinalScore = !review.sources.includes('pending') && !review.sources.includes('failed');
+  const sections: string[] = [];
+  if (hasFinalScore) sections.push(`## Confidence Score: ${review.score}/5`);
+  const summaryBits: string[] = [];
+  if (inlineCount > 0) summaryBits.push(`Posted ${inlineCount} inline comment${inlineCount === 1 ? '' : 's'}`);
+  if (fallback.length > 0) {
+    summaryBits.push(`${fallback.length} finding${fallback.length === 1 ? '' : 's'} outside diff hunks listed below`);
+  }
+  if (skippedDuplicates > 0) {
+    summaryBits.push(`skipped ${skippedDuplicates} already-open duplicate${skippedDuplicates === 1 ? '' : 's'}`);
+  }
+  if (summaryBits.length > 0) sections.push(`${summaryBits.join(', ')}.`);
+  if (fallback.length > 0) {
+    sections.push(
+      fallback
+        .map((f) => {
+          const loc = f.line !== undefined ? `${f.path}:${f.line}` : f.path;
+          const fix = f.fix ? ` Suggested fix: ${f.fix}` : '';
+          return `- **${f.priority}** \`${loc}\` **${f.title}**: ${f.why}${fix}`;
+        })
+        .join('\n'),
+    );
+  }
+  sections.push(`<sub>Last reviewed commit: ${headSha}</sub>`);
+  return sections.join('\n\n');
+}
+
+function buildGitHubTargetUrl(
+  pr: PrSnapshot['pr'],
+  files: readonly PrSnapshot['files'][number][],
+  finding?: VerifiedFinding,
+): string {
+  const baseUrl = pr.url.replace(/\/+$/, '');
+  if (!baseUrl || !finding || finding.line === undefined) return baseUrl;
+  const norm = normalizePath(finding.path);
+  const file = files.find((f) => normalizePath(f.file) === norm);
+  if (!file) return baseUrl;
+  const diffHash = createHash('sha256').update(norm).digest('hex');
+  const side = file.isDeleted ? 'L' : 'R';
+  return `${baseUrl}/files#diff-${diffHash}${side}${finding.line}`;
 }
 
 /** Build a ready-to-paste agent fix prompt from one or more verified findings. */
@@ -366,6 +433,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     onLoadingFrame,
     openEditor,
     copyToClipboard = copyTextToClipboard,
+    openBrowser = openUrlInBrowser,
   } = options;
 
   let accentId: AccentId = options.accentId ?? 'dadcore';
@@ -789,6 +857,9 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
   };
   seedCheckedFindings(review.findings);
+  const postedSummaryBySha = new Map<string, Set<string>>();
+  const postedSummaryForSha = (sha: string): ReadonlySet<string> =>
+    postedSummaryBySha.get(sha) ?? EMPTY_FINGERPRINT_SET;
   let detailScroll = 0;
   let statusMessage: string | null = null;
   let backgroundReviewNote: string | null =
@@ -834,6 +905,7 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       findingCursor,
       findingFilter,
       checkedFindings,
+      postedSummaryFingerprints: postedSummaryForSha(snapshot.pr.headSha),
       detailScroll,
       statusMessage,
       backgroundReviewNote,
@@ -1076,18 +1148,25 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
   };
 
+  let recapLoading = false;
+  let postingFindings = false;
   const loadRecapOnDemand = async (): Promise<void> => {
+    if (recapLoading) return;
+    recapLoading = true;
     dispatch({ type: 'startLoading', label: 'Generating PR Recap...' });
     render();
     try {
       const generated = await recapEngine.generateRecap(snapshot);
+      if (finished) return;
       recap = generated.recap;
       traces = generated.traces;
       statusMessage = 'Recap ready.';
     } catch (err) {
+      if (finished) return;
       const message = err instanceof Error ? err.message : String(err);
       applySyncError(`Recap generation failed: ${message}`);
     } finally {
+      recapLoading = false;
       dispatch({ type: 'finishLoading' });
       render();
     }
@@ -1184,15 +1263,6 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       return;
     }
     if (effect.type === 'executePostComment') {
-      // Guard finding posts with marker deduplication right before outbound write.
-      if (effect.findingFingerprint) {
-        const markers = openFindingMarkers(threads);
-        if (markers.has(effect.findingFingerprint)) {
-          statusMessage = DAD_COPY.dedupNotice(effect.findingFingerprint);
-          render();
-          return;
-        }
-      }
       try {
         const created = await github.postComment({
           path: effect.path,
@@ -1230,6 +1300,91 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
         render();
       } catch (err) {
         applySyncError(err instanceof Error ? err.message : String(err));
+      }
+      return;
+    }
+    if (effect.type === 'executePostFindings') {
+      if (postingFindings) return;
+      // Re-check dedup and hunk bounds right before writing in case live sync arrived while confirming.
+      const targetHeadSha = snapshot.pr.headSha;
+      const openMarkers = openFindingMarkers(threads);
+      const summaryMarkers = postedSummaryForSha(targetHeadSha);
+      const seen = new Set<string>();
+      const liveInline: VerifiedFinding[] = [];
+      const liveFallback: VerifiedFinding[] = [];
+      let liveSkipped = effect.skippedDuplicates;
+      for (const f of [...effect.inline, ...effect.fallback]) {
+        if (seen.has(f.fingerprint) || openMarkers.has(f.fingerprint) || summaryMarkers.has(f.fingerprint)) {
+          liveSkipped += 1;
+          continue;
+        }
+        seen.add(f.fingerprint);
+        if (f.line !== undefined && isLineInDiff(snapshot.files, f.path, f.line, 'RIGHT')) {
+          liveInline.push(f);
+        } else {
+          liveFallback.push(f);
+        }
+      }
+      if (liveInline.length === 0 && liveFallback.length === 0) {
+        const allItems = [...effect.inline, ...effect.fallback];
+        statusMessage =
+          allItems.length === 1
+            ? DAD_COPY.dedupNotice(allItems[0]!.fingerprint)
+            : 'Skipped posting: all selected findings are already posted on GitHub.';
+        render();
+        return;
+      }
+      postingFindings = true;
+      try {
+        const comments = liveInline.map((f) => ({
+          path: f.path,
+          line: f.line!,
+          side: 'RIGHT' as const,
+          body: formatFindingInlineBody(f),
+        }));
+        const summaryBody = formatFindingsReviewSummary({
+          review,
+          headSha: targetHeadSha,
+          inlineCount: liveInline.length,
+          fallback: liveFallback,
+          skippedDuplicates: liveSkipped,
+        });
+        const submitted = await github.submitReview({
+          event: 'COMMENT',
+          body: summaryBody,
+          commitId: targetHeadSha,
+          comments,
+        });
+        if (finished) return;
+        snapshot = {
+          ...snapshot,
+          reviews: [...snapshot.reviews, submitted.review],
+          comments: [...snapshot.comments, ...submitted.comments],
+        };
+        if (liveFallback.length > 0) {
+          let shaSet = postedSummaryBySha.get(targetHeadSha);
+          if (!shaSet) {
+            shaSet = new Set<string>();
+            postedSummaryBySha.set(targetHeadSha, shaSet);
+          }
+          for (const f of liveFallback) shaSet.add(f.fingerprint);
+        }
+        conflictNotice = null;
+        recomputeGithubDerived();
+        const msgBits: string[] = [];
+        if (liveInline.length > 0) {
+          msgBits.push(`${liveInline.length} inline comment${liveInline.length === 1 ? '' : 's'}`);
+        }
+        if (liveFallback.length > 0) {
+          msgBits.push(`${liveFallback.length} in summary`);
+        }
+        const skipNote = liveSkipped > 0 ? ` (${liveSkipped} duplicate${liveSkipped === 1 ? '' : 's'} skipped)` : '';
+        statusMessage = `✓ Posted ${msgBits.join(', ')} to GitHub${skipNote}.`;
+        render();
+      } catch (err) {
+        if (!finished) applySyncError(err instanceof Error ? err.message : String(err));
+      } finally {
+        postingFindings = false;
       }
       return;
     }
@@ -1492,7 +1647,11 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       return;
     }
 
-    if (mode.kind === 'confirmPostComment' || mode.kind === 'confirmResolveThread') {
+    if (
+      mode.kind === 'confirmPostComment' ||
+      mode.kind === 'confirmPostFindings' ||
+      mode.kind === 'confirmResolveThread'
+    ) {
       if (key === 'y' || key === 'Y') {
         dispatch({ type: 'confirmOutbound' });
         render();
@@ -1575,7 +1734,13 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     if (mode.kind === 'celebration' || mode.kind === 'help') {
       if (key === 'q') {
         dispatch({ type: 'quit' });
-      } else if (key === '\u001b' || key === '\r' || key === '\n' || key === ' ') {
+      } else if (
+        key === '\u001b' ||
+        key === '\r' ||
+        key === '\n' ||
+        key === ' ' ||
+        (mode.kind === 'help' && key === '?')
+      ) {
         dispatch({ type: 'closeModal' });
         render();
       }
@@ -1583,8 +1748,21 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     }
 
     if (mode.kind === 'loading') {
-      if (key === 'q') dispatch({ type: 'quit' });
-      return;
+      if (key === 'q') {
+        dispatch({ type: 'quit' });
+        return;
+      }
+      if (key === '\u001b') {
+        dispatch({ type: 'finishLoading' });
+        render();
+        return;
+      }
+      if (key === '1' || key === '2' || key === '\t' || key === '\u001b[Z') {
+        dispatch({ type: 'finishLoading' });
+        // Fall through to browsing tab switch while Recap continues loading in the background.
+      } else {
+        return;
+      }
     }
 
     // Browsing mode
@@ -1606,6 +1784,19 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     if (key === '!' && demoMode) {
       dispatch({ type: 'openDemoEvents' });
       render();
+      return;
+    }
+    if (key === '\t' || key === '\u001b[Z') {
+      const order: readonly ActiveTab[] = ['findings', 'overview', 'recap'];
+      const idx = order.indexOf(activeTab);
+      const nextTab = order[(idx + (key === '\t' ? 1 : order.length - 1)) % order.length]!;
+      activeTab = nextTab;
+      detailScroll = 0;
+      if (nextTab === 'findings') clampCursors();
+      render();
+      if (nextTab === 'recap' && !recap) {
+        void loadRecapOnDemand();
+      }
       return;
     }
     if (key === '1') {
@@ -1630,8 +1821,61 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       }
       return;
     }
-    if (key === 'g' && activeTab === 'recap') {
-      void loadRecapOnDemand();
+    if (key === 'g') {
+      if (activeTab === 'recap') {
+        void loadRecapOnDemand();
+        return;
+      }
+      if (activeTab === 'findings') {
+        findingCursor = 0;
+        detailScroll = 0;
+      } else if (overviewView === 'files') {
+        fileCursor = 0;
+        detailScroll = 0;
+        clearLineSelection();
+      } else {
+        chapterCursor = 0;
+        detailScroll = 0;
+        clearLineSelection();
+      }
+      render();
+      return;
+    }
+    if (key === 'G') {
+      if (activeTab === 'findings') {
+        const items = filteredFindings(review.findings, localState, findingFilter);
+        findingCursor = Math.max(0, items.length - 1);
+        detailScroll = 0;
+        render();
+      } else if (activeTab === 'overview') {
+        if (overviewView === 'files') {
+          fileCursor = Math.max(0, snapshot.files.length - 1);
+        } else {
+          const uncovered = computeUncoveredHunks(snapshot.files, story.chapters);
+          const total = story.chapters.length + (uncovered.length > 0 ? 1 : 0);
+          chapterCursor = Math.max(0, total - 1);
+        }
+        detailScroll = 0;
+        clearLineSelection();
+        render();
+      }
+      return;
+    }
+    if (key === 'o') {
+      if (snapshot.source === 'local' || !snapshot.pr.url) {
+        statusMessage = 'Opening in browser requires a GitHub PR (not local branch mode).';
+        render();
+        return;
+      }
+      const finding = activeTab === 'findings' ? activeFinding() : undefined;
+      const url = buildGitHubTargetUrl(snapshot.pr, snapshot.files, finding);
+      openBrowser(url);
+      const prRef = `${snapshot.pr.owner}/${snapshot.pr.repo}#${snapshot.pr.number}`;
+      statusMessage =
+        finding && finding.line !== undefined && url.includes('#diff-')
+          ? `Opened ${finding.path}:${finding.line} on GitHub in browser.`
+          : `Opened ${prRef} in browser.`;
+      render();
       return;
     }
     if (key === 't') {
@@ -1754,13 +1998,15 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       render();
       return;
     }
-    if (key === 'J' || key === '\u001b[6~') {
-      detailScroll += 5;
+    if (key === 'J' || key === '\u001b[6~' || key === '\u0004') {
+      const step = key === '\u0004' ? Math.max(5, Math.floor(io.size().rows / 3)) : 5;
+      detailScroll += step;
       render();
       return;
     }
-    if (key === 'K' || key === '\u001b[5~') {
-      detailScroll = Math.max(0, detailScroll - 5);
+    if (key === 'K' || key === '\u001b[5~' || key === '\u0015') {
+      const step = key === '\u0015' ? Math.max(5, Math.floor(io.size().rows / 3)) : 5;
+      detailScroll = Math.max(0, detailScroll - step);
       render();
       return;
     }
@@ -1780,12 +2026,13 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
     if (key === ' ' && activeTab === 'findings') {
       const finding = activeFinding();
       if (!finding) return;
+      const hint = snapshot.source === 'local' ? 'c copy' : 'c copy · p post';
       if (checkedFindings.has(finding.fingerprint)) {
         checkedFindings.delete(finding.fingerprint);
         statusMessage = `Unchecked #${finding.fingerprint.slice(0, 6)} (${checkedFindings.size} checked)`;
       } else {
         checkedFindings.add(finding.fingerprint);
-        statusMessage = `Checked #${finding.fingerprint.slice(0, 6)} (${checkedFindings.size} checked · press c to copy)`;
+        statusMessage = `Checked #${finding.fingerprint.slice(0, 6)} (${checkedFindings.size} checked · ${hint})`;
       }
       render();
       return;
@@ -1798,9 +2045,10 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
         if (allChecked) checkedFindings.delete(item.fingerprint);
         else checkedFindings.add(item.fingerprint);
       }
+      const hint = snapshot.source === 'local' ? 'c copy all' : 'c copy · p post';
       statusMessage = allChecked
-        ? 'Cleared selection (press A to select all, or c to copy current finding).'
-        : `Checked all ${checkedFindings.size} findings · press c to copy all.`;
+        ? 'Cleared selection (press A to select all, or c/p for current finding).'
+        : `Checked all ${checkedFindings.size} findings · ${hint}.`;
       render();
       return;
     }
@@ -1901,37 +2149,57 @@ export async function startDadTui(options: RunDadTuiOptions): Promise<DadTuiSess
       return;
     }
     if (key === 'p') {
-      const finding = activeFinding();
-      if (!finding) {
-        statusMessage = 'No verified finding selected to post.';
+      if (postingFindings) {
+        statusMessage = 'Already posting findings to GitHub...';
         render();
         return;
       }
-      if (finding.line === undefined) {
-        statusMessage = 'Cannot post unanchored finding inline (no diff line).';
+      if (snapshot.source === 'local') {
+        statusMessage =
+          'Local git branch mode is read-only for GitHub writes. Open a PR with `dad <owner/repo#number>` to post.';
         render();
         return;
       }
-      const markers = openFindingMarkers(threads);
-      if (markers.has(finding.fingerprint)) {
-        statusMessage = DAD_COPY.dedupNotice(finding.fingerprint);
+      const ordered = filteredFindings(review.findings, localState, 'all');
+      const checked = ordered.filter((f) => checkedFindings.has(f.fingerprint));
+      const current = activeFinding();
+      const chosen = checked.length > 0 ? checked : current ? [current] : [];
+      if (chosen.length === 0) {
+        statusMessage = backgroundReviewNote
+          ? 'Review still running in background -- findings will be ready to post once verification finishes.'
+          : 'No verified finding selected to post.';
         render();
         return;
       }
-      const body = [
-        inlineMarker(finding.fingerprint),
-        `**${finding.priority}** **${finding.title}**`,
-        '',
-        finding.why,
-        ...(finding.fix ? ['', `Suggested fix: ${finding.fix}`] : []),
-      ].join('\n');
+      const openMarkers = openFindingMarkers(threads);
+      const summaryMarkers = postedSummaryForSha(snapshot.pr.headSha);
+      const inline: VerifiedFinding[] = [];
+      const fallback: VerifiedFinding[] = [];
+      let skippedDuplicates = 0;
+      for (const f of chosen) {
+        if (openMarkers.has(f.fingerprint) || summaryMarkers.has(f.fingerprint)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        if (f.line !== undefined && isLineInDiff(snapshot.files, f.path, f.line, 'RIGHT')) {
+          inline.push(f);
+        } else {
+          fallback.push(f);
+        }
+      }
+      if (inline.length === 0 && fallback.length === 0) {
+        statusMessage =
+          chosen.length === 1
+            ? DAD_COPY.dedupNotice(chosen[0]!.fingerprint)
+            : `Skipped posting: all ${chosen.length} selected findings are already posted on GitHub.`;
+        render();
+        return;
+      }
       dispatch({
-        type: 'openConfirmFindingPost',
-        path: finding.path,
-        line: finding.line,
-        side: 'RIGHT',
-        body,
-        findingFingerprint: finding.fingerprint,
+        type: 'openConfirmFindingsPost',
+        inline,
+        fallback,
+        skippedDuplicates,
       });
       render();
       return;

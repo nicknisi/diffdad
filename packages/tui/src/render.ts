@@ -60,8 +60,10 @@ export interface RenderModel {
   /** Selected index in Findings list (filtered). */
   readonly findingCursor: number;
   readonly findingFilter: FindingFilter;
-  /** Finding fingerprints currently checked `[x]` for clipboard copy (`c` / `Y`). */
+  /** Finding fingerprints currently checked `[x]` for clipboard copy (`c` / `Y`) and batch GitHub posting (`p`). */
   readonly checkedFindings?: ReadonlySet<string>;
+  /** Finding fingerprints posted in a GitHub review summary body during this session (for unanchored/out-of-hunk items). */
+  readonly postedSummaryFingerprints?: ReadonlySet<string>;
   /** Vertical scroll offset inside active detail pane. */
   readonly detailScroll: number;
   /** Transient status toast (dedup warning, comment sent, local state change, etc.). */
@@ -214,6 +216,63 @@ function sliceWithScrollHint(
   }
   return lines.slice(clamped, clamped + height);
 }
+
+function sliceListWindow(options: {
+  readonly header?: readonly string[];
+  readonly blocks: readonly (readonly string[])[];
+  readonly cursor: number;
+  readonly height: number;
+  readonly width: number;
+  readonly style: StyleKit;
+}): string[] {
+  const header = options.header ?? [];
+  const { blocks, height, width, style: s } = options;
+  if (blocks.length === 0) return header.slice(0, height);
+  const avail = Math.max(1, height - header.length);
+  const totalLines = blocks.reduce((sum, b) => sum + b.length, 0);
+  if (totalLines <= avail) {
+    return [...header, ...blocks.flat()];
+  }
+
+  const clamped = Math.max(0, Math.min(options.cursor, blocks.length - 1));
+  let start = 0;
+  while (start < clamped) {
+    const topHint = start > 0 ? 1 : 0;
+    const bottomHint = clamped < blocks.length - 1 ? 1 : 0;
+    let span = 0;
+    for (let i = start; i <= clamped; i++) span += blocks[i]!.length;
+    if (topHint + span + bottomHint <= avail) break;
+    start += 1;
+  }
+
+  const topHint = start > 0 ? 1 : 0;
+  let end = start;
+  let used = topHint;
+  while (end < blocks.length) {
+    const nextLen = blocks[end]!.length;
+    const needsBottom = end < blocks.length - 1 ? 1 : 0;
+    if (used + nextLen + needsBottom > avail && end > start) break;
+    used += nextLen;
+    end += 1;
+  }
+
+  const out: string[] = [...header];
+  if (start > 0 && out.length < height) {
+    const arrow = s.ascii ? '^' : '↑';
+    out.push(s.dim(fitStyled(`${arrow} ${start} more above`, width)));
+  }
+  for (let i = start; i < end; i++) {
+    for (const line of blocks[i]!) {
+      if (out.length < height) out.push(line);
+    }
+  }
+  if (end < blocks.length && out.length < height) {
+    const arrow = s.ascii ? 'v' : '↓';
+    out.push(s.dim(fitStyled(`${arrow} ${blocks.length - end} more below`, width)));
+  }
+  return out;
+}
+
 function rule(width: number, s: StyleKit): string {
   const ch = s.ascii ? '-' : '─';
   return s.border(ch.repeat(Math.max(1, width)));
@@ -308,15 +367,14 @@ function formatLineTarget(path: string, line: number, side: 'LEFT' | 'RIGHT', st
   return `${sanitizeOneLine(path)}:${loc} (${side})`;
 }
 
-function renderFileListLines(model: RenderModel, width: number): string[] {
+function renderFileListLines(model: RenderModel, width: number, maxHeight: number): string[] {
   const { snapshot, review, localState, threads, style: s } = model;
   const fileCursor = model.fileCursor ?? 0;
-  const lines: string[] = [s.bold(`All Files (${snapshot.files.length})`) + s.dim('  [F: Chapters]')];
+  const header = [s.bold(`All Files (${snapshot.files.length})`) + s.dim('  [F: Chapters]')];
   if (snapshot.files.length === 0) {
-    lines.push(s.dim('  (no diff files)'));
-    return lines;
+    return [...header, s.dim('  (no diff files)')];
   }
-  snapshot.files.forEach((f, idx) => {
+  const blocks: string[][] = snapshot.files.map((f, idx) => {
     const selected = idx === fileCursor;
     const ptr = selected ? (s.ascii ? '>' : '▸') : ' ';
     const norm = normalizePath(f.file);
@@ -326,14 +384,16 @@ function renderFileListLines(model: RenderModel, width: number): string[] {
     const fileThreads = threads.filter((t) => normalizePath(t.path) === norm && !t.isResolved);
     const badge = f.isNewFile ? '[A]' : f.isDeleted ? '[D]' : '[M]';
     const row = `${ptr} ${badge} ${sanitizeOneLine(f.file)}`;
-    lines.push(selected ? s.selectedRow(fitStyled(row, width)) : fitStyled(row, width));
     const meta: string[] = [`${f.hunks.length}h`];
     if (fileFindings.length > 0)
       meta.push(s.severity(fileFindings[0]!.priority, `${fileFindings.length} ${fileFindings[0]!.priority}+`));
     if (fileThreads.length > 0) meta.push(s.warn(`${fileThreads.length} thread${fileThreads.length === 1 ? '' : 's'}`));
-    lines.push(fitStyled(`    ${meta.join(' · ')}`, width));
+    return [
+      selected ? s.selectedRow(fitStyled(row, width)) : fitStyled(row, width),
+      fitStyled(`    ${meta.join(' · ')}`, width),
+    ];
   });
-  return lines;
+  return sliceListWindow({ header, blocks, cursor: fileCursor, height: maxHeight, width, style: s });
 }
 
 function renderFileDetailLines(model: RenderModel, width: number): string[] {
@@ -344,7 +404,7 @@ function renderFileDetailLines(model: RenderModel, width: number): string[] {
   const lines: string[] = [];
   const flag = file.isNewFile ? ' [new file]' : file.isDeleted ? ' [deleted]' : '';
   lines.push(
-    `${s.bold(sanitizeOneLine(file.file))}${s.dim(flag)}  ${s.dim(`(${file.hunks.length}h · [/] line · V range · c comment)`)}`,
+    `${s.bold(sanitizeOneLine(file.file))}${s.dim(flag)}  ${s.dim(`(${file.hunks.length}h · [/] line · V range · C comment)`)}`,
   );
   lines.push('');
 
@@ -406,18 +466,23 @@ function renderFileDetailLines(model: RenderModel, width: number): string[] {
   return lines;
 }
 
-function renderChapterListLines(model: RenderModel, width: number, uncovered: readonly UncoveredHunk[]): string[] {
+function renderChapterListLines(
+  model: RenderModel,
+  width: number,
+  uncovered: readonly UncoveredHunk[],
+  maxHeight: number,
+): string[] {
   const { story, snapshot, review, localState, manualCollapseOverrides, chapterCursor, style: s } = model;
   const reviewedSet = new Set(localState.reviewedChapterKeys);
-  const lines: string[] = [];
+  const header: string[] = [];
 
   const reviewedCount = story.chapters.filter((c) => reviewedSet.has(c.key)).length;
-  lines.push(s.bold(`Chapters (${reviewedCount}/${story.chapters.length} reviewed)`) + s.dim('  [F: Files]'));
+  header.push(s.bold(`Chapters (${reviewedCount}/${story.chapters.length} reviewed)`) + s.dim('  [F: Files]'));
   if (reviewedCount === story.chapters.length && story.chapters.length > 0) {
-    lines.push(s.ok(DAD_COPY.allReviewed));
+    header.push(s.ok(DAD_COPY.allReviewed));
   }
 
-  story.chapters.forEach((chapter, idx) => {
+  const blocks: string[][] = story.chapters.map((chapter, idx) => {
     const selected = idx === chapterCursor;
     const isReviewed = reviewedSet.has(chapter.key);
     const collapse = chapterCollapseState(
@@ -436,7 +501,6 @@ function renderChapterListLines(model: RenderModel, width: number, uncovered: re
     const revBox = isReviewed ? '[x]' : '[ ]';
     const riskTag = chapter.risk === 'high' ? 'HI' : chapter.risk === 'medium' ? 'MD' : 'LO';
     const row1 = `${ptr} ${revBox} [${riskTag}] ${sanitizeOneLine(chapter.title)}`;
-    lines.push(selected ? s.selectedRow(fitStyled(row1, width)) : fitStyled(row1, width));
 
     const metaParts: string[] = [`${chapter.hunks.length}h`];
     if (collapse.escalated) {
@@ -451,7 +515,10 @@ function renderChapterListLines(model: RenderModel, width: number, uncovered: re
     if (unresolvedThreads > 0) {
       metaParts.push(s.warn(`${unresolvedThreads} thread${unresolvedThreads === 1 ? '' : 's'}`));
     }
-    lines.push(fitStyled(`    ${metaParts.join(' · ')}`, width));
+    return [
+      selected ? s.selectedRow(fitStyled(row1, width)) : fitStyled(row1, width),
+      fitStyled(`    ${metaParts.join(' · ')}`, width),
+    ];
   });
 
   if (uncovered.length > 0) {
@@ -459,10 +526,10 @@ function renderChapterListLines(model: RenderModel, width: number, uncovered: re
     const selected = idx === chapterCursor;
     const ptr = selected ? (s.ascii ? '>' : '▸') : ' ';
     const row = `${ptr} [!] Not in the story (${uncovered.length} uncovered hunk${uncovered.length === 1 ? '' : 's'})`;
-    lines.push(selected ? s.selectedRow(fitStyled(row, width)) : s.warn(fitStyled(row, width)));
+    blocks.push([selected ? s.selectedRow(fitStyled(row, width)) : s.warn(fitStyled(row, width))]);
   }
 
-  return lines;
+  return sliceListWindow({ header, blocks, cursor: chapterCursor, height: maxHeight, width, style: s });
 }
 
 function renderChapterDetailLines(model: RenderModel, width: number, uncovered: readonly UncoveredHunk[]): string[] {
@@ -695,7 +762,9 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number): string[] {
   if (wide) {
     const leftW = Math.min(44, Math.max(32, Math.floor(cols * 0.36)));
     const rightW = Math.max(20, cols - leftW - 3);
-    const leftLines = isFilesView ? renderFileListLines(model, leftW) : renderChapterListLines(model, leftW, uncovered);
+    const leftLines = isFilesView
+      ? renderFileListLines(model, leftW, remaining)
+      : renderChapterListLines(model, leftW, uncovered, remaining);
     const rightAll = isFilesView
       ? renderFileDetailLines(model, rightW)
       : renderChapterDetailLines(model, rightW, uncovered);
@@ -709,11 +778,14 @@ function renderOverviewTab(model: RenderModel, bodyHeight: number): string[] {
     }
   } else {
     // Compact single-column layout (~64 cols): list above, active detail below.
-    const leftLines = isFilesView ? renderFileListLines(model, cols) : renderChapterListLines(model, cols, uncovered);
+    const maxListCap = Math.max(5, Math.floor(remaining * 0.45));
+    const leftLines = isFilesView
+      ? renderFileListLines(model, cols, maxListCap)
+      : renderChapterListLines(model, cols, uncovered, maxListCap);
     const detailAll = isFilesView
       ? renderFileDetailLines(model, cols)
       : renderChapterDetailLines(model, cols, uncovered);
-    const listCap = Math.min(leftLines.length, Math.max(5, Math.floor(remaining * 0.45)));
+    const listCap = Math.min(leftLines.length, maxListCap);
     for (let i = 0; i < listCap; i++) {
       lines.push(fitStyled(leftLines[i] ?? '', cols));
     }
@@ -739,12 +811,26 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
     (f) => (localState.findingTriage[f.fingerprint] ?? 'open') === 'open',
   ).length;
   const checkedTotal = checkedFindings ? review.findings.filter((f) => checkedFindings.has(f.fingerprint)).length : 0;
+  const postableChecked = checkedFindings
+    ? review.findings.filter(
+        (f) =>
+          checkedFindings.has(f.fingerprint) &&
+          !openMarkers.has(f.fingerprint) &&
+          !model.postedSummaryFingerprints?.has(f.fingerprint),
+      ).length
+    : 0;
   const unanchoredTotal = review.findings.filter((f) => f.line === undefined).length;
-  const copyHint =
-    checkedTotal > 0 ? `Space/A check · c copy (${checkedTotal}) · y copy 1` : 'Space/A check · c copy 1';
+  const isLocal = snapshot.source === 'local';
+  const actionHint = isLocal
+    ? checkedTotal > 0
+      ? `Space/A check · c copy (${checkedTotal}) · y copy 1`
+      : 'Space/A check · c copy 1'
+    : checkedTotal > 0
+      ? `Space/A check · c copy (${checkedTotal}) · p post (${postableChecked}) · y 1`
+      : 'Space/A check · c copy 1 · p post 1';
   lines.push(
     fitStyled(
-      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length} · ${checkedTotal} checked${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''})  ${s.dim(copyHint)}`,
+      `${s.bold('Verified Findings')} (filter: ${s.accentBold(findingFilter)} · ${openTotal} open of ${review.findings.length} · ${checkedTotal} checked${unanchoredTotal > 0 ? ` · ${unanchoredTotal} unanchored` : ''})  ${s.dim(actionHint)}`,
       cols,
     ),
   );
@@ -779,9 +865,8 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
   const clampedCursor = Math.min(findingCursor, items.length - 1);
   const selected = items[clampedCursor]!;
 
-  const listLinesFor = (w: number): string[] => {
-    const out: string[] = [];
-    items.forEach((f, idx) => {
+  const listLinesFor = (w: number, maxHeight: number): string[] => {
+    const blocks: string[][] = items.map((f, idx) => {
       const isSel = idx === clampedCursor;
       const ptr = isSel ? (s.ascii ? '>' : '▸') : ' ';
       const box = checkedFindings?.has(f.fingerprint) ? s.ok('[x]') : s.dim('[ ]');
@@ -789,25 +874,33 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
       const st = status === 'open' ? 'o' : status === 'addressed' ? '✓' : '×';
       const loc =
         f.line !== undefined ? `${sanitizeOneLine(f.path)}:${f.line}` : `${sanitizeOneLine(f.path)} [unanchored]`;
-      const posted = openMarkers.has(f.fingerprint) ? ' [GH]' : '';
+      const posted =
+        openMarkers.has(f.fingerprint) || model.postedSummaryFingerprints?.has(f.fingerprint) ? ' [GH]' : '';
       const row = `${ptr} ${box} [${f.priority}][${st}]${posted} ${sanitizeOneLine(f.title)}`;
-      out.push(isSel ? s.selectedRow(fitStyled(row, w)) : fitStyled(row, w));
-      out.push(s.dim(fitStyled(`    ${loc} · ${f.lens} · #${f.fingerprint.slice(0, 6)}`, w)));
+      return [
+        isSel ? s.selectedRow(fitStyled(row, w)) : fitStyled(row, w),
+        s.dim(fitStyled(`    ${loc} · ${f.lens} · #${f.fingerprint.slice(0, 6)}`, w)),
+      ];
     });
-    return out;
+    return sliceListWindow({ blocks, cursor: clampedCursor, height: maxHeight, width: w, style: s });
   };
 
   const detailLinesFor = (w: number): string[] => {
     const out: string[] = [];
     const status = localState.findingTriage[selected.fingerprint] ?? 'open';
-    const posted = openMarkers.has(selected.fingerprint);
+    const postedInline = openMarkers.has(selected.fingerprint);
+    const postedSummary = model.postedSummaryFingerprints?.has(selected.fingerprint) ?? false;
     const statusBadge =
       status === 'open'
         ? s.warn('LOCAL: OPEN')
         : status === 'addressed'
           ? s.ok('LOCAL: ADDRESSED')
           : s.dim('LOCAL: DISMISSED');
-    const ghBadge = posted ? s.info('GITHUB: OPEN THREAD (deduped)') : s.dim('GITHUB: NOT POSTED');
+    const ghBadge = postedInline
+      ? s.info('GITHUB: OPEN THREAD (deduped)')
+      : postedSummary
+        ? s.info('GITHUB: POSTED IN SUMMARY')
+        : s.dim('GITHUB: NOT POSTED');
 
     out.push(`${s.severity(selected.priority, ` ${selected.priority} `)} ${s.bold(sanitizeOneLine(selected.title))}`);
     out.push(`${statusBadge}  ·  ${ghBadge}`);
@@ -841,23 +934,23 @@ function renderFindingsTab(model: RenderModel, bodyHeight: number): string[] {
   if (wide) {
     const leftW = Math.min(46, Math.max(34, Math.floor(cols * 0.4)));
     const rightW = Math.max(20, cols - leftW - 3);
-    const left = listLinesFor(leftW);
+    const left = listLinesFor(leftW, remaining);
     const rightAll = detailLinesFor(rightW);
-    const scroll = Math.min(model.detailScroll, Math.max(0, rightAll.length - remaining));
-    const right = rightAll.slice(scroll, scroll + remaining);
+    const right = sliceWithScrollHint(rightAll, model.detailScroll, remaining, rightW, s);
     const sep = s.border(s.ascii ? ' | ' : ' │ ');
     for (let i = 0; i < remaining; i++) {
       lines.push(`${fitStyled(left[i] ?? '', leftW)}${sep}${fitStyled(right[i] ?? '', rightW)}`);
     }
   } else {
-    const left = listLinesFor(cols);
+    const maxListCap = Math.max(4, Math.floor(remaining * 0.4));
+    const left = listLinesFor(cols, maxListCap);
     const detailAll = detailLinesFor(cols);
-    const listCap = Math.min(left.length, Math.max(4, Math.floor(remaining * 0.4)));
+    const listCap = Math.min(left.length, maxListCap);
     for (let i = 0; i < listCap; i++) lines.push(fitStyled(left[i] ?? '', cols));
     lines.push(rule(cols, s));
     const detailSpace = Math.max(3, remaining - listCap - 1);
-    const scroll = Math.min(model.detailScroll, Math.max(0, detailAll.length - detailSpace));
-    for (let i = 0; i < detailSpace; i++) lines.push(fitStyled(detailAll[scroll + i] ?? '', cols));
+    const visibleDetail = sliceWithScrollHint(detailAll, model.detailScroll, detailSpace, cols, s);
+    for (let i = 0; i < detailSpace; i++) lines.push(fitStyled(visibleDetail[i] ?? '', cols));
   }
 
   return lines;
@@ -1041,7 +1134,6 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
       s.warn('Explicit confirmation required before writing to GitHub:'),
       `Target: ${loc} · commit ${snapshot.pr.headSha.slice(0, 7)}`,
       ...(mode.inReplyToId !== undefined ? [`In reply to thread: #${mode.inReplyToId}`] : []),
-      ...(mode.findingFingerprint ? [`Dedup marker: dad:${mode.findingFingerprint}`] : []),
       '',
       ...wrapPlain(mode.body, boxW - 4),
       '',
@@ -1056,6 +1148,65 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
     }
     inner.push(s.bold('Press y to publish to GitHub, or n / Esc to cancel.'));
     pushBox('Confirm GitHub Comment', inner);
+  } else if (mode.kind === 'confirmPostFindings') {
+    const prRef = `${sanitizeOneLine(snapshot.pr.owner)}/${sanitizeOneLine(snapshot.pr.repo)}#${snapshot.pr.number}`;
+    const total = mode.inline.length + mode.fallback.length;
+    const parts: string[] = [];
+    if (mode.inline.length > 0) parts.push(`${mode.inline.length} inline`);
+    if (mode.fallback.length > 0) parts.push(`${mode.fallback.length} in summary`);
+    if (mode.skippedDuplicates > 0) {
+      parts.push(`${mode.skippedDuplicates} duplicate${mode.skippedDuplicates === 1 ? '' : 's'} skipped`);
+    }
+    const inner: string[] = [
+      s.warn('Explicit confirmation required before writing to GitHub:'),
+      `Target: ${prRef} · commit ${snapshot.pr.headSha.slice(0, 7)}`,
+      `Action: Batched COMMENT review (${parts.join(', ')})`,
+      '',
+    ];
+    if (total === 1) {
+      const single = mode.inline[0] ?? mode.fallback[0]!;
+      const isInline = mode.inline.length === 1;
+      inner.push(
+        isInline
+          ? `Location: ${sanitizeOneLine(single.path)}:${single.line} (RIGHT) · marker dad:${single.fingerprint}`
+          : `Location: ${sanitizeOneLine(single.path)}${single.line !== undefined ? `:${single.line}` : ''} [review summary fallback]`,
+      );
+      inner.push('');
+      inner.push(`${s.severity(single.priority, ` ${single.priority} `)} ${s.bold(sanitizeOneLine(single.title))}`);
+      const previewBudget = Math.max(2, bodyHeight - 12);
+      const bodyLines = [
+        ...wrapPlain(single.why, boxW - 4),
+        ...(single.fix ? ['', ...wrapPlain(`Suggested fix: ${single.fix}`, boxW - 4).map((l) => s.ok(l))] : []),
+      ];
+      for (const l of bodyLines.slice(0, previewBudget)) inner.push(l);
+      if (bodyLines.length > previewBudget) inner.push(s.dim('...'));
+    } else {
+      const previewItems = [
+        ...mode.inline.map((f) => ({ f, fallback: false })),
+        ...mode.fallback.map((f) => ({ f, fallback: true })),
+      ];
+      const maxBullets = Math.max(2, Math.min(6, bodyHeight - (mode.fallback.length > 0 ? 11 : 9)));
+      for (const { f, fallback } of previewItems.slice(0, maxBullets)) {
+        const loc = f.line !== undefined ? `${sanitizeOneLine(f.path)}:${f.line}` : sanitizeOneLine(f.path);
+        const tag = fallback ? s.dim(' [summary]') : '';
+        inner.push(
+          fitStyled(
+            `• ${s.severity(f.priority, ` ${f.priority} `)} ${loc}${tag}  ${sanitizeOneLine(f.title)}`,
+            boxW - 4,
+          ),
+        );
+      }
+      if (previewItems.length > maxBullets) {
+        inner.push(s.dim(`  ...and ${previewItems.length - maxBullets} more`));
+      }
+      if (mode.fallback.length > 0) {
+        inner.push('');
+        inner.push(s.dim('Findings outside diff hunks are included in the review summary body.'));
+      }
+    }
+    inner.push('');
+    inner.push(s.bold('Press y to publish to GitHub, or n / Esc to cancel.'));
+    pushBox('Confirm GitHub Review', inner);
   } else if (mode.kind === 'confirmResolveThread') {
     const verb = mode.resolve ? 'Resolve' : 'Unresolve';
     const inner: string[] = [
@@ -1131,11 +1282,12 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
   } else if (mode.kind === 'help') {
     const inner: string[] = [
       s.accentBold('Navigation'),
-      '  1/2/3       Switch tabs: Findings · Overview · Recap',
-      '  j/k or ↑/↓  Move selection   J/K or PgUp/PgDn  Scroll detail pane',
+      '  1/2/3 / Tab Switch tabs: Findings · Overview · Recap (Shift+Tab back)',
+      '  j/k or ↑/↓  Move selection   g / G  First / last item',
+      '  J/K / ^D/^U Scroll detail pane (also PgUp / PgDn)',
       '  [ / ]       Step diff line cursor   V  Toggle multi-line range   F  Chapters / All Files',
       '  Enter       Expand/collapse suppressed mechanical chapter',
-      '  t           Cycle warm dad accent palette',
+      '  o           Open PR (or current finding diff) in browser   t  Cycle accent',
       '',
       s.accentBold('Findings & Copy to Agent (clipboard)'),
       '  Space / A   Toggle [x] selection on current finding / all in filter',
@@ -1145,12 +1297,12 @@ function renderModalLines(model: RenderModel, bodyHeight: number): string[] {
       '  v / Space   Toggle chapter reviewed locally (on Overview tab)',
       '',
       s.accentBold('Published GitHub Actions (always require explicit confirmation)'),
+      '  p           Post [x] checked findings (or current) as one batched COMMENT review',
       '  r           Reply to active GitHub inline thread   x  Resolve/unresolve thread (GraphQL)',
       '  C           Post new line or range comment (Ctrl+G: $EDITOR · Ctrl+D: stage draft)',
-      '  p           Post verified finding inline (with marker deduplication)',
       '  W           Submit batched GitHub review (Approve / Request Changes / Comment)',
       '  S           Sync live GitHub state now   !  Demo simulated sync events',
-      '  q           Quit',
+      '  ? / Esc     Toggle help / close modal   q  Quit',
     ];
     pushBox('dad Help', inner);
   }
@@ -1298,19 +1450,35 @@ export function renderFrame(model: RenderModel): string[] {
   const checkedCount = model.checkedFindings
     ? review.findings.filter((f) => model.checkedFindings!.has(f.fingerprint)).length
     : 0;
+  const openMarkers = openFindingMarkers(model.threads);
+  const postableChecked = model.checkedFindings
+    ? review.findings.filter(
+        (f) =>
+          model.checkedFindings!.has(f.fingerprint) &&
+          !openMarkers.has(f.fingerprint) &&
+          !model.postedSummaryFingerprints?.has(f.fingerprint),
+      ).length
+    : 0;
+  const isLocal = snapshot.source === 'local';
   const copyAllLabel = checkedCount > 0 ? `c copy (${checkedCount})` : 'c copy';
+  const postAllLabel = checkedCount > 0 ? `p post (${postableChecked})` : 'p post';
+  const postShortLabel = checkedCount > 0 ? `p (${postableChecked})` : 'p';
   const footerHints =
     model.mode.kind === 'browsing'
       ? model.activeTab === 'findings'
         ? cols >= 100
-          ? `1/2/3 · Space/A · ${copyAllLabel} · y 1 · f filter · d/a/u · p/C/W${demoHint} · ? · ${quitHint}`
-          : `1/2/3 · Space/A · ${copyAllLabel} · y 1 · d/a/u · p/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+          ? isLocal
+            ? `1/2/3 · Space/A · ${copyAllLabel} · y 1 · f filter · d/a/u · C draft${demoHint} · ? · ${quitHint}`
+            : `1/2/3 · Space/A · ${copyAllLabel} · ${postAllLabel} · y 1 · f filter · d/a/u · C/W · o${demoHint} · ? · ${quitHint}`
+          : isLocal
+            ? `1/2/3 · Space/A · ${copyAllLabel} · y 1 · d/a/u · C${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
+            : `1/2/3 · Space/A · ${copyAllLabel} · ${postShortLabel} · d/a/u · C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
         : model.activeTab === 'overview'
           ? cols >= 100
-            ? `1/2/3 · [/] line · V range · F files · v rev · ${copyAllLabel} · r/x/C/W · S${demoHint} · ? · ${quitHint}`
+            ? `1/2/3 · [/] line · V range · F files · v rev · ${copyAllLabel} · r/x/C/W${isLocal ? '' : ' · o'} · S${demoHint} · ? · ${quitHint}`
             : `1/2/3 · j/k · [/] · F · ${copyAllLabel} · r/x/C/W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
           : cols >= 100
-            ? `1/2/3 · j/k · g refresh · ${copyAllLabel} · W review · S sync${demoHint} · ? · ${quitHint}`
+            ? `1/2/3 · j/k · g refresh · ${copyAllLabel} · W review${isLocal ? '' : ' · o'} · S sync${demoHint} · ? · ${quitHint}`
             : `1/2/3 · j/k · g · ${copyAllLabel} · W${demoShort} · ? · ${model.returnToDashboard ? 'q/Q' : 'q'}`
       : 'Esc back/cancel · q quit';
   const footer = fitStyled(s.dim(footerHints), cols);

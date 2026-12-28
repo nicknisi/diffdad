@@ -109,12 +109,13 @@ Dashboard keys:
   e           Edit ~/.config/dad/config.json     D      Offline demo   t  Accent   ?  Help   q  Quit
 
 PR workbench keys:
-  1 / 2 / 3   Findings · Overview · Recap        Space / A  Check finding / all in filter
-  c / y / Y   Copy fix prompt (checked/current)  d / a / u  Triage finding (dismiss/addressed/open)
-  j / k       Move selection                     f          Filter findings (all/open/handled)
+  1/2/3 / Tab Findings · Overview · Recap        Space / A  Check finding / all in filter
+  c / y / Y   Copy fix prompt (checked/current)  p          Post checked findings as GitHub review
+  j / k / g/G Move selection / top-bottom        J/K /^D/^U Scroll detail pane
+  d / a / u   Triage finding (dismiss/addr/open) f          Filter findings (all/open/handled)
   [ / ] / V   Diff line cursor & range           F          Toggle Chapters / All Files raw diff
   v / Space   Toggle chapter reviewed (Overview) r / x      Reply / resolve GitHub thread
-  C           New line/range comment ($EDITOR)   p          Post verified finding (deduped)
+  C           New line/range comment ($EDITOR)   o          Open PR / finding diff in browser
   W           Submit batched GitHub review       S          Sync live GitHub state   q/Q  Back/Quit
 `;
 
@@ -745,6 +746,7 @@ export async function runCli(
       targetLabel: 'workos/authkit-node#412 (demo)',
       backendNote: 'offline fixture',
       preloadRecap: false,
+      ...(runtime.openBrowser ? { openBrowser: runtime.openBrowser } : {}),
     });
     const outcome = await session.done;
     if (!returnToDashboard) runtime.stdout(`${DAD_COPY.tagline}\n`);
@@ -847,6 +849,7 @@ export async function runCli(
       preloadRecap: false,
       progressiveReview: !parsed.values['no-ai'],
       pollIntervalMs: livePollMs,
+      ...(runtime.openBrowser ? { openBrowser: runtime.openBrowser } : {}),
     });
     const outcome = await session.done;
     if (!returnToDashboard) runtime.stdout(`${DAD_COPY.tagline}\n`);

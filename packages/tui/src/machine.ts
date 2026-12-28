@@ -1,4 +1,4 @@
-import type { LiveConflictNotice } from './types.ts';
+import type { LiveConflictNotice, VerifiedFinding } from './types.ts';
 
 export type ReviewSubmitEvent = 'APPROVE' | 'REQUEST_CHANGES' | 'COMMENT';
 
@@ -33,8 +33,13 @@ export type DadTuiMode =
       readonly startSide?: 'LEFT' | 'RIGHT';
       readonly inReplyToId?: number;
       readonly body: string;
-      readonly findingFingerprint?: string;
       readonly conflict: LiveConflictNotice | null;
+    }
+  | {
+      readonly kind: 'confirmPostFindings';
+      readonly inline: readonly VerifiedFinding[];
+      readonly fallback: readonly VerifiedFinding[];
+      readonly skippedDuplicates: number;
     }
   | {
       readonly kind: 'confirmResolveThread';
@@ -82,12 +87,10 @@ export type DadTuiEvent =
   | { readonly type: 'replyConflict'; readonly notice: LiveConflictNotice }
   | { readonly type: 'requestConfirmComment' }
   | {
-      readonly type: 'openConfirmFindingPost';
-      readonly path: string;
-      readonly line: number;
-      readonly side: 'LEFT' | 'RIGHT';
-      readonly body: string;
-      readonly findingFingerprint: string;
+      readonly type: 'openConfirmFindingsPost';
+      readonly inline: readonly VerifiedFinding[];
+      readonly fallback: readonly VerifiedFinding[];
+      readonly skippedDuplicates: number;
     }
   | {
       readonly type: 'openConfirmResolveThread';
@@ -120,7 +123,12 @@ export type DadTuiEffect =
       readonly startSide?: 'LEFT' | 'RIGHT';
       readonly inReplyToId?: number;
       readonly body: string;
-      readonly findingFingerprint?: string;
+    }
+  | {
+      readonly type: 'executePostFindings';
+      readonly inline: readonly VerifiedFinding[];
+      readonly fallback: readonly VerifiedFinding[];
+      readonly skippedDuplicates: number;
     }
   | {
       readonly type: 'saveStagedDraft';
@@ -177,7 +185,7 @@ const ALL_IGNORED: { readonly [T in DadTuiEvent['type']]: Ignore } = {
   editText: IGNORE,
   replyConflict: IGNORE,
   requestConfirmComment: IGNORE,
-  openConfirmFindingPost: IGNORE,
+  openConfirmFindingsPost: IGNORE,
   openConfirmResolveThread: IGNORE,
   confirmOutbound: IGNORE,
   stageComposerDraft: IGNORE,
@@ -211,15 +219,11 @@ export const DAD_TUI_STATES: DadTuiMachineTable = {
       draftText: event.initialText ?? '',
       conflict: null,
     }),
-    openConfirmFindingPost: (_state, event) => ({
-      kind: 'confirmPostComment',
-      mode: 'new',
-      path: event.path,
-      line: event.line,
-      side: event.side,
-      body: event.body,
-      findingFingerprint: event.findingFingerprint,
-      conflict: null,
+    openConfirmFindingsPost: (_state, event) => ({
+      kind: 'confirmPostFindings',
+      inline: event.inline,
+      fallback: event.fallback,
+      skippedDuplicates: event.skippedDuplicates,
     }),
     openConfirmResolveThread: (_state, event) => ({
       kind: 'confirmResolveThread',
@@ -317,7 +321,21 @@ export const DAD_TUI_STATES: DadTuiMachineTable = {
           ...(state.startSide !== undefined ? { startSide: state.startSide } : {}),
           ...(state.inReplyToId !== undefined ? { inReplyToId: state.inReplyToId } : {}),
           body: state.body,
-          ...(state.findingFingerprint ? { findingFingerprint: state.findingFingerprint } : {}),
+        },
+      ),
+  },
+  confirmPostFindings: {
+    ...ALL_IGNORED,
+    quit: CLOSE_CLEAN,
+    closeModal: () => ({ kind: 'browsing' }),
+    confirmOutbound: (state) =>
+      emit(
+        { kind: 'browsing' },
+        {
+          type: 'executePostFindings',
+          inline: state.inline,
+          fallback: state.fallback,
+          skippedDuplicates: state.skippedDuplicates,
         },
       ),
   },
