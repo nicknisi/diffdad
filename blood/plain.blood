@@ -458,7 +458,7 @@ pub fn format_plain_review_at(
             if !collapse.collapsed {
                 for r in chapter.hunks {
                     let hunk_header = hunk_header_for(snapshot.files, r.file, r.hunk_index)
-                    lines.push("   - ${dad.sanitize.sanitize_one_line(r.file)} ${hunk_header}")
+                    lines.push("   - ${dad.sanitize.sanitize_one_line(r.file)} ${dad.sanitize.sanitize_one_line(hunk_header)}")
                     if r.note is .Some(note) {
                         lines.push("     Note: ${dad.sanitize.sanitize_one_line(note)}")
                     }
@@ -485,7 +485,7 @@ pub fn format_plain_review_at(
             let plural = if uncovered.len() == 1 { "" } else { "s" }
             lines.push(style_warn("## Not in the story (${uncovered.len()} uncovered hunk${plural})", color, truecolor))
             for item in uncovered {
-                lines.push("- ${dad.sanitize.sanitize_one_line(item.file)} ${item.hunk.header}")
+                lines.push("- ${dad.sanitize.sanitize_one_line(item.file)} ${dad.sanitize.sanitize_one_line(item.hunk.header)}")
             }
         }
         lines.push("")

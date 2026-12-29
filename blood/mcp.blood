@@ -861,6 +861,22 @@ priv fn resource_read_result(uri: str, content: str) -> str {
 // Review / story / recap tools
 // =========================================================================
 
+priv fn allow_local_repo_mcp(snapshot: dad.PrSnapshot, cwd: str) -> bool needs { std.sys.Process } {
+    if cwd.trim().len() == 0 {
+        return false
+    }
+    if snapshot.source == "local" {
+        return true
+    }
+    match dad.github.infer_repo_from_git(cwd) {
+        .Some(slug) => {
+            std.text.ascii_lower_str(slug.owner) == std.text.ascii_lower_str(snapshot.pr.owner)
+                && std.text.ascii_lower_str(slug.repo) == std.text.ascii_lower_str(snapshot.pr.repo)
+        }
+        .None => false
+    }
+}
+
 priv fn run_review(
     args: Option<std.json.Cursor>,
     cwd: str,
@@ -869,7 +885,9 @@ priv fn run_review(
 ) -> dad.ReviewResult needs {
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient
 } fails { dad.DadError } {
-    let opts = review_options(args, cwd.clone(), dismissals_of(st))
+    let allow_local = allow_local_repo_mcp(snapshot, cwd)
+    let eff_cwd = if allow_local { cwd.clone() } else { "" }
+    let opts = review_options(args, eff_cwd.clone(), dismissals_of(st))
     if arg_bool(args, "noAi") ?? false {
         let (review, _state) = dad.review.run_heuristic_review(snapshot, opts)
         return review
@@ -877,8 +895,8 @@ priv fn run_review(
     let backend = backend_arg(args)
     let model = arg_str(args, "model")
     let thinking = arg_str(args, "thinking")
-    let tools = model_tools(args)
-    let run_cwd = cwd.clone()
+    let tools: Vec<str> = if allow_local { model_tools(args) } else { [] }
+    let run_cwd = eff_cwd.clone()
     let attempt = try dad.review.run_live_review(snapshot.clone(), opts, { (system: str, user: str) -> Result<str, dad.DadError> => {
         let req = dad.backends.ModelRequest {
             backend: backend.clone()

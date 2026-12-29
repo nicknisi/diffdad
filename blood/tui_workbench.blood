@@ -101,12 +101,12 @@ priv fn safe_term(s: str) -> str {
 }
 
 priv fn sha_short(sha: str) -> str {
-    let n = std.num.min(SHORT_SHA_LEN, sha.len())
+    let n = sha.floor_char_boundary(std.num.min(SHORT_SHA_LEN, sha.len()))
     sha[..n].clone()
 }
 
 priv fn fp_short(fp: str) -> str {
-    let n = std.num.min(6, fp.len())
+    let n = fp.floor_char_boundary(std.num.min(6, fp.len()))
     fp[..n].clone()
 }
 
@@ -722,7 +722,7 @@ priv fn push_finding_context(mut rows: Vec<DiffRow>, s: WorkbenchState, f: dad.V
         }
         i += 1
     }
-    if !rendered {
+    if !rendered && file.hunks.len() > 0 {
         push_hunk_rows(mut rows, file.file, file.hunks[0])
     }
 }
@@ -1761,8 +1761,19 @@ pub fn handle_workbench_event(mut s: WorkbenchState, ev: terminal.Event) -> bool
 }
 
 priv fn handle_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
+    if key(ev, 'c', terminal.MOD_CTRL) {
+        s.quit_requested = true
+        return true
+    }
+    if s.show_help {
+        if key(ev, 'q', 0) || key(ev, 'Q', 0) {
+            s.quit_requested = true
+            return true
+        }
+        s.show_help = false
+        return false
+    }
     if key(ev, terminal.KEY_ESCAPE, 0) ||
-        key(ev, 'c', terminal.MOD_CTRL) ||
         key(ev, 'q', 0) ||
         key(ev, 'Q', 0) {
         s.quit_requested = true

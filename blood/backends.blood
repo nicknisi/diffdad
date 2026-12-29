@@ -622,8 +622,40 @@ priv fn codex_effort(thinking: Option<str>) -> Option<str> {
     .None
 }
 
+priv fn map_claude_tool(name: str) -> str {
+    let low = std.text.ascii_lower_str(name.trim())
+    if low == "read" {
+        return "Read"
+    }
+    if low == "grep" {
+        return "Grep"
+    }
+    if low == "find" || low == "glob" {
+        return "Glob"
+    }
+    name.trim()
+}
+
+priv fn claude_disallowed_tools() -> Vec<str> {
+    let out: Vec<str> = [
+        "Read(./.git/**)",
+        "Grep(./.git/**)",
+        "Read(./**/.git/**)",
+        "Grep(./**/.git/**)",
+    ]
+    for pat in dad.rules.claude_disallowed_guideline_patterns() {
+        out.push("Read(${pat})")
+        out.push("Grep(${pat})")
+    }
+    out
+}
+
 priv fn claude_args(model: Option<str>, thinking: Option<str>, tools: Vec<str>, system: str) -> Vec<str> {
-    let tools_csv = if tools.len() > 0 { std.text.join(tools, ",") } else { "" }
+    let mapped_tools: Vec<str> = []
+    for t in tools {
+        mapped_tools.push(map_claude_tool(t))
+    }
+    let tools_csv = if mapped_tools.len() > 0 { std.text.join(mapped_tools, ",") } else { "" }
     let system_prompt = if system.trim().len() > 0 { system.clone() } else { DIRECT_SYSTEM_PROMPT }
     let out: Vec<str> = [
         "-p",
@@ -640,6 +672,8 @@ priv fn claude_args(model: Option<str>, thinking: Option<str>, tools: Vec<str>, 
         system_prompt,
         "--tools",
         tools_csv.clone(),
+        "--disallowedTools",
+        std.text.join(claude_disallowed_tools(), ","),
     ]
     if tools_csv.len() > 0 {
         out.push("--allowedTools")

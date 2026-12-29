@@ -284,6 +284,8 @@ priv fn dashboard_hints(cols: u64) -> Vec<tui.kit.KeyHint> {
     hints.push(tui.kit.KeyHint { key: "l", label: "local" })
     if cols >= 96 {
         hints.push(tui.kit.KeyHint { key: "r", label: "refresh" })
+        hints.push(tui.kit.KeyHint { key: "o", label: "open" })
+        hints.push(tui.kit.KeyHint { key: "e", label: "config" })
         hints.push(tui.kit.KeyHint { key: "D", label: "demo" })
         hints.push(tui.kit.KeyHint { key: "?", label: "help" })
     }
@@ -291,11 +293,19 @@ priv fn dashboard_hints(cols: u64) -> Vec<tui.kit.KeyHint> {
     hints
 }
 
+priv fn dashboard_accent(s: DashboardState, th: tui.Theme) -> tui.Color {
+    if !s.color {
+        return th.accent.foreground
+    }
+    let palette = dad.brand.get_accent_palette(s.accent_id)
+    tui.Color.rgb(palette.primary.r, palette.primary.g, palette.primary.b)
+}
+
 pub fn draw_dashboard(s: DashboardState, mut v: tui.View<DashboardMsg>) {
     let th = v.theme()
     let cols = v.width().to_u64()
     let rows = v.height().to_u64()
-    let accent = th.accent.foreground
+    let accent = dashboard_accent(s, th)
     let list = filtered_prs(s)
     let list_n = list.len()
 

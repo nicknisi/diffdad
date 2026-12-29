@@ -41,7 +41,7 @@ priv struct GreptileConfigFile {
 
 /// Single source of truth for guideline file glob patterns so working-tree edits cannot
 /// tamper with base-ref review rules.
-priv fn claude_disallowed_guideline_patterns() -> Vec<str> {
+pub fn claude_disallowed_guideline_patterns() -> Vec<str> {
     let patterns: Vec<str> = [
         "AGENTS.md",
         "**/AGENTS.md",

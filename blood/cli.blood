@@ -615,6 +615,38 @@ fn pr_key_of(snapshot: dad.PrSnapshot) -> str {
     dad.pr_key(snapshot.pr.owner.clone(), snapshot.pr.repo.clone(), snapshot.pr.number)
 }
 
+priv fn can_use_local_repo_for_snapshot(snapshot: dad.PrSnapshot, cwd: str) -> bool needs { std.sys.Process } {
+    if cwd.trim().len() == 0 {
+        return false
+    }
+    if snapshot.source == "local" {
+        return true
+    }
+    match dad.github.infer_repo_from_git(cwd) {
+        .Some(slug) => {
+            std.text.ascii_lower_str(slug.owner) == std.text.ascii_lower_str(snapshot.pr.owner)
+                && std.text.ascii_lower_str(slug.repo) == std.text.ascii_lower_str(snapshot.pr.repo)
+        }
+        .None => false
+    }
+}
+
+priv fn format_fallback_review_body(fallback: Vec<dad.VerifiedFinding>) -> str {
+    let lines: Vec<str> = ["Additional findings outside diff hunks:", ""]
+    for f in fallback {
+        let loc = match f.line {
+            .Some(l) => "${f.path}:${l}"
+            .None => f.path.clone()
+        }
+        let fix_tail = match f.fix {
+            .Some(fx) if fx.trim().len() > 0 => " Fix: ${fx.trim()}"
+            _ => ""
+        }
+        lines.push("- **${f.priority}** `${loc}` — **${f.title}**: ${f.why}${fix_tail} ${dad.hash.inline_marker(f.fingerprint)}")
+    }
+    std.text.join(lines, "\n")
+}
+
 /// Runs (or replays from cache) the review, story and recap for one snapshot.
 pub fn run_review_pipeline(
     snapshot: dad.PrSnapshot,
@@ -631,7 +663,9 @@ pub fn run_review_pipeline(
         .Some(v) => v
         .None => []
     }
-    let traces: Vec<dad.TraceSessionSummary> = if cwd.len() > 0 {
+    let allow_local_repo = can_use_local_repo_for_snapshot(snapshot, cwd)
+    let effective_cwd = if allow_local_repo { cwd.clone() } else { "" }
+    let traces: Vec<dad.TraceSessionSummary> = if allow_local_repo {
         dad.trace.scan_local_traces(cwd, 3)
     } else {
         []
@@ -645,10 +679,10 @@ pub fn run_review_pipeline(
     }
 
     let opts = dad.review.ReviewOptions {
-        cwd: cwd.clone()
+        cwd: effective_cwd.clone()
         base_ref: base_ref
         quick: parsed.quick
-        no_tools: parsed.no_tools
+        no_tools: parsed.no_tools || !allow_local_repo
         impact_mode: parsed.impact.clone()
         types: parsed.types.clone()
         context_override: parsed.context.clone()
@@ -677,7 +711,7 @@ pub fn run_review_pipeline(
     let core_state_o: Option<dad.CoreReviewState> = .None
 
     if resolved is .Some(backend) {
-        let tools: Vec<str> = if parsed.no_tools {
+        let tools: Vec<str> = if parsed.no_tools || !allow_local_repo {
             []
         } else {
             ["read", "grep", "find"]
@@ -1295,6 +1329,27 @@ pub fn dispatch_cli(
                 }
             }
         }
+        if plan.fallback.len() > 0 {
+            let summary_input = dad.github.SubmitReviewInput {
+                event: "COMMENT"
+                body: format_fallback_review_body(plan.fallback)
+                comments: []
+            }
+            match (try dad.github.submit_review(
+                target,
+                token,
+                GITHUB_API,
+                snapshot.pr.head_sha,
+                snapshot.files,
+                summary_input,
+            )) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    write_stderr_line("dad post inline: ${e.message}")
+                    return InteractiveRequest.None(1)
+                }
+            }
+        }
         write_stdout("Posted ${posted} inline comment(s) (skipped ${plan.skipped} duplicate(s), ${plan.fallback.len()} in summary): ${snapshot.pr.url}\n")
         return InteractiveRequest.None(0)
     }
@@ -1325,8 +1380,9 @@ pub fn dispatch_cli(
         }
     }
 
-    // 8. `dad local` / `dad --local`
-    if sub == "local" || parsed.local {
+    // 8. `dad local` / `dad --local` / bare CI invocation (`dad --base ... --comment/--state/--json/--plain`)
+    let implicit_local = sub.len() == 0 && (parsed.base.is_some() || parsed.comment || parsed.state.is_some() || parsed.json || parsed.plain)
+    if sub == "local" || parsed.local || implicit_local {
         let snapshot = match (try dad.github.fetch_local_git_snapshot(cwd, parsed.base.clone())) {
             .Ok(value) => value
             .Err(e) => {
