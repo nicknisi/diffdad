@@ -1505,12 +1505,12 @@ pub fn dispatch_cli(
     }
 
     // 9. `dad <pr-url | owner/repo#123 | #123>` (and `dad review <ref>`)
+    if sub == "review" && parsed.positionals.len() < 2 {
+        write_stderr_line("dad review: provide a PR reference such as `dad review owner/repo#123` or a GitHub PR URL.")
+        return InteractiveRequest.None(2)
+    }
     let ref_input: str = if sub == "review" {
-        if parsed.positionals.len() > 1 {
-            parsed.positionals[1].clone()
-        } else {
-            ""
-        }
+        parsed.positionals[1].clone()
     } else {
         sub.clone()
     }

@@ -1430,7 +1430,15 @@ pub fn submit_review(
         })
     }
 
-    let wire_body: Option<str> = if input.body.trim().len() > 0 { .Some(input.body.clone()) } else { .None }
+    let body_trimmed = input.body.trim()
+    if input.event == "REQUEST_CHANGES" && body_trimmed.len() == 0 {
+        fail dad.dad_err("Cannot submit REQUEST_CHANGES review without a summary body.")
+    }
+    if input.event == "COMMENT" && body_trimmed.len() == 0 && wire_comments.len() == 0 {
+        fail dad.dad_err("Cannot submit COMMENT review without a summary body or inline comments (use APPROVE for an empty approval).")
+    }
+
+    let wire_body: Option<str> = if body_trimmed.len() > 0 { .Some(input.body.clone()) } else { .None }
     let wire_comment_list: Option<Vec<ReviewCommentPayload>> = if wire_comments.len() > 0 {
         .Some(wire_comments)
     } else {

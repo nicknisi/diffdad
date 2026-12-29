@@ -550,3 +550,50 @@ test "workbench handles Kitty shifted ? / ! and ignores key releases and bare mo
     assert !handle_workbench_event(mut state, bare_shift)
     assert state.modal_input == ""
 }
+
+test "W modal validates empty COMMENT/REQUEST_CHANGES, allows Tab cycling and digits in summary" {
+    let state = browsing_state()
+    assert !handle_workbench_event(mut state, pkey('W', 0))
+    assert state.active_modal == "review"
+    assert state.review_event == "COMMENT"
+
+    // Empty COMMENT with 0 staged drafts must keep the modal open instead of sending 422.
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_ENTER, 0))
+    assert state.active_modal == "review"
+    assert state.status_msg.contains("COMMENT")
+
+    // Tab cycles COMMENT -> REQUEST_CHANGES; empty REQUEST_CHANGES also stays open.
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_TAB, 0))
+    assert state.review_event == "REQUEST_CHANGES"
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_ENTER, 0))
+    assert state.active_modal == "review"
+    assert state.status_msg.contains("REQUEST_CHANGES")
+
+    // Tab cycles REQUEST_CHANGES -> APPROVE; typing text with digits 1/2/3 must NOT flip event.
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_TAB, 0))
+    assert state.review_event == "APPROVE"
+    assert !handle_workbench_event(mut state, pkey('o', 0))
+    assert !handle_workbench_event(mut state, pkey('k', 0))
+    assert !handle_workbench_event(mut state, pkey('2', 0))
+    assert !handle_workbench_event(mut state, pkey('3', 0))
+    assert state.review_event == "APPROVE"
+    assert state.modal_input == "ok23"
+
+    // Clearing text and submitting empty APPROVE closes modal cleanly.
+    state.modal_input = ""
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_ENTER, 0))
+    assert state.active_modal == ""
+}
+
+test "Overview C targets current chapter/file rather than stale tab-1 finding" {
+    let state = browsing_state()
+    assert !handle_workbench_event(mut state, pkey('2', 0))
+    assert !handle_workbench_event(mut state, pkey('F', 0))
+    assert state.all_files_mode
+    // Move to the last file in All Files mode and open compose modal.
+    assert !handle_workbench_event(mut state, pkey('G', 0))
+    let expected_file = state.snapshot.files[state.selected_file].file.clone()
+    assert !handle_workbench_event(mut state, pkey('C', 0))
+    assert state.active_modal == "compose"
+    assert state.compose_path == expected_file
+}

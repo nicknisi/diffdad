@@ -571,6 +571,42 @@ test "submit_review refuses batched comments outside the diff" {
     }
 }
 
+test "submit_review validates empty COMMENT and REQUEST_CHANGES before HTTP and allows empty APPROVE" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        match try submit_review(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), SubmitReviewInput {
+            event: "COMMENT"
+            body: "   "
+            comments: []
+        }) {
+            .Ok(_) => fail dad.dad_err("expected empty COMMENT review to fail before HTTP")
+            .Err(e) => assert e.message.contains("without a summary body")
+        }
+        match try submit_review(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), SubmitReviewInput {
+            event: "REQUEST_CHANGES"
+            body: ""
+            comments: []
+        }) {
+            .Ok(_) => fail dad.dad_err("expected empty REQUEST_CHANGES review to fail before HTTP")
+            .Err(e) => assert e.message.contains("without a summary body")
+        }
+        assert MockHttp.requests().len() == 0u64
+
+        MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7/reviews", 200u64, SUBMITTED_REVIEW_JSON)
+        let posted = submit_review(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), SubmitReviewInput {
+            event: "APPROVE"
+            body: ""
+            comments: []
+        })?
+        assert posted.len() == 0u64
+        let log = MockHttp.requests()
+        assert log.len() == 1u64
+        assert log[0].contains("\"event\":\"APPROVE\"")
+        assert !log[0].contains("\"body\"")
+        assert !log[0].contains("\"comments\"")
+    }
+}
+
 test "resolve_thread round-trips the GraphQL mutation" {
     provide { MockHttpMem, MockHttpClient } {
         MockHttp.reset()

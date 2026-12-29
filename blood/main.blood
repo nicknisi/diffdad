@@ -623,6 +623,7 @@ priv fn run_dashboard_loop(
     let config_warning = initial_config_warning.clone()
     let backend_label = initial_backend_label.clone()
     let memory: Option<dad.ui.dashboard.DashboardMemory> = .None
+    let next_status: str = ""
 
     while true {
         let token_opt: Option<str> = (try dad.github.resolve_github_token()).ok()
@@ -639,6 +640,10 @@ priv fn run_dashboard_loop(
             color,
             ascii,
         )
+        if next_status.len() > 0 {
+            state.status_msg = next_status.clone()
+            next_status = ""
+        }
 
         let wake = terminal.WakeChannel.open()
         let waker = wake.waker()
@@ -646,6 +651,7 @@ priv fn run_dashboard_loop(
         let msg_sink = msg_ch.sink()
         let cmd_ch = std.sync.Channel.new<dad.ui.dashboard.DashboardCommand>(0u64)
         let cmd_sink = cmd_ch.sink()
+        let dash_cancel = std.tasks.CancelSource.new()
         let tok_for_worker = token_opt.clone()
         let outcome = dad.ui.dashboard.DashboardOutcome.Quit
 
@@ -653,10 +659,15 @@ priv fn run_dashboard_loop(
             let loader = fork {
                 let d_sink = std.sync.Sink.share(msg_sink)
                 defer std.sync.Sink.release(move d_sink)
-                while true {
+                let d_cancel = dash_cancel.share()
+                defer std.tasks.CancelSource.close(move d_cancel)
+                while !d_cancel.is_cancelled() {
                     match (try cmd_ch.recv()) {
                         .Ok(.Shutdown) => break
                         .Ok(.LoadSection { section, .. }) => {
+                            if d_cancel.is_cancelled() {
+                                break
+                            }
                             let local_map: Map<str, dad.LocalReviewState> = Map.new()
                             match tok_for_worker {
                                 .Some(tok) => {
@@ -700,10 +711,19 @@ priv fn run_dashboard_loop(
             }
 
             outcome = dad.ui.dashboard.run_dashboard_session(mut state, wake, msg_ch, cmd_sink)
+            dash_cancel.cancel()
             std.sync.Sink.release(move cmd_sink)
             std.sync.Channel.close(cmd_ch)
+            if outcome is .Quit {
+                dad.proc.terminate_child_processes()
+                std.os.exit(0)
+            }
+            if state.loading_section_id.is_some() {
+                dad.proc.terminate_child_processes()
+            }
             std.tasks.Task.join_ok(move loader)
         }
+        std.tasks.CancelSource.close(move dash_cancel)
 
         std.sync.Sink.release(move msg_sink)
         std.sync.Channel.release(move cmd_ch)
@@ -736,7 +756,31 @@ priv fn run_dashboard_loop(
             .OpenDemo => {
                 let req = dad.cli.dispatch_cli(["demo", "--accent", accent.clone()], cwd, true)
                 if req is .RunWorkbench { bundle, start_tab, accent_id, color: c, ascii: a, is_demo, persist_pr_key } {
-                    let _ = run_workbench_request(bundle, start_tab, accent_id, c, a, is_demo, persist_pr_key)
+                    let demo_state = dad.ui.workbench.make_workbench_state(
+                        bundle.snapshot,
+                        bundle.review,
+                        bundle.story,
+                        bundle.recap,
+                        bundle.traces,
+                        bundle.local_state,
+                        start_tab,
+                        accent_id,
+                        c,
+                        a,
+                        is_demo,
+                    )
+                    demo_state.return_to_dashboard = true
+                    let _ = dad.ui.workbench.run_workbench_tui(mut demo_state, persist_pr_key)
+                    accent = demo_state.accent_id.clone()
+                    let prev_mem = memory.clone()
+                    if prev_mem is .Some(m) {
+                        let next_m = m
+                        next_m.accent_id = accent.clone()
+                        memory = .Some(next_m)
+                    }
+                    if demo_state.exit_reason == "quit" {
+                        return 0u8
+                    }
                 }
             }
             .OpenLocal => {
@@ -759,6 +803,11 @@ priv fn run_dashboard_loop(
                 }
             }
             .OpenPr(pr_ref_str) => {
+                let default_repo = dad.github.infer_repo_from_git(cwd)
+                if dad.diff.parse_pr_ref(pr_ref_str.clone(), default_repo).is_none() {
+                    next_status = "Invalid PR reference \"${dad.sanitize.sanitize_one_line(pr_ref_str)}\" - use owner/repo#123 or a GitHub PR URL."
+                    continue
+                }
                 let req = dad.cli.dispatch_cli([pr_ref_str, "--accent", accent.clone()], cwd, true)
                 if req is .RunInteractiveWorkbench { target_kind, target_label, pr_ref, parsed, color: c, cwd: w_cwd, .. } {
                     let exit = run_interactive_workbench(target_kind, target_label, sel_title, pr_ref, parsed, c, w_cwd, true)

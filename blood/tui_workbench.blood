@@ -2920,10 +2920,15 @@ priv fn draw_modal(s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.The
             v.text("Enter/y Post to GitHub · Esc Cancel", .{ foreground: accent, bold: true })
         } else if s.active_modal == MODAL_REVIEW {
             v.text("Submit GitHub Review", .{ foreground: th.title.foreground, bold: true })
-            v.text("1 APPROVE   2 COMMENT   3 REQUEST_CHANGES", .{ foreground: th.text.foreground })
+            v.text("Tab/←→ event (1/2/3 when empty): APPROVE · COMMENT · REQUEST_CHANGES", .{ foreground: th.text.foreground })
             v.text("Selected: ${s.review_event}", .{ foreground: accent, bold: true })
             v.text("Staged drafts attached: ${s.review_attach}", .{ foreground: th.text.foreground })
             v.text("Summary: ${s.modal_input}▏", .{ foreground: th.text.foreground })
+            if s.review_event == REVIEW_CHANGES && s.modal_input.trim().len() == 0 {
+                v.text("Note: REQUEST_CHANGES requires a non-empty summary.", .{ foreground: dad.ui.art.warn_color(s.color) })
+            } else if s.review_event == REVIEW_COMMENT && s.modal_input.trim().len() == 0 && s.review_attach == 0 {
+                v.text("Note: COMMENT needs a summary or draft (switch to APPROVE for empty).", .{ foreground: dad.ui.art.warn_color(s.color) })
+            }
             v.text(" ", .{})
             v.text("Ctrl+G $$EDITOR · Enter Submit · Esc Cancel", .{ foreground: accent, bold: true })
         } else if s.active_modal == MODAL_COMPOSE {
@@ -3703,10 +3708,37 @@ priv fn open_review_modal(mut s: WorkbenchState) {
     s.active_modal = MODAL_REVIEW
     s.modal_input = ""
     s.review_attach = s.local_state.staged_drafts.len()
-    s.status_msg = "Choose a review event: 1 approve · 2 comment · 3 request changes."
+    s.status_msg = "Tab/←→ switches review event (APPROVE · COMMENT · REQUEST_CHANGES)."
+}
+
+priv fn cycle_review_event(current: str, step: i64) -> str {
+    let idx: i64 = if current == REVIEW_APPROVE {
+        0
+    } else if current == REVIEW_COMMENT {
+        1
+    } else {
+        2
+    }
+    let next = (idx + step + 3) % 3
+    if next == 0 {
+        REVIEW_APPROVE.clone()
+    } else if next == 1 {
+        REVIEW_COMMENT.clone()
+    } else {
+        REVIEW_CHANGES.clone()
+    }
 }
 
 priv fn confirm_review(mut s: WorkbenchState) {
+    let body_trimmed = s.modal_input.trim()
+    if s.review_event == REVIEW_CHANGES && body_trimmed.len() == 0 {
+        s.status_msg = "REQUEST_CHANGES requires a summary (type text or press Ctrl+G for $$EDITOR)."
+        return
+    }
+    if s.review_event == REVIEW_COMMENT && body_trimmed.len() == 0 && s.local_state.staged_drafts.len() == 0 {
+        s.status_msg = "COMMENT review needs a summary or staged draft (press Tab for APPROVE, or type text)."
+        return
+    }
     s.active_modal = MODAL_NONE
     if !github_writable(s) {
         s.pending_review = false
@@ -3717,14 +3749,19 @@ priv fn confirm_review(mut s: WorkbenchState) {
     s.status_msg = "Submitting ${s.review_event} review..."
 }
 
-priv fn compose_target(s: WorkbenchState) -> (str, u64, str) {
-    let picked = selected_finding(s)
-    if picked is .Some(f) {
-        if f.line is .Some(l) {
-            return (one_line(f.path), l, "RIGHT")
+priv fn first_hunk_line_for_file(s: WorkbenchState, path: str) -> u64 {
+    let norm = dad.hash.normalize_path(path)
+    if file_index_for(s, norm) is .Some(fi) {
+        if s.snapshot.files[fi].hunks.len() > 0 {
+            let h = s.snapshot.files[fi].hunks[0]
+            if h.new_start > 0 { return h.new_start }
+            if h.old_start > 0 { return h.old_start }
         }
-        return (one_line(f.path), 1, "RIGHT")
     }
+    0
+}
+
+priv fn compose_target(s: WorkbenchState) -> (str, u64, str) {
     if s.active_tab == "overview" && s.snapshot.files.len() > 0 {
         let ids = ordered_chapters(s)
         if !s.all_files_mode && ids.len() > 0 {
@@ -3744,6 +3781,17 @@ priv fn compose_target(s: WorkbenchState) -> (str, u64, str) {
         let file = s.snapshot.files[std.num.min(s.selected_file, s.snapshot.files.len() - 1)]
         if file.hunks.len() > 0 {
             return (one_line(file.file), file.hunks[0].new_start, "RIGHT")
+        }
+    }
+    let picked = selected_finding(s)
+    if picked is .Some(f) {
+        let p = one_line(f.path)
+        if f.line is .Some(l) && l > 0 {
+            return (p, l, "RIGHT")
+        }
+        let fallback_line = first_hunk_line_for_file(s, p)
+        if fallback_line > 0 {
+            return (p, fallback_line, "RIGHT")
         }
     }
     ("", 0, "RIGHT")
@@ -3842,32 +3890,46 @@ priv fn confirm_compose(mut s: WorkbenchState) {
 }
 
 priv fn matched_thread(s: WorkbenchState) -> Option<u64> {
-    let target_path = if s.compose_path.len() > 0 {
-        s.compose_path.clone()
-    } else {
-        let picked = selected_finding(s)
-        match picked {
-            .Some(f) => one_line(f.path)
-            .None => {
-                let ids = ordered_chapters(s)
-                if ids.len() > 0 && s.story.chapters[ids[s.selected_chapter]].hunks.len() > 0 {
-                    one_line(s.story.chapters[ids[s.selected_chapter]].hunks[0].file)
-                } else {
-                    ""
+    if s.threads.len() == 0 {
+        return .None
+    }
+    let candidates: Vec<str> = []
+    if s.active_tab == "overview" {
+        if s.all_files_mode && s.snapshot.files.len() > 0 {
+            let fi = std.num.min(s.selected_file, s.snapshot.files.len() - 1)
+            candidates.push(dad.hash.normalize_path(s.snapshot.files[fi].file))
+        } else {
+            let ids = ordered_chapters(s)
+            if ids.len() > 0 {
+                let ch = s.story.chapters[ids[std.num.min(s.selected_chapter, ids.len() - 1)]]
+                for hr in ch.hunks {
+                    candidates.push(dad.hash.normalize_path(hr.file))
                 }
             }
         }
-    }
-    if target_path.len() == 0 {
-        return .None
-    }
-    let norm = dad.hash.normalize_path(target_path)
-    let i: u64 = 0
-    while i < s.threads.len() {
-        if dad.hash.normalize_path(s.threads[i].path) == norm {
-            return .Some(i)
+    } else if s.active_tab == "findings" {
+        if selected_finding(s) is .Some(f) {
+            candidates.push(dad.hash.normalize_path(one_line(f.path)))
         }
-        i += 1
+    }
+    for cand in candidates {
+        for i in 0..s.threads.len() {
+            if dad.hash.normalize_path(s.threads[i].path) == cand && !s.threads[i].is_resolved {
+                return .Some(i)
+            }
+        }
+        for i in 0..s.threads.len() {
+            if dad.hash.normalize_path(s.threads[i].path) == cand {
+                return .Some(i)
+            }
+        }
+    }
+    // Recap tab (or fallback when no finding/chapter path matches): pick first unresolved thread.
+    if s.active_tab == "recap" {
+        for i in 0..s.threads.len() {
+            if !s.threads[i].is_resolved { return .Some(i) }
+        }
+        return .Some(0u64)
     }
     .None
 }
@@ -3958,6 +4020,21 @@ priv fn request_recap(mut s: WorkbenchState) {
     s.status_msg = "Generating recap..."
 }
 
+priv fn save_dirty_state(mut s: WorkbenchState) needs { std.sys.Env, std.sys.Fs } {
+    if s.dirty {
+        s.dirty = false
+        if s.pr_key.len() > 0 {
+            let saved = true
+            dad.state.save_local_state(s.pr_key, s.local_state) catch {
+                dad.DadError { .. } => saved = false
+            }
+            if !saved {
+                s.status_msg = "Could not save local review state."
+            }
+        }
+    }
+}
+
 priv fn apply_pending_core(mut s: WorkbenchState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if s.pending_copy {
         s.pending_copy = false
@@ -3983,18 +4060,7 @@ priv fn apply_pending_core(mut s: WorkbenchState) needs { std.sys.Env, std.sys.F
             s.status_msg = "Could not open a browser for this pull request."
         }
     }
-    if s.dirty {
-        s.dirty = false
-        if s.pr_key.len() > 0 {
-            let saved = true
-            dad.state.save_local_state(s.pr_key, s.local_state) catch {
-                dad.DadError { .. } => saved = false
-            }
-            if !saved {
-                s.status_msg = "Could not save local review state."
-            }
-        }
-    }
+    save_dirty_state(mut s)
 }
 
 priv fn clear_net_intents(mut s: WorkbenchState) {
@@ -4067,6 +4133,7 @@ priv fn apply_pending_live(mut s: WorkbenchState) needs {
         s.pending_recap = false
         s.status_msg = "Recap generation needs a live review session."
     }
+    save_dirty_state(mut s)
 }
 
 priv fn resolve_token_best_effort() -> Option<str> needs { std.sys.Env, std.sys.Process } {
@@ -4106,6 +4173,10 @@ priv fn post_findings_live(mut s: WorkbenchState) needs {
         i += 1
     }
     let summary = fallback_summary_body(fallback)
+    if comments.len() == 0 && summary.trim().len() == 0 {
+        s.status_msg = "Nothing new to post to GitHub."
+        return
+    }
     let pr = pr_ref_of(s)
     let input = dad.github.SubmitReviewInput {
         event: "COMMENT"
@@ -4134,6 +4205,7 @@ priv fn post_findings_live(mut s: WorkbenchState) needs {
                 submitted_at: stamp
                 body: .None
             })
+            s.checked_fps = Set.new()
             rebuild_threads(mut s)
             s.status_msg = "✓ Posted ${n} finding(s) to GitHub."
             s.dirty = true
@@ -4189,7 +4261,13 @@ priv fn submit_review_live(mut s: WorkbenchState) needs {
                 .Some(login) => login.clone()
                 .None => "dad"
             }
-            let review_state = event.clone()
+            let review_state = if event == REVIEW_APPROVE {
+                "APPROVED"
+            } else if event == REVIEW_CHANGES {
+                "CHANGES_REQUESTED"
+            } else {
+                "COMMENTED"
+            }
             s.snapshot.reviews.push(dad.PrReview {
                 id: -1
                 user: author
@@ -4202,6 +4280,7 @@ priv fn submit_review_live(mut s: WorkbenchState) needs {
                 s.snapshot.comments.push(posted[k].clone())
                 k += 1
             }
+            s.modal_input = ""
             s.local_state.staged_drafts = []
             s.dirty = true
             if event == REVIEW_APPROVE {
@@ -4302,6 +4381,14 @@ priv fn resolve_live(mut s: WorkbenchState) needs {
             s.status_msg = "✓ ${verb} thread #${s.thread_target_root}."
         }
         .Err(e) => {
+            // Roll back the optimistic toggle if GitHub rejected the mutation.
+            for ti in 0..s.threads.len() {
+                if s.threads[ti].root_id == s.thread_target_root {
+                    s.threads[ti].is_resolved = !resolved
+                    s.threads[ti].resolved_by = if !resolved { "graphql" } else { "unresolved" }
+                    break
+                }
+            }
             s.status_msg = "Thread update failed: ${one_line(e.message)}"
         }
     }
@@ -4484,6 +4571,7 @@ priv fn handle_loading_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
 priv fn close_modal(mut s: WorkbenchState) {
     s.active_modal = MODAL_NONE
     s.modal_input = ""
+    s.compose_reply_to = .None
 }
 
 priv fn handle_modal_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
@@ -4514,17 +4602,27 @@ priv fn handle_modal_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
             s.editor_header = "Editing ${s.review_event} review summary"
             return true
         }
-        if key(ev, '1', 0) {
-            s.review_event = REVIEW_APPROVE.clone()
+        if key(ev, terminal.KEY_TAB, 0) || key(ev, terminal.KEY_RIGHT, 0) {
+            s.review_event = cycle_review_event(s.review_event, 1)
             return false
         }
-        if key(ev, '2', 0) {
-            s.review_event = REVIEW_COMMENT.clone()
+        if key(ev, terminal.KEY_TAB, terminal.MOD_SHIFT) || key(ev, terminal.KEY_LEFT, 0) {
+            s.review_event = cycle_review_event(s.review_event, -1)
             return false
         }
-        if key(ev, '3', 0) {
-            s.review_event = REVIEW_CHANGES.clone()
-            return false
+        if s.modal_input.len() == 0 {
+            if key(ev, '1', 0) {
+                s.review_event = REVIEW_APPROVE.clone()
+                return false
+            }
+            if key(ev, '2', 0) {
+                s.review_event = REVIEW_COMMENT.clone()
+                return false
+            }
+            if key(ev, '3', 0) {
+                s.review_event = REVIEW_CHANGES.clone()
+                return false
+            }
         }
         if key(ev, terminal.KEY_BACKSPACE, 0) {
             let n = s.modal_input.len()
@@ -4889,8 +4987,10 @@ pub fn run_workbench_tui(
         break
     }
     if status == 0 {
-        std.sys.Stdio.write_out("Measure twice, merge once.\n") catch {
-            std.sys.IoError { .. } => return 0u8
+        if state.exit_reason != "back" {
+            std.sys.Stdio.write_out("Measure twice, merge once.\n") catch {
+                std.sys.IoError { .. } => return 0u8
+            }
         }
         0u8
     } else {
