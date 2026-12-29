@@ -1,0 +1,419 @@
+namespace dad.ui.art
+
+// Shared pixel-art DadMark, glowing Comet Rail, and Score Strip primitives for
+// `pkg/tui` (Loading screen, PR Workbench, and PR Dashboard).
+
+pub fn accent_color(accent_id: str, color: bool) -> tui.Color {
+    if !color {
+        return tui.Color.default()
+    }
+    let p = dad.brand.get_accent_palette(accent_id)
+    tui.Color.rgb(p.primary.r, p.primary.g, p.primary.b)
+}
+
+pub fn ok_color(color: bool) -> tui.Color {
+    if !color { return tui.Color.default() }
+    tui.Color.rgb(92, 198, 134)
+}
+
+pub fn warn_color(color: bool) -> tui.Color {
+    if !color { return tui.Color.default() }
+    tui.Color.rgb(245, 196, 81)
+}
+
+pub fn err_color(color: bool) -> tui.Color {
+    if !color { return tui.Color.default() }
+    tui.Color.rgb(240, 102, 102)
+}
+
+pub fn info_color(color: bool) -> tui.Color {
+    if !color { return tui.Color.default() }
+    tui.Color.rgb(112, 178, 240)
+}
+
+pub fn dim_color(color: bool) -> tui.Color {
+    if !color { return tui.Color.default() }
+    tui.Color.rgb(138, 146, 160)
+}
+
+pub fn border_color(color: bool) -> tui.Color {
+    if !color { return tui.Color.default() }
+    tui.Color.rgb(88, 96, 112)
+}
+
+pub fn dark_ink(color: bool) -> tui.Color {
+    if !color { return tui.Color.default() }
+    tui.Color.rgb(17, 24, 39)
+}
+
+pub fn pill_style(tone: str, accent_id: str, color: bool) -> tui.Style {
+    if !color {
+        return tui.Style { bold: true }
+    }
+    let bg = if tone == "ok" {
+        ok_color(true)
+    } else if tone == "warn" {
+        warn_color(true)
+    } else if tone == "err" {
+        err_color(true)
+    } else if tone == "accent" {
+        accent_color(accent_id, true)
+    } else {
+        tui.Color.rgb(55, 65, 81)
+    }
+    let fg = if tone == "dim" {
+        tui.Color.rgb(229, 231, 235)
+    } else {
+        dark_ink(true)
+    }
+    tui.Style { foreground: fg, background: bg, bold: true }
+}
+
+/// Braille or ASCII spinner glyph for animation `tick`.
+pub fn spinner_glyph(tick: u64, ascii: bool) -> str {
+    if ascii {
+        let idx = tick % 4
+        if idx == 0 { return "|" }
+        if idx == 1 { return "/" }
+        if idx == 2 { return "-" }
+        return "\\"
+    }
+    let idx = tick % 10
+    if idx == 0 { return "⠋" }
+    if idx == 1 { return "⠙" }
+    if idx == 2 { return "⠹" }
+    if idx == 3 { return "⠸" }
+    if idx == 4 { return "⠼" }
+    if idx == 5 { return "⠴" }
+    if idx == 6 { return "⠦" }
+    if idx == 7 { return "⠧" }
+    if idx == 8 { return "⠇" }
+    "⠏"
+}
+
+/// Rotating warm Dad loading phrase (advances every 35 ticks, ~2.8s at 80ms/tick).
+pub fn dad_loading_phrase(tick: u64) -> str {
+    let idx = (tick / 35) % 5
+    if idx == 0 { return "Reading the diff so you don't have to..." }
+    if idx == 1 { return "Putting on my reading glasses..." }
+    if idx == 2 { return "Asking the code what it means..." }
+    if idx == 3 { return "Organizing the chapters..." }
+    "Measure twice, merge once..."
+}
+
+/// Renders the half-block (`▀`/`▄`) truecolor pixel-art DadMark sprite directly into a `pkg/tui` column.
+/// Falls back cleanly to the 3-line ASCII/Unicode portrait when `color == false` or `ascii == true`.
+pub fn draw_dad_mark<Msg>(
+    mut v: tui.View<Msg>,
+    size: str,
+    mood: str,
+    accent_id: str,
+    color: bool,
+    ascii: bool,
+    tick: u64,
+) {
+    let accent = dad.brand.get_accent_palette(accent_id)
+    if !color || ascii {
+        let lines = dad.brand.dad_portrait(mood, ascii)
+        let fg = accent_color(accent_id, color)
+        v.col(.{ width: .Hug, height: .Hug }) { mut v =>
+            for line in lines {
+                v.text(line, .{ foreground: fg, bold: true })
+            }
+        }
+        return
+    }
+    let grid = dad.art.sprite_for_tick(size, mood, tick)
+    let dims = dad.art.sprite_dimensions(size)
+    let w_cells: u16 = dims.0.to_u16()
+    let h_cells: u16 = dims.1.to_u16()
+    v.col(.{ width: .Fixed(w_cells), height: .Fixed(h_cells) }) { mut v =>
+        let y: u64 = 0
+        while y < grid.len() {
+            let top = grid[y]
+            let has_bot = y + 1 < grid.len()
+            let width = top.len()
+            v.rich(.{ width: .Fixed(w_cells), height: .Fixed(1) }) { mut v =>
+                let x: u64 = 0
+                while x < width {
+                    let tc = top.byte(x)
+                    let bc: u8 = if has_bot && x < grid[y + 1].len() {
+                        grid[y + 1].byte(x)
+                    } else {
+                        '.'
+                    }
+                    if tc == '.' && bc == '.' {
+                        v.span(" ", tui.Style.plain())
+                    } else if tc != '.' && bc != '.' {
+                        let up = dad.art.token_rgb_for(tc, accent)
+                        let down = dad.art.token_rgb_for(bc, accent)
+                        v.span(
+                            "▀",
+                            tui.Style {
+                                foreground: tui.Color.rgb(up.r, up.g, up.b)
+                                background: tui.Color.rgb(down.r, down.g, down.b)
+                            },
+                        )
+                    } else if tc != '.' {
+                        let up = dad.art.token_rgb_for(tc, accent)
+                        v.span("▀", tui.Style { foreground: tui.Color.rgb(up.r, up.g, up.b) })
+                    } else {
+                        let down = dad.art.token_rgb_for(bc, accent)
+                        v.span("▄", tui.Style { foreground: tui.Color.rgb(down.r, down.g, down.b) })
+                    }
+                    x += 1
+                }
+            }
+            y += 2
+        }
+    }
+}
+
+priv fn smooth_pingpong_permille(tick: u64) -> u64 {
+    // Period = 44 ticks (~3.5s at 80ms/tick); smooth Hermite ease (3t^2 - 2t^3) in 0..=1000.
+    let half: u64 = 22
+    let phase = tick % (half * 2)
+    let linear = if phase <= half { phase } else { half * 2 - phase }
+    let t = (linear * 1000) / half
+    let t2 = (t * t) / 1000
+    let t3 = (t2 * t) / 1000
+    if 3 * t2 > 2 * t3 { 3 * t2 - 2 * t3 } else { 0 }
+}
+
+priv fn lerp_u8(a: u64, b: u64, num: u64, den: u64) -> u8 {
+    let clamped = if num > den { den } else { num }
+    let res = if b >= a {
+        a + ((b - a) * clamped) / den
+    } else {
+        a - ((a - b) * clamped) / den
+    }
+    res.to_u8()
+}
+
+/// Renders the animated glowing Comet Rail matching `main:packages/tui/src/render.ts`.
+pub fn draw_comet_rail<Msg>(
+    mut v: tui.View<Msg>,
+    width: u64,
+    tick: u64,
+    accent_id: str,
+    color: bool,
+    ascii: bool,
+) {
+    let len = if width < 8 { 8 } else { width }
+    let pos_pm = smooth_pingpong_permille(tick)
+    // Center in tenths of a cell (0 .. (len - 1) * 10)
+    let center_10 = (pos_pm * (len - 1) * 10) / 1000
+
+    if ascii || !color {
+        let fg = accent_color(accent_id, color)
+        let buf = std.text.with_capacity(len)
+        let i: u64 = 0
+        while i < len {
+            let cell_10 = i * 10
+            let d = if cell_10 >= center_10 { cell_10 - center_10 } else { center_10 - cell_10 }
+            if d < 12 {
+                buf.push("=")
+            } else if d < 26 {
+                buf.push("-")
+            } else {
+                buf.push(".")
+            }
+            i += 1
+        }
+        v.text(buf, .{ foreground: fg })
+        return
+    }
+
+    let accent = dad.brand.get_accent_palette(accent_id)
+    let ar = accent.primary.r.to_u64()
+    let ag = accent.primary.g.to_u64()
+    let ab = accent.primary.b.to_u64()
+    let base_c = tui.Color.rgb(66, 76, 94)
+
+    v.rich(.{ width: .Fixed(len.to_u16()), height: .Fixed(1) }) { mut v =>
+        let i: u64 = 0
+        while i < len {
+            let cell_10 = i * 10
+            let d = if cell_10 >= center_10 { cell_10 - center_10 } else { center_10 - cell_10 }
+            if d < 13 {
+                let r = lerp_u8(255, ar, d, 13)
+                let g = lerp_u8(246, ag, d, 13)
+                let b = lerp_u8(230, ab, d, 13)
+                v.span("━", tui.Style { foreground: tui.Color.rgb(r, g, b) })
+            } else if d < 34 {
+                let rem = d - 13
+                let r = lerp_u8(ar, 66, rem, 21)
+                let g = lerp_u8(ag, 76, rem, 21)
+                let b = lerp_u8(ab, 94, rem, 21)
+                let glyph = if d < 24 { "━" } else { "╸" }
+                v.span(glyph, tui.Style { foreground: tui.Color.rgb(r, g, b) })
+            } else {
+                v.span("─", tui.Style { foreground: base_c })
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn has_source(sources: Vec<str>, target: str) -> bool {
+    for src in sources {
+        if src == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tone_color(tone: str, color: bool) -> tui.Color {
+    if tone == "ok" { return ok_color(color) }
+    if tone == "warn" { return warn_color(color) }
+    err_color(color)
+}
+
+/// Renders the 2-row `CONFIDENCE / IMPACT / VERDICT / EFFORT` strip used inside the hero PR header.
+pub fn draw_score_strip<Msg>(
+    mut v: tui.View<Msg>,
+    review: dad.ReviewResult,
+    verdict: str,
+    accent_id: str,
+    color: bool,
+    ascii: bool,
+    avail_w: u64,
+) {
+    let filled = if ascii { "*" } else { "●" }
+    let empty = if ascii { "." } else { "○" }
+    let dim_c = dim_color(color)
+    let show_effort = review.effort.is_some() && avail_w >= 66
+
+    let is_failed = has_source(review.sources, "failed")
+    let is_pending = has_source(review.sources, "pending")
+    let score_clamped = if review.score > 5 { 5 } else { review.score }
+    let score_tone = if score_clamped >= 4 { "ok" } else if score_clamped == 3 { "warn" } else { "err" }
+    let impact_level = if review.impact.level > 5 { 5 } else { review.impact.level }
+    let impact_tone = if review.impact.band == "high" {
+        "err"
+    } else if review.impact.band == "medium" {
+        "warn"
+    } else {
+        "ok"
+    }
+    let verdict_tone = if verdict == "safe" {
+        "ok"
+    } else if verdict == "caution" {
+        "warn"
+    } else {
+        "err"
+    }
+    let verdict_upper = std.text.ascii_upper_str(verdict)
+
+    v.col(.{ width: .Fill, height: .Fixed(2) }) { mut v =>
+        v.rich(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            v.span(dad.brand.pad_end("CONFIDENCE", 22), tui.Style { foreground: dim_c, dim: true })
+            v.span(dad.brand.pad_end("IMPACT", 23), tui.Style { foreground: dim_c, dim: true })
+            v.span(dad.brand.pad_end("VERDICT", 14), tui.Style { foreground: dim_c, dim: true })
+            if show_effort {
+                v.span("EFFORT", tui.Style { foreground: dim_c, dim: true })
+            }
+        }
+        v.rich(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+            // CONFIDENCE column (22 cells)
+            if is_failed {
+                v.span(" Score ! ", pill_style("err", accent_id, color))
+                v.span(dad.brand.spaces(13), tui.Style.plain())
+            } else if is_pending {
+                v.span(" Score … ", pill_style("dim", accent_id, color))
+                v.span(" ", tui.Style.plain())
+                v.span(std.text.repeat(empty, 5), tui.Style { foreground: dim_c, dim: true })
+                v.span(dad.brand.spaces(7), tui.Style.plain())
+            } else {
+                v.span(" Score ${score_clamped}/5 ", pill_style(score_tone, accent_id, color))
+                v.span(" ", tui.Style.plain())
+                v.span(std.text.repeat(filled, score_clamped), tui.Style { foreground: tone_color(score_tone, color) })
+                v.span(std.text.repeat(empty, 5 - score_clamped), tui.Style { foreground: dim_c, dim: true })
+                v.span(dad.brand.spaces(5), tui.Style.plain())
+            }
+
+            // IMPACT column (23 cells)
+            let imp_label = " ${review.impact.band} ${impact_level}/5 "
+            v.span(imp_label, pill_style(impact_tone, accent_id, color))
+            v.span(" ", tui.Style.plain())
+            v.span(std.text.repeat(filled, impact_level), tui.Style { foreground: tone_color(impact_tone, color) })
+            v.span(std.text.repeat(empty, 5 - impact_level), tui.Style { foreground: dim_c, dim: true })
+            let imp_used = imp_label.len() + 6
+            let imp_pad = if imp_used < 23 { 23 - imp_used } else { 2 }
+            v.span(dad.brand.spaces(imp_pad), tui.Style.plain())
+
+            // VERDICT column (14 cells)
+            let v_label = " ${verdict_upper} "
+            v.span(v_label, pill_style(verdict_tone, accent_id, color))
+            let v_pad = if v_label.len() < 14 { 14 - v_label.len() } else { 2 }
+            v.span(dad.brand.spaces(v_pad), tui.Style.plain())
+
+            // EFFORT column
+            if show_effort {
+                if review.effort is .Some(eff) {
+                    v.span("~${eff.minutes}m ", tui.Style { bold: true })
+                    v.span(eff.level, tui.Style { foreground: dim_c, dim: true })
+                }
+            }
+        }
+    }
+}
+
+/// Renders the compact single-row score summary used on medium/narrow terminals.
+pub fn draw_score_row<Msg>(
+    mut v: tui.View<Msg>,
+    review: dad.ReviewResult,
+    verdict: str,
+    accent_id: str,
+    color: bool,
+    ascii: bool,
+) {
+    let filled = if ascii { "*" } else { "●" }
+    let empty = if ascii { "." } else { "○" }
+    let dim_c = dim_color(color)
+    let is_failed = has_source(review.sources, "failed")
+    let is_pending = has_source(review.sources, "pending")
+    let score_clamped = if review.score > 5 { 5 } else { review.score }
+    let score_tone = if score_clamped >= 4 { "ok" } else if score_clamped == 3 { "warn" } else { "err" }
+    let impact_tone = if review.impact.band == "high" {
+        "err"
+    } else if review.impact.band == "medium" {
+        "warn"
+    } else {
+        "ok"
+    }
+    let verdict_tone = if verdict == "safe" {
+        "ok"
+    } else if verdict == "caution" {
+        "warn"
+    } else {
+        "err"
+    }
+    let verdict_upper = std.text.ascii_upper_str(verdict)
+
+    v.rich(.{ width: .Fill, height: .Fixed(1) }) { mut v =>
+        if is_failed {
+            v.span(" Score ! ", pill_style("err", accent_id, color))
+        } else if is_pending {
+            v.span(std.text.repeat(empty, 5), tui.Style { foreground: dim_c, dim: true })
+            v.span(" ", tui.Style.plain())
+            v.span(" Score … ", pill_style("dim", accent_id, color))
+        } else {
+            v.span(std.text.repeat(filled, score_clamped), tui.Style { foreground: tone_color(score_tone, color) })
+            v.span(std.text.repeat(empty, 5 - score_clamped), tui.Style { foreground: dim_c, dim: true })
+            v.span(" ", tui.Style.plain())
+            v.span(" Score ${score_clamped}/5 ", pill_style(score_tone, accent_id, color))
+        }
+        v.span("  ·  ", tui.Style { foreground: dim_c, dim: true })
+        v.span(verdict_upper, tui.Style { foreground: tone_color(verdict_tone, color), bold: true })
+        v.span("  ·  ", tui.Style { foreground: dim_c, dim: true })
+        v.span(
+            "Impact ${review.impact.band} (${review.impact.level}/5)",
+            tui.Style { foreground: tone_color(impact_tone, color) },
+        )
+        if review.effort is .Some(eff) {
+            v.span("  ·  Effort ~${eff.minutes}m", tui.Style { foreground: dim_c, dim: true })
+        }
+    }
+}

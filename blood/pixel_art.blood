@@ -360,6 +360,11 @@ pub fn sprite_dimensions(size: str) -> (u64, u64) {
 
 /// Grid rows for `size`/`mood` at animation tick 0.
 pub fn sprite_for(size: str, mood: str) -> Vec<str> {
+    sprite_for_tick(size, mood, 0)
+}
+
+/// Grid rows for `size`/`mood` at animation `tick` (reading/syncing animates eye gaze).
+pub fn sprite_for_tick(size: str, mood: str, tick: u64) -> Vec<str> {
     if size == "hero" {
         if mood == "wink" {
             return hero_wink()
@@ -371,7 +376,14 @@ pub fn sprite_for(size: str, mood: str) -> Vec<str> {
             return hero_error()
         }
         if mood == "reading" || mood == "syncing" {
-            return hero_reading_left()
+            let phase = tick % 3
+            if phase == 0 {
+                return hero_reading_left()
+            }
+            if phase == 1 {
+                return hero_reading_right()
+            }
+            return hero_calm()
         }
         return hero_calm()
     }
@@ -386,7 +398,10 @@ pub fn sprite_for(size: str, mood: str) -> Vec<str> {
             return header_error()
         }
         if mood == "reading" || mood == "syncing" {
-            return header_reading()
+            if tick % 2 == 0 {
+                return header_reading()
+            }
+            return header_calm()
         }
         return header_calm()
     }
@@ -400,12 +415,20 @@ pub fn sprite_for(size: str, mood: str) -> Vec<str> {
         return mini_error()
     }
     if mood == "reading" || mood == "syncing" {
-        return mini_reading()
+        if tick % 2 == 0 {
+            return mini_reading()
+        }
+        return mini_calm()
     }
     mini_calm()
 }
 
 // --- Cell rendering ---------------------------------------------------------
+
+/// RGB color for a single pixel sprite token (`A`, `I`, `S`, `B`, `W`, `G`, `R`).
+pub fn token_rgb_for(t: u8, accent: dad.brand.AccentPalette) -> dad.brand.Rgb {
+    token_rgb(t, accent)
+}
 
 priv fn token_rgb(t: u8, accent: dad.brand.AccentPalette) -> dad.brand.Rgb {
     if t == 'A' {

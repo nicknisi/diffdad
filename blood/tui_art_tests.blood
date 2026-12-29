@@ -1,0 +1,70 @@
+namespace dad.ui.art.tests
+
+test "sprite_for_tick animates reading eyes" {
+    let f0 = dad.art.sprite_for_tick("hero", "reading", 0)
+    let f1 = dad.art.sprite_for_tick("hero", "reading", 1)
+    let f2 = dad.art.sprite_for_tick("hero", "reading", 2)
+    assert f0.len() == 20
+    assert f1.len() == 20
+    assert f2.len() == 20
+    assert f0 != f1
+    assert f1 != f2
+}
+
+test "progress_event updates existing stage and formats elapsed" {
+    let stages: Vec<dad.progress.LoadingStageEntry> = []
+    stages = dad.progress.apply_progress_event(
+        stages,
+        dad.progress.ProgressEvent { stage: "github", label: "fetching PR", state: "start" },
+        1000,
+    )
+    stages = dad.progress.apply_progress_event(
+        stages,
+        dad.progress.ProgressEvent { stage: "github", label: "fetched PR (3 files)", state: "done" },
+        2300,
+    )
+    assert stages.len() == 1
+    assert stages[0].state == "done"
+    assert stages[0].label == "fetched PR (3 files)"
+    assert stages[0].started_at_ms == 1000
+    assert stages[0].ended_at_ms == .Some(2300u64)
+    assert dad.progress.format_elapsed_short(1300) == "1.3s"
+    assert dad.progress.format_elapsed_short(65000) == "1m 05s"
+}
+
+test "draw_dad_mark comet and score_strip render into runtime" {
+    let caps = terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+    let rt = tui.Runtime.new<u8>(100, 20, ui.tokens.Theme.Dark, caps, tui.RunConfig {})
+    let review = dad.ReviewResult {
+        head: "abc1234"
+        score: 4
+        impact: dad.ImpactSummary { level: 3, band: "medium", by: "signals", reasons: [] }
+        effort: .Some(dad.EffortSummary {
+            minutes: 12
+            level: "light"
+            code_lines: 30
+            test_lines: 10
+            doc_lines: 0
+            generated_lines: 0
+            noise_lines: 0
+            total_lines: 40
+            areas: []
+        })
+        findings: []
+        sources: ["pi"]
+    }
+    let _ = rt.render(0u64) { mut v =>
+        v.col(.{ width: .Fill, height: .Fill }) { mut v =>
+            dad.ui.art.draw_dad_mark(mut v, "hero", "reading", "dadcore", true, false, 0)
+            dad.ui.art.draw_comet_rail(mut v, 24, 5, "dadcore", true, false)
+            dad.ui.art.draw_score_strip(mut v, review, "safe", "dadcore", true, false, 75)
+        }
+    }
+    let out = rt.capture_text()
+    assert out.contains("▀")
+    assert out.contains("━")
+    assert out.contains("CONFIDENCE")
+    assert out.contains("Score 4/5")
+    assert out.contains("SAFE")
+    assert out.contains("~12m")
+}
