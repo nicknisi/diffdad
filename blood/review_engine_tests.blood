@@ -183,7 +183,7 @@ priv fn t_reply(id: i64, root: i64, author: str, body: str, path: str, line: u64
 
 test "review: score follows the findings table and ignores notes" {
     let none: Vec<dad.VerifiedFinding> = []
-    assert compute_score(none.clone(), 1) == 5
+    assert compute_score(none, 1) == 5
 
     let one_p2: Vec<dad.VerifiedFinding> = [
         t_finding("P2", "logic", "src/app.ts", .Some(2), "Minor edge case", "why", .None, "general"),
@@ -243,7 +243,7 @@ test "review: nearby nonblocking paraphrases from other lenses fold into one" {
         .Some(10),
         "Null token accepted in session check",
         "The session check accepts a null token and then dereferences it without validating the caller.",
-        .Some("Reject a null token in the session check before dereferencing the stored record.".clone()),
+        .Some("Reject a null token in the session check before dereferencing the stored record."),
         "general",
     )
     let second = t_finding(
@@ -253,7 +253,7 @@ test "review: nearby nonblocking paraphrases from other lenses fold into one" {
         .Some(12),
         "Null token bypasses the session check",
         "The session check accepts a null token and dereferences it later without validating the caller at all.",
-        .Some("Reject a null token in the session check before dereferencing the stored record here.".clone()),
+        .Some("Reject a null token in the session check before dereferencing the stored record here."),
         "edge-cases",
     )
     let input: Vec<dad.VerifiedFinding> = [first, second]
@@ -272,7 +272,7 @@ test "review: blockers and distinct causes are never folded" {
         .Some(10),
         "Null token accepted in session check",
         "The session check accepts a null token and then dereferences it without validating the caller.",
-        .Some("Reject a null token in the session check before dereferencing the stored record.".clone()),
+        .Some("Reject a null token in the session check before dereferencing the stored record."),
         "general",
     )
     let blocker_b = t_finding(
@@ -282,7 +282,7 @@ test "review: blockers and distinct causes are never folded" {
         .Some(12),
         "Null token bypasses the session check",
         "The session check accepts a null token and dereferences it later without validating the caller at all.",
-        .Some("Reject a null token in the session check before dereferencing the stored record here.".clone()),
+        .Some("Reject a null token in the session check before dereferencing the stored record here."),
         "edge-cases",
     )
     let blockers: Vec<dad.VerifiedFinding> = [blocker_a, blocker_b]
@@ -296,7 +296,7 @@ test "review: blockers and distinct causes are never folded" {
         .Some(10),
         "Null token accepted in session check",
         "The session check accepts a null token and then dereferences it without validating the caller.",
-        .Some("Reject a null token in the session check before dereferencing the stored record.".clone()),
+        .Some("Reject a null token in the session check before dereferencing the stored record."),
         "general",
     )
     let elsewhere = t_finding(
@@ -306,7 +306,7 @@ test "review: blockers and distinct causes are never folded" {
         .Some(12),
         "Null token bypasses the session check",
         "The session check accepts a null token and dereferences it later without validating the caller at all.",
-        .Some("Reject a null token in the session check before dereferencing the stored record here.".clone()),
+        .Some("Reject a null token in the session check before dereferencing the stored record here."),
         "edge-cases",
     )
     let split: Vec<dad.VerifiedFinding> = [other_file, elsewhere]
@@ -667,7 +667,7 @@ test "review: live review reports a noise-only diff instead of a finding" {
         lines: lines
         content_hash: "noisehash"
     }]
-    let file = dad.DiffFile { file: "src/imports.ts".clone(), hunks: hunks }
+    let file = dad.DiffFile { file: "src/imports.ts", hunks: hunks }
     let files: Vec<dad.DiffFile> = [file]
     let snapshot = t_snapshot(files)
     let (review, _state) = run_live_review(

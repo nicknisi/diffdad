@@ -1,0 +1,1887 @@
+namespace dad.mcp
+
+// dad MCP server: newline-delimited JSON-RPC 2.0 over stdio.
+//
+// Ported from packages/tui/src/mcp.ts. Read/local tools are always listed; the three GitHub
+// write tools only appear (and only run) when the server was started with
+// `--allow-github-writes`. Every response is one JSON object per line on stdout, flushed
+// immediately, and the server exits 0 on stdin EOF.
+
+pub const MCP_PROTOCOL_VERSION: str = "2025-03-26"
+pub const DAD_MCP_VERSION: str = "0.1.0"
+
+priv const API_BASE: str = "https://api.github.com"
+priv const MAX_STORED_DISMISSALS: u64 = 200
+priv const MAX_DESK_WAIT_MS: u64 = 30_000
+priv const INIT_INSTRUCTIONS: str = "dad combines Diff Dad PR comprehension (story chapters, recap, verified local session intent) with a 3-lens + second-look verified review engine and local triage store. Prefer staging drafts locally with dad_triage unless --allow-github-writes was enabled."
+
+// =========================================================================
+// JSON text builders
+// =========================================================================
+
+priv fn jstr(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+priv fn json_obj(pairs: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first = true
+    for p in pairs {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_str(std.json.encode(p.0.clone()))
+        out.push_byte(':')
+        out.push_str(p.1.clone())
+    }
+    out.push_byte('}')
+    (try out.to_str()).ok() ?? "{}"
+}
+
+priv fn json_arr(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let first = true
+    for item in items {
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        out.push_str(item.clone())
+    }
+    out.push_byte(']')
+    (try out.to_str()).ok() ?? "[]"
+}
+
+priv fn json_arr_of_str(xs: Vec<str>) -> str {
+    let items: Vec<str> = []
+    for x in xs {
+        items.push(jstr(x))
+    }
+    json_arr(items)
+}
+
+/// Splice one extra field into an already-encoded JSON object.
+priv fn json_inject(obj: str, key: str, value: str) -> str {
+    let trimmed = obj.trim()
+    if trimmed.len() == 0 {
+        return "{}"
+    }
+    let last = trimmed.len() - 1
+    if trimmed.byte(last) != '}' {
+        return trimmed.clone()
+    }
+    let body = trimmed[..last].clone()
+    let sep = if body.trim().len() > 1 { "," } else { "" }
+    "${body}${sep}\"${key}\":${value}}"
+}
+
+// =========================================================================
+// Request parsing helpers
+// =========================================================================
+
+priv fn opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let r = try c.get_field(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn raw_json(c: std.json.Cursor) -> str {
+    let r = try c.raw()
+    match r {
+        .Ok(bytes) => std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => "null" }
+        .Err(_) => "null"
+    }
+}
+
+priv fn arg_str(args: Option<std.json.Cursor>, key: str) -> Option<str> {
+    let .Some(a) = args else { return .None }
+    let r = try a.opt_str(key)
+    match r {
+        .Ok(.Some(s)) => {
+            let t = s.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        }
+        .Ok(.None) => .None
+        .Err(_) => .None
+    }
+}
+
+priv fn arg_bool(args: Option<std.json.Cursor>, key: str) -> Option<bool> {
+    let .Some(a) = args else { return .None }
+    let r = try a.opt_bool(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn arg_u64(args: Option<std.json.Cursor>, key: str) -> Option<u64> {
+    let .Some(a) = args else { return .None }
+    let r = try a.opt_u64(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn arg_i64(args: Option<std.json.Cursor>, key: str) -> Option<i64> {
+    let .Some(a) = args else { return .None }
+    let r = try a.opt_i64(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn arg_list(args: Option<std.json.Cursor>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(a) = args else { return out }
+    let .Some(list) = opt_field(a, key) else { return out }
+    let it = list
+    loop {
+        let elem = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(cur) = elem else { break }
+        let parsed = (try cur.as_str()).ok() ?? ""
+        if parsed.len() > 0 {
+            out.push(parsed.clone())
+        }
+    }
+    out
+}
+
+priv fn types_arg(args: Option<std.json.Cursor>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in arg_list(args, "types") {
+        if t == "logic" || t == "syntax" || t == "style" {
+            out.push(t.clone())
+        }
+    }
+    if out.len() == 0 {
+        let fallback: Vec<str> = ["logic"]
+        return fallback
+    }
+    out
+}
+
+priv fn backend_arg(args: Option<std.json.Cursor>) -> str {
+    let raw = arg_str(args, "backend") ?? "auto"
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "auto" || low == "pi" || low == "claude" || low == "codex" || low == "anthropic" || low == "openai" {
+        return low
+    }
+    "auto"
+}
+
+// =========================================================================
+// RPC envelopes
+// =========================================================================
+
+priv fn rpc_result(id: str, result: str) -> str {
+    let pairs: Vec<(str, str)> = [
+        ("jsonrpc", jstr("2.0")),
+        ("id", id.clone()),
+        ("result", result.clone()),
+    ]
+    json_obj(pairs)
+}
+
+priv fn rpc_error(id: str, code: i64, message: str) -> str {
+    let error = json_obj([
+        ("code", "${code}"),
+        ("message", jstr(message)),
+    ])
+    let pairs: Vec<(str, str)> = [
+        ("jsonrpc", jstr("2.0")),
+        ("id", id.clone()),
+        ("error", error),
+    ]
+    json_obj(pairs)
+}
+
+priv fn tool_ok(id: str, payload: str) -> str {
+    let content = json_obj([
+        ("type", jstr("text")),
+        ("text", jstr(payload.clone())),
+    ])
+    let result = json_obj([
+        ("content", json_arr([content])),
+        ("structuredContent", payload.clone()),
+    ])
+    rpc_result(id, result)
+}
+
+priv fn tool_error(id: str, message: str) -> str {
+    let content = json_obj([
+        ("type", jstr("text")),
+        ("text", jstr(message)),
+    ])
+    let result = json_obj([
+        ("isError", "true"),
+        ("content", json_arr([content])),
+    ])
+    rpc_result(id, result)
+}
+
+priv fn parse_error() -> str {
+    rpc_error("null", -32700, "Parse error: invalid JSON")
+}
+
+// =========================================================================
+// Tool definitions
+// =========================================================================
+
+priv fn p_str(desc: str) -> str {
+    json_obj([
+        ("type", jstr("string")),
+        ("description", jstr(desc)),
+    ])
+}
+
+priv fn p_bool(desc: str) -> str {
+    json_obj([
+        ("type", jstr("boolean")),
+        ("description", jstr(desc)),
+    ])
+}
+
+priv fn p_num(desc: str) -> str {
+    json_obj([
+        ("type", jstr("number")),
+        ("description", jstr(desc)),
+    ])
+}
+
+priv fn p_enum(vals: Vec<str>, desc: str) -> str {
+    json_obj([
+        ("type", jstr("string")),
+        ("enum", json_arr_of_str(vals)),
+        ("description", jstr(desc)),
+    ])
+}
+
+priv fn p_str_list(desc: str, vals: Vec<str>) -> str {
+    json_obj([
+        ("type", jstr("array")),
+        ("items", p_enum(vals, desc)),
+        ("description", jstr(desc)),
+    ])
+}
+
+priv fn schema(props: Vec<(str, str)>, required: Vec<str>) -> str {
+    let pairs: Vec<(str, str)> = [("type", jstr("object"))]
+    if required.len() > 0 {
+        pairs.push(("required", json_arr_of_str(required)))
+    }
+    pairs.push(("properties", json_obj(props)))
+    json_obj(pairs)
+}
+
+priv fn annotations(read_only: bool, destructive: bool, idempotent: bool, open_world: bool) -> str {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("readOnlyHint", if read_only { "true" } else { "false" }))
+    pairs.push(("destructiveHint", if destructive { "true" } else { "false" }))
+    pairs.push(("idempotentHint", if idempotent { "true" } else { "false" }))
+    pairs.push(("openWorldHint", if open_world { "true" } else { "false" }))
+    json_obj(pairs)
+}
+
+priv fn tool(name: str, desc: str, input_schema: str, ann: str) -> str {
+    json_obj([
+        ("name", jstr(name)),
+        ("description", jstr(desc)),
+        ("inputSchema", input_schema.clone()),
+        ("annotations", ann.clone()),
+    ])
+}
+
+priv fn target_prop() -> str {
+    p_str("PR URL, owner/repo#123, #123, \"local\" (default), or \"demo\".")
+}
+
+priv fn read_tools() -> Vec<str> {
+    let out: Vec<str> = []
+
+    let review_props: Vec<(str, str)> = [
+        ("target", target_prop()),
+        ("base", p_str("Base git ref for local reviews (e.g. \"main\" or \"origin/main\").")),
+        ("quick", p_bool("Run 1 general lens instead of 3 specialist lenses.")),
+        ("noAi", p_bool("Deterministic diff signals only (zero LLM calls).")),
+        ("noCache", p_bool("Bypass the dad disk cache.")),
+        ("noTools", p_bool("Disable read/grep/find codebase tools and review the diff only.")),
+        ("impact", p_enum(["signals", "model"], "Impact scoring mode (default: signals).")),
+        ("types", p_str_list("Finding categories to check (default: [\"logic\"]).", ["logic", "syntax", "style"])),
+        ("context", p_str("Optional extra PR intent or scope context.")),
+        ("backend", p_enum(["auto", "pi", "claude", "codex", "anthropic", "openai"], "Model backend.")),
+        ("model", p_str("Optional model override.")),
+        ("thinking", p_str("Optional thinking budget override.")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_review",
+        "Run dad verified PR/branch code review (3 specialist lenses + second-look verification + base-commit rules + caller impact). Supports GitHub PR refs, \"local\", or \"demo\".",
+        schema(review_props, []),
+        annotations(true, false, false, true),
+    ))
+
+    let story_props: Vec<(str, str)> = [
+        ("target", target_prop()),
+        ("base", p_str("Base git ref for local reviews.")),
+        ("quick", p_bool("Use the quick review pass when feeding story context.")),
+        ("noAi", p_bool("Deterministic heuristic chapters (zero LLM calls).")),
+        ("noCache", p_bool("Bypass disk cache.")),
+        ("backend", p_enum(["auto", "pi", "claude", "codex", "anthropic", "openai"], "Model backend.")),
+        ("model", p_str("Optional model override.")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_story",
+        "Generate the dad martini-glass PR Overview: verdict, TL;DR, risk-ordered semantic chapters with stable content-hashed chapterKeys, hunk notes, and any uncovered hunks.",
+        schema(story_props, []),
+        annotations(true, false, false, true),
+    ))
+
+    let recap_props: Vec<(str, str)> = [
+        ("target", target_prop()),
+        ("base", p_str("Base git ref for local reviews.")),
+        ("noAi", p_bool("Deterministic recap without LLM synthesis.")),
+        ("noCache", p_bool("Bypass disk cache.")),
+        ("backend", p_enum(["auto", "pi", "claude", "codex", "anthropic", "openai"], "Model backend.")),
+        ("model", p_str("Optional model override.")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_recap",
+        "Generate an on-demand PR Recap: goal, state of play, cited decisions, blockers, mental model, how to help, and verified local coding agent session intent.",
+        schema(recap_props, []),
+        annotations(true, false, false, true),
+    ))
+
+    let dashboard_props: Vec<(str, str)> = [
+        ("tab", p_str("Tab number (\"1\", \"2\"), id (\"needs-review\", \"assigned\", \"repo\"), or title substring.")),
+        ("section", p_str("Alias for `tab`.")),
+        ("query", p_str("Optional raw GitHub PR search query override.")),
+        ("cwd", p_str("Working directory used to infer the default repository.")),
+    ]
+    out.push(tool(
+        "dad_dashboard",
+        "Query PRs across built-in and custom ~/.config/dad/config.json dashboard tabs (Needs Review, Assigned, This Repo, or custom GitHub search filters) with local review progress badges (zero LLM calls).",
+        schema(dashboard_props, []),
+        annotations(true, false, false, true),
+    ))
+
+    let pr_state_props: Vec<(str, str)> = [
+        ("target", p_str("PR URL, owner/repo#123, #123, or \"demo\".")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_pr_state",
+        "Inspect live GitHub PR metadata, CI checks, review-round status, inline review threads (with GraphQL threadNodeIds), and local dad triage/draft state (zero LLM calls).",
+        schema(pr_state_props, ["target"]),
+        annotations(true, false, false, true),
+    ))
+
+    let triage_props: Vec<(str, str)> = [
+        ("pr", p_str("Canonical PR key \"owner/repo#number\" (or URL / #number).")),
+        ("action", p_enum(["triage_finding", "toggle_chapter", "stage_draft", "unstage_draft", "clear_drafts"], "Local state mutation to apply.")),
+        ("fingerprint", p_str("Finding fingerprint for action=\"triage_finding\".")),
+        ("status", p_enum(["open", "dismissed", "addressed"], "New triage status.")),
+        ("chapterKey", p_str("Stable content-hash chapter key for action=\"toggle_chapter\".")),
+        ("reviewed", p_bool("Explicit reviewed boolean (omit to toggle).")),
+        ("path", p_str("File path for action=\"stage_draft\".")),
+        ("line", p_num("Diff line number for action=\"stage_draft\".")),
+        ("side", p_enum(["LEFT", "RIGHT"], "Diff side (default: RIGHT).")),
+        ("startLine", p_num("Optional multi-line range start for action=\"stage_draft\".")),
+        ("body", p_str("Draft comment markdown for action=\"stage_draft\".")),
+        ("draftId", p_str("Draft id for action=\"unstage_draft\".")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_triage",
+        "Update LOCAL dad reviewer state only (~/.local/state/dad/review-state.json): triage a finding by fingerprint, mark a chapter reviewed by chapterKey, or stage/unstage inline draft comments for the human to submit in the dad TUI. Never writes to GitHub.",
+        schema(triage_props, ["pr", "action"]),
+        annotations(false, false, false, false),
+    ))
+
+    let threads_props: Vec<(str, str)> = [
+        ("pr", p_str("PR URL, owner/repo#123, or #123.")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_threads",
+        "Score open CodeRabbit review threads on a GitHub PR with zero LLM calls.",
+        schema(threads_props, ["pr"]),
+        annotations(true, false, false, true),
+    ))
+
+    let open_drafts_props: Vec<(str, str)> = [
+        ("pr", p_str("Local branch key (\"local\" or \"local:<branch>\"). GitHub PR targets are refused.")),
+        ("waitMs", p_num("Optional bounded poll wait in milliseconds (0..30000).")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_open_drafts",
+        "List local branch review drafts awaiting coding-agent action (local desk handoff only; refuses GitHub PR targets whose comments belong on GitHub). Optionally polls briefly with waitMs.",
+        schema(open_drafts_props, []),
+        annotations(true, false, false, false),
+    ))
+
+    let reply_props: Vec<(str, str)> = [
+        ("pr", p_str("Local branch key (\"local\" or \"local:<branch>\"). Defaults to \"local\".")),
+        ("draftId", p_str("Staged draft ID returned by dad_open_drafts or dad_triage.")),
+        ("body", p_str("Reply markdown body.")),
+        ("author", p_enum(["agent", "reviewer"], "Who authored this reply (default: \"agent\").")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_reply_draft",
+        "Append a reply to a local staged draft comment and flip turn ownership. Local state only; never writes to GitHub.",
+        schema(reply_props, ["draftId", "body"]),
+        annotations(false, false, false, false),
+    ))
+
+    out
+}
+
+priv fn write_tools() -> Vec<str> {
+    let out: Vec<str> = []
+
+    let post_props: Vec<(str, str)> = [
+        ("pr", p_str("PR URL, owner/repo#123, or #123.")),
+        ("path", p_str("Repo-relative file path.")),
+        ("line", p_num("Target diff line number.")),
+        ("side", p_enum(["LEFT", "RIGHT"], "Diff side (default: RIGHT).")),
+        ("startLine", p_num("Optional multi-line range start.")),
+        ("startSide", p_enum(["LEFT", "RIGHT"], "Range start side.")),
+        ("body", p_str("Markdown comment body.")),
+        ("inReplyToId", p_num("Existing GitHub comment ID when replying to a thread.")),
+        ("findingFingerprint", p_str("Optional finding fingerprint; embeds dad:<fp> marker and skips when an open thread already has it.")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_post_comment",
+        "Publish an inline PR comment or thread reply to GitHub (requires `dad mcp --allow-github-writes`).",
+        schema(post_props, ["pr", "path", "line", "body"]),
+        annotations(false, false, false, true),
+    ))
+
+    let comment_props: Vec<(str, str)> = [
+        ("path", p_str("Repo-relative file path.")),
+        ("line", p_num("Target diff line number.")),
+        ("side", p_enum(["LEFT", "RIGHT"], "Diff side (default: RIGHT).")),
+        ("startLine", p_num("Optional multi-line range start.")),
+        ("startSide", p_enum(["LEFT", "RIGHT"], "Range start side.")),
+        ("body", p_str("Markdown comment body.")),
+    ]
+    let comments_prop = json_obj([
+        ("type", jstr("array")),
+        ("description", jstr("Optional additional inline review comments to batch.")),
+        ("items", schema(comment_props, ["path", "line", "body"])),
+    ])
+    let submit_props: Vec<(str, str)> = [
+        ("pr", p_str("PR URL, owner/repo#123, or #123.")),
+        ("event", p_enum(["APPROVE", "REQUEST_CHANGES", "COMMENT"], "Review event.")),
+        ("body", p_str("Top-level review summary body.")),
+        ("comments", comments_prop),
+        ("flushDrafts", p_bool("Include and clear local staged drafts from review-state.json (default: true).")),
+        ("includeStagedDrafts", p_bool("Alias for flushDrafts.")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_submit_review",
+        "Submit a batched GitHub PR review (APPROVE, REQUEST_CHANGES, or COMMENT), optionally flushing local staged drafts (requires `dad mcp --allow-github-writes`).",
+        schema(submit_props, ["pr", "event"]),
+        annotations(false, false, false, true),
+    ))
+
+    let resolve_props: Vec<(str, str)> = [
+        ("pr", p_str("PR URL, owner/repo#123, or #123.")),
+        ("threadNodeId", p_str("GitHub GraphQL PRRT_... review thread node ID.")),
+        ("resolve", p_bool("true to resolve, false to unresolve.")),
+        ("resolved", p_bool("Alias for `resolve`.")),
+        ("cwd", p_str("Optional repo working directory.")),
+    ]
+    out.push(tool(
+        "dad_resolve_thread",
+        "Resolve or unresolve a GitHub pull request review thread via GraphQL (requires `dad mcp --allow-github-writes`).",
+        schema(resolve_props, ["pr", "threadNodeId", "resolve"]),
+        annotations(false, false, false, true),
+    ))
+
+    out
+}
+
+priv fn tools_list_result(allow_writes: bool) -> str {
+    let tools = read_tools()
+    if allow_writes {
+        for t in write_tools() {
+            tools.push(t.clone())
+        }
+    }
+    json_obj([("tools", json_arr(tools))])
+}
+
+priv fn resource(uri: str, name: str, desc: str) -> str {
+    json_obj([
+        ("uri", jstr(uri)),
+        ("name", jstr(name)),
+        ("description", jstr(desc)),
+        ("mimeType", jstr("application/json")),
+    ])
+}
+
+priv fn resources_list_result() -> str {
+    let items: Vec<str> = [
+        resource("dad://config", "dad configuration", "Resolved ~/.config/dad/config.json settings and dashboard filter tabs."),
+        resource("dad://state", "dad local review state", "Local finding triage, reviewed chapter keys, and staged inline drafts across PRs."),
+        resource("dad://doctor", "dad environment diagnostics", "GitHub auth status, detected AI model backends, repo context, and XDG paths."),
+    ]
+    json_obj([("resources", json_arr(items))])
+}
+
+// =========================================================================
+// State summaries
+// =========================================================================
+
+priv fn triaged_count(st: dad.LocalReviewState) -> u64 {
+    let n: u64 = 0
+    for v in st.finding_triage.values_view() {
+        if v != "open" {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn summarize_local_state(st: dad.LocalReviewState) -> str {
+    json_obj([
+        ("reviewedChapters", "${st.reviewed_chapter_keys.len()}"),
+        ("stagedDrafts", "${st.staged_drafts.len()}"),
+        ("triagedFindings", "${triaged_count(st)}"),
+    ])
+}
+
+priv fn triage_status_of(st: dad.LocalReviewState, fingerprint: str) -> str {
+    match st.finding_triage.get_view_str(fingerprint) {
+        .Some(v) => v.to_owned()
+        .None => "open"
+    }
+}
+
+priv fn findings_with_status(findings: Vec<dad.VerifiedFinding>, st: dad.LocalReviewState) -> str {
+    let items: Vec<str> = []
+    for f in findings {
+        let status = triage_status_of(st, f.fingerprint)
+        items.push(json_inject(std.json.encode(f), "localStatus", jstr(status)))
+    }
+    json_arr(items)
+}
+
+priv fn chapters_with_status(chapters: Vec<dad.StoryChapter>, st: dad.LocalReviewState) -> str {
+    let items: Vec<str> = []
+    for ch in chapters {
+        let reviewed = st.reviewed_chapter_keys.contains(ch.key.clone())
+        items.push(json_inject(
+            std.json.encode(ch),
+            "reviewedLocally",
+            if reviewed { "true" } else { "false" },
+        ))
+    }
+    json_arr(items)
+}
+
+// =========================================================================
+// Target resolution
+// =========================================================================
+
+priv fn fetch_snapshot(
+    target: str,
+    base: Option<str>,
+    cwd: str,
+) -> dad.PrSnapshot needs { std.sys.Env, std.sys.Process, std.sys.Clock, dad.proc.HttpClient } fails { dad.DadError } {
+    let trimmed = target.trim()
+    if trimmed == "demo" {
+        let bundle = dad.fixture.build_demo_bundle(false)
+        return bundle.snapshot.clone()
+    }
+    if trimmed == "local" || trimmed.len() == 0 {
+        return dad.github.fetch_local_git_snapshot(cwd, base)?
+    }
+    let default_repo = dad.github.infer_repo_from_git(cwd)
+    let parsed = dad.diff.parse_pr_ref(trimmed, default_repo)
+    let .Some(pr) = parsed else {
+        fail dad.dad_err("Could not parse PR reference \"${trimmed}\". Pass owner/repo#123, a GitHub PR URL, \"local\", or \"demo\".")
+    }
+    let token = dad.github.resolve_github_token()?
+    dad.github.fetch_pr_snapshot(pr, token, API_BASE)?
+}
+
+priv fn key_of(snapshot: dad.PrSnapshot) -> str {
+    dad.pr_key(snapshot.pr.owner.clone(), snapshot.pr.repo.clone(), snapshot.pr.number)
+}
+
+priv fn dismissals_of(st: dad.LocalReviewState) -> Vec<dad.DismissalRecord> {
+    match st.dismissals.clone() {
+        .Some(v) => v
+        .None => []
+    }
+}
+
+// =========================================================================
+// Engine options
+// =========================================================================
+
+priv fn review_options(
+    args: Option<std.json.Cursor>,
+    cwd: str,
+    dismissals: Vec<dad.DismissalRecord>,
+) -> dad.review.ReviewOptions {
+    let impact_mode = arg_str(args, "impact") ?? "signals"
+    dad.review.ReviewOptions {
+        cwd: cwd.clone()
+        base_ref: arg_str(args, "base") ?? "main"
+        quick: arg_bool(args, "quick") ?? false
+        no_tools: arg_bool(args, "noTools") ?? false
+        impact_mode: impact_mode
+        types: types_arg(args)
+        context_override: arg_str(args, "context")
+        prior_state: .None
+        dismissals: dismissals.clone()
+    }
+}
+
+priv fn model_tools(args: Option<std.json.Cursor>) -> Vec<str> {
+    if arg_bool(args, "noTools") ?? false {
+        let none: Vec<str> = []
+        return none
+    }
+    let tools: Vec<str> = ["read", "grep", "find"]
+    tools
+}
+
+// =========================================================================
+// Local desk drafts
+// =========================================================================
+
+priv fn drafts_awaiting_agent(drafts: Vec<dad.StagedDraftComment>) -> Vec<dad.StagedDraftComment> {
+    let out: Vec<dad.StagedDraftComment> = []
+    for d in drafts {
+        if d.body.trim().len() == 0 {
+            continue
+        }
+        let awaiting = match d.replies.clone() {
+            .None => true
+            .Some(rs) => match rs.get_view(rs.len() - 1) {
+                .Some(last) => last.author == "reviewer"
+                .None => true
+            }
+        }
+        if awaiting {
+            out.push(d.clone())
+        }
+    }
+    out
+}
+
+priv fn is_local_desk_target(pr_input: Option<str>) -> bool {
+    match pr_input {
+        .None => true
+        .Some(v) => {
+            let t = v.trim()
+            t == "local" || t.starts_with("local:")
+        }
+    }
+}
+
+priv fn local_desk_key(pr_input: Option<str>) -> str {
+    match pr_input {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 { t.clone() } else { "local" }
+        }
+        .None => "local"
+    }
+}
+
+priv fn format_desk_brief(drafts: Vec<dad.StagedDraftComment>) -> str {
+    if drafts.len() == 0 {
+        return "No local review drafts awaiting agent action."
+    }
+    let lines: Vec<str> = []
+    for d in drafts {
+        let loc = match d.start_line.clone() {
+            .Some(sl) => "${d.path}:${sl}-${d.line}"
+            .None => "${d.path}:${d.line}"
+        }
+        let side_note = if d.side == "LEFT" { " [LEFT/deletion]" } else { "" }
+        let history = ""
+        if d.replies is .Some(rs) {
+            let rs_v = rs.clone()
+            for r in rs_v {
+                history.push("\n  ")
+                if r.author == "agent" {
+                    history.push("You answered: ")
+                } else {
+                    history.push("Reviewer answered: ")
+                }
+                history.push(r.body.clone())
+            }
+        }
+        lines.push("[${d.id}] ${loc}${side_note}\n${d.body}${history}")
+    }
+    let out = ""
+    let first = true
+    for line in lines {
+        if !first {
+            out.push("\n\n")
+        }
+        first = false
+        out.push(line.clone())
+    }
+    out.push("\n\nAddress each draft, verify your changes, call dad_reply_draft for each id, then call dad_open_drafts again.")
+    out
+}
+
+// =========================================================================
+// Resources
+// =========================================================================
+
+priv fn resource_config(cwd: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let loaded = dad.config.load_config()
+    let repo = dad.github.infer_repo_from_git(cwd)
+    let sections = dad.config.build_dashboard_sections(loaded.config.clone(), repo)
+    let tabs: Vec<str> = []
+    for s in sections {
+        tabs.push(std.json.encode(s.clone()))
+    }
+    json_obj([
+        ("path", jstr(loaded.path.clone())),
+        ("exists", if loaded.exists { "true" } else { "false" }),
+        ("config", std.json.encode(loaded.config.clone())),
+        ("tabs", json_arr(tabs)),
+    ])
+}
+
+priv fn resource_state() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = dad.state.local_state_path()
+    let states = dad.state.load_all_local_states()
+    let entries: Vec<str> = []
+    for k in states.keys_view() {
+        let key = k.clone()
+        let st = match states.get_view_str(k) {
+            .Some(v) => v.to_owned()
+            .None => dad.empty_local_state()
+        }
+        entries.push(json_obj([
+            ("prKey", jstr(key)),
+            ("reviewedChapters", "${st.reviewed_chapter_keys.len()}"),
+            ("stagedDrafts", "${st.staged_drafts.len()}"),
+            ("triagedFindings", "${triaged_count(st.clone())}"),
+            ("stagedDraftsDetail", std.json.encode(st.staged_drafts.clone())),
+        ]))
+    }
+    let count = "${entries.len()}"
+    json_obj([
+        ("path", jstr(path)),
+        ("count", count),
+        ("prs", json_arr(entries)),
+    ])
+}
+
+priv fn resource_doctor(cwd: str, allow_writes: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let loaded = dad.config.load_config()
+    let repo = dad.github.infer_repo_from_git(cwd)
+    let doc = dad.backends.doctor_backends()
+    let token_result = try dad.github.resolve_github_token()
+    let authed = match token_result {
+        .Ok(v) => v.len() > 0
+        .Err(_) => false
+    }
+    let backends: Vec<str> = []
+    for e in doc.entries {
+        backends.push(json_obj([
+            ("name", jstr(e.name.clone())),
+            ("available", if e.available { "true" } else { "false" }),
+            ("detail", jstr(e.detail.clone())),
+        ]))
+    }
+    let detected = match doc.detected.clone() {
+        .Some(v) => jstr(v)
+        .None => "null"
+    }
+    let repo_json = match repo {
+        .Some(r) => json_obj([("owner", jstr(r.owner.clone())), ("repo", jstr(r.repo.clone()))])
+        .None => "null"
+    }
+    json_obj([
+        ("runtime", jstr("blood")),
+        ("allowGithubWrites", if allow_writes { "true" } else { "false" }),
+        ("githubAuthenticated", if authed { "true" } else { "false" }),
+        ("repo", repo_json),
+        ("configPath", jstr(loaded.path.clone())),
+        ("configExists", if loaded.exists { "true" } else { "false" }),
+        ("statePath", jstr(dad.proc.xdg_state_path())),
+        ("cacheDir", jstr(dad.proc.xdg_cache_dir())),
+        ("detectedBackend", detected),
+        ("backends", json_arr(backends)),
+    ])
+}
+
+priv fn read_resource(
+    uri: str,
+    cwd: str,
+    allow_writes: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { dad.DadError } {
+    if uri == "dad://config" {
+        return resource_config(cwd)
+    }
+    if uri == "dad://state" {
+        return resource_state()
+    }
+    if uri == "dad://doctor" {
+        return resource_doctor(cwd, allow_writes)
+    }
+    fail dad.dad_err("Unknown dad MCP resource URI: ${uri}")
+}
+
+priv fn resource_read_result(uri: str, content: str) -> str {
+    let entry = json_obj([
+        ("uri", jstr(uri)),
+        ("mimeType", jstr("application/json")),
+        ("text", jstr(content)),
+    ])
+    json_obj([("contents", json_arr([entry]))])
+}
+
+// =========================================================================
+// Review / story / recap tools
+// =========================================================================
+
+priv fn run_review(
+    args: Option<std.json.Cursor>,
+    cwd: str,
+    snapshot: dad.PrSnapshot,
+    st: dad.LocalReviewState,
+) -> dad.ReviewResult needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient
+} fails { dad.DadError } {
+    let opts = review_options(args, cwd.clone(), dismissals_of(st))
+    if arg_bool(args, "noAi") ?? false {
+        let (review, _state) = dad.review.run_heuristic_review(snapshot, opts)
+        return review
+    }
+    let backend = backend_arg(args)
+    let model = arg_str(args, "model")
+    let thinking = arg_str(args, "thinking")
+    let tools = model_tools(args)
+    let run_cwd = cwd.clone()
+    let attempt = try dad.review.run_live_review(snapshot.clone(), opts, { (system: str, user: str) -> Result<str, dad.DadError> => {
+        let req = dad.backends.ModelRequest {
+            backend: backend.clone()
+            prompt: user.clone()
+            system: system.clone()
+            cwd: run_cwd.clone()
+            model: model.clone()
+            thinking: thinking.clone()
+            tools: tools.clone()
+            max_tool_turns: 10
+            timeout_secs: 300
+        }
+        let res = try dad.backends.run_model_session(req)
+        match res {
+            .Ok(reply) => .Ok(reply.text.clone())
+            .Err(err) => .Err(err)
+        }
+    } })
+    match attempt {
+        .Ok(pair) => pair.0
+        .Err(_) => {
+            let opts2 = review_options(args, cwd, dismissals_of(st))
+            let (review, _state) = dad.review.run_heuristic_review(snapshot, opts2)
+            review
+        }
+    }
+}
+
+priv fn build_story(
+    args: Option<std.json.Cursor>,
+    cwd: str,
+    snapshot: dad.PrSnapshot,
+    review: dad.ReviewResult,
+) -> dad.StoryDocument needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient
+} {
+    if arg_bool(args, "noAi") ?? false {
+        return dad.story.build_heuristic_story(snapshot, review)
+    }
+    let backend = backend_arg(args)
+    let model = arg_str(args, "model")
+    let thinking = arg_str(args, "thinking")
+    let run_cwd = cwd.clone()
+    let doc = dad.story.generate_live_story(snapshot.clone(), review.clone(), { system, user => {
+        let req = dad.backends.ModelRequest {
+            backend: backend.clone()
+            prompt: user.clone()
+            system: system.clone()
+            cwd: run_cwd.clone()
+            model: model.clone()
+            thinking: thinking.clone()
+            tools: []
+            max_tool_turns: 10
+            timeout_secs: 300
+        }
+        let res = try dad.backends.run_model_session(req)
+        match res {
+            .Ok(reply) => reply.text.clone()
+            .Err(_) => ""
+        }
+    } })
+    doc
+}
+
+priv fn build_recap(
+    args: Option<std.json.Cursor>,
+    cwd: str,
+    snapshot: dad.PrSnapshot,
+    traces: Vec<dad.TraceSessionSummary>,
+) -> dad.RecapDocument needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient
+} {
+    if arg_bool(args, "noAi") ?? false {
+        return dad.recap.build_heuristic_recap(snapshot, traces)
+    }
+    let backend = backend_arg(args)
+    let model = arg_str(args, "model")
+    let thinking = arg_str(args, "thinking")
+    let run_cwd = cwd.clone()
+    let doc = dad.recap.generate_live_recap(snapshot.clone(), traces.clone(), { system, user => {
+        let req = dad.backends.ModelRequest {
+            backend: backend.clone()
+            prompt: user.clone()
+            system: system.clone()
+            cwd: run_cwd.clone()
+            model: model.clone()
+            thinking: thinking.clone()
+            tools: []
+            max_tool_turns: 10
+            timeout_secs: 300
+        }
+        let res = try dad.backends.run_model_session(req)
+        match res {
+            .Ok(reply) => reply.text.clone()
+            .Err(_) => ""
+        }
+    } })
+    doc
+}
+
+priv fn review_payload(snapshot: dad.PrSnapshot, review: dad.ReviewResult, st: dad.LocalReviewState) -> str {
+    let key = key_of(snapshot.clone())
+    let pairs: Vec<(str, str)> = [
+        ("pr", std.json.encode(snapshot.pr.clone())),
+        ("prKey", jstr(key)),
+        ("score", "${review.score}"),
+        ("impact", std.json.encode(review.impact.clone())),
+    ]
+    if review.effort is .Some(effort) {
+        pairs.push(("effort", std.json.encode(effort.clone())))
+    }
+    pairs.push(("findings", findings_with_status(review.findings.clone(), st.clone())))
+    pairs.push(("sources", json_arr_of_str(review.sources.clone())))
+    json_obj(pairs)
+}
+
+priv fn story_payload(
+    snapshot: dad.PrSnapshot,
+    review: dad.ReviewResult,
+    story: dad.StoryDocument,
+    st: dad.LocalReviewState,
+) -> str {
+    let key = key_of(snapshot.clone())
+    let uncovered = dad.reanchor.compute_uncovered_hunks(story.clone(), snapshot.files.clone())
+    let uncovered_items: Vec<str> = []
+    for u in uncovered {
+        uncovered_items.push(std.json.encode(u))
+    }
+    json_obj([
+        ("pr", std.json.encode(snapshot.pr.clone())),
+        ("prKey", jstr(key)),
+        ("score", "${review.score}"),
+        ("verdict", jstr(story.verdict.clone())),
+        ("tldr", jstr(story.tldr.clone())),
+        ("narratedSha", jstr(story.narrated_sha.clone())),
+        ("chapters", chapters_with_status(story.chapters.clone(), st)),
+        ("uncoveredHunks", json_arr(uncovered_items)),
+    ])
+}
+
+priv fn recap_payload(
+    snapshot: dad.PrSnapshot,
+    recap: dad.RecapDocument,
+    traces: Vec<dad.TraceSessionSummary>,
+) -> str {
+    let key = key_of(snapshot.clone())
+    let trace_items: Vec<str> = []
+    for t in traces {
+        trace_items.push(std.json.encode(t))
+    }
+    json_obj([
+        ("pr", std.json.encode(snapshot.pr.clone())),
+        ("prKey", jstr(key)),
+        ("recap", std.json.encode(recap.clone())),
+        ("traces", json_arr(trace_items)),
+    ])
+}
+
+// =========================================================================
+// Tool dispatch
+// =========================================================================
+
+priv fn call_tool(
+    name: str,
+    args: Option<std.json.Cursor>,
+    allow_writes: bool,
+    cwd: str,
+) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient
+} fails { dad.DadError } {
+    if name == "dad_review" {
+        let target = arg_str(args, "target") ?? "local"
+        let is_demo = target.trim() == "demo"
+        let pair = if is_demo {
+            let bundle = dad.fixture.build_demo_bundle(false)
+            (bundle.snapshot.clone(), bundle.review.clone())
+        } else {
+            let snap = fetch_snapshot(target.clone(), arg_str(args, "base"), cwd.clone())?
+            let st = dad.state.load_local_state(key_of(snap.clone()))
+            let rev = run_review(args, cwd.clone(), snap.clone(), st)?
+            (snap, rev)
+        }
+        let snapshot = pair.0
+        let review = pair.1
+        let st = dad.state.load_local_state(key_of(snapshot.clone()))
+        return review_payload(snapshot, review, st)
+    }
+
+    if name == "dad_story" {
+        let target = arg_str(args, "target") ?? "local"
+        let is_demo = target.trim() == "demo"
+        let combo = if is_demo {
+            let bundle = dad.fixture.build_demo_bundle(false)
+            (bundle.snapshot.clone(), bundle.review.clone(), bundle.story.clone())
+        } else {
+            let snap = fetch_snapshot(target.clone(), arg_str(args, "base"), cwd.clone())?
+            let st = dad.state.load_local_state(key_of(snap.clone()))
+            let rev = run_review(args, cwd.clone(), snap.clone(), st)?
+            let sto = build_story(args, cwd.clone(), snap.clone(), rev.clone())
+            (snap, rev, sto)
+        }
+        let snapshot = combo.0
+        let review = combo.1
+        let story = combo.2
+        let st = dad.state.load_local_state(key_of(snapshot.clone()))
+        return story_payload(snapshot, review, story, st)
+    }
+
+    if name == "dad_recap" {
+        let target = arg_str(args, "target") ?? "local"
+        let is_demo = target.trim() == "demo"
+        let combo = if is_demo {
+            let bundle = dad.fixture.build_demo_bundle(false)
+            (bundle.snapshot.clone(), bundle.recap.clone(), bundle.traces.clone())
+        } else {
+            let snap = fetch_snapshot(target.clone(), arg_str(args, "base"), cwd.clone())?
+            let tr = dad.trace.scan_local_traces(cwd.clone(), 8)
+            let rc = build_recap(args, cwd.clone(), snap.clone(), tr.clone())
+            (snap, rc, tr)
+        }
+        let snapshot = combo.0
+        let recap = combo.1
+        let traces = combo.2
+        return recap_payload(snapshot, recap, traces)
+    }
+
+    if name == "dad_dashboard" {
+        let loaded = dad.config.load_config()
+        let repo = dad.github.infer_repo_from_git(cwd.clone())
+        let sections = dad.config.build_dashboard_sections(loaded.config.clone(), repo)
+        let tab_arg: Option<str> = match arg_str(args, "tab") {
+            .Some(v) => .Some(v)
+            .None => arg_str(args, "section")
+        }
+        let raw_query = arg_str(args, "query")
+        let tab = match tab_arg {
+            .Some(v) => v.clone()
+            .None => ""
+        }
+        let mut_active: dad.DashboardSection = match sections.get_cloned(0) {
+            .Some(s) => s
+            .None => dad.DashboardSection { id: "empty", title: "Empty", query: "" }
+        }
+        if raw_query is .Some(q) {
+            mut_active = dad.DashboardSection {
+                id: "custom-query"
+                title: "Query"
+                query: q.clone()
+            }
+        } else if tab.len() > 0 {
+            let idx: u64 = std.num.parse_u64(tab.clone()) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if idx >= 1 && idx <= sections.len() {
+                if sections.get_cloned(idx - 1) is .Some(found) {
+                    mut_active = found.clone()
+                }
+            } else {
+                let lower = std.text.ascii_lower_str(tab.trim())
+                for s in sections.clone() {
+                    if std.text.ascii_lower_str(s.id) == lower || std.text.ascii_lower_str(s.title).contains(lower) {
+                        mut_active = s.clone()
+                    }
+                }
+            }
+        }
+        let token = dad.github.resolve_github_token()?
+        let res = dad.github.search_dashboard_prs(mut_active.clone(), token, API_BASE)
+        let pr_items: Vec<str> = []
+        for pr in res.prs {
+            let key = dad.pr_key(pr.owner.clone(), pr.repo.clone(), pr.number)
+            let st = dad.state.load_local_state(key.clone())
+            let enriched = json_inject(std.json.encode(pr.clone()), "local", summarize_local_state(st))
+            pr_items.push(json_inject(enriched, "prKey", jstr(key)))
+        }
+        let tabs: Vec<str> = []
+        for s in sections {
+            tabs.push(std.json.encode(s.clone()))
+        }
+        let pairs: Vec<(str, str)> = [
+            ("tabs", json_arr(tabs)),
+            ("activeTab", std.json.encode(mut_active.clone())),
+            ("prs", json_arr(pr_items)),
+        ]
+        if res.error is .Some(err) {
+            pairs.push(("error", jstr(err.clone())))
+        }
+        return json_obj(pairs)
+    }
+
+    if name == "dad_pr_state" {
+        let target = arg_str(args, "target")
+        let .Some(pr_target) = target else { fail dad.dad_err("dad_pr_state requires `target`.") }
+        let snapshot = fetch_snapshot(pr_target, .None, cwd.clone())?
+        let key = key_of(snapshot.clone())
+        let st = dad.state.load_local_state(key.clone())
+        let threads = dad.round.build_inline_threads(
+            snapshot.comments.clone(),
+            snapshot.pr.author.clone(),
+            snapshot.resolution_by_comment_id.clone(),
+            snapshot.pr.head_sha.clone(),
+            "",
+            snapshot.commits.clone(),
+        )
+        let round = dad.round.derive_review_round(
+            snapshot.pr.head_sha.clone(),
+            "",
+            snapshot.comments.clone(),
+            snapshot.reviews.clone(),
+            snapshot.commits.clone(),
+            snapshot.pr.author.clone(),
+            snapshot.resolution_by_comment_id.clone(),
+            snapshot.pr.draft,
+        )
+        let thread_items: Vec<str> = []
+        for t in threads {
+            thread_items.push(std.json.encode(t))
+        }
+        let review_items: Vec<str> = []
+        for r in snapshot.reviews.clone() {
+            review_items.push(std.json.encode(r))
+        }
+        let check_items: Vec<str> = []
+        for ch in snapshot.checks.clone() {
+            check_items.push(std.json.encode(ch))
+        }
+        return json_obj([
+            ("pr", std.json.encode(snapshot.pr.clone())),
+            ("prKey", jstr(key.clone())),
+            ("checks", json_arr(check_items)),
+            ("round", std.json.encode(round)),
+            ("threads", json_arr(thread_items)),
+            ("reviews", json_arr(review_items)),
+            ("localState", std.json.encode(st.clone())),
+        ])
+    }
+
+    if name == "dad_triage" {
+        let pr_input = arg_str(args, "pr")
+        let action = arg_str(args, "action")
+        let .Some(pr_raw) = pr_input else { fail dad.dad_err("dad_triage requires `pr` and `action`.") }
+        let .Some(act) = action else { fail dad.dad_err("dad_triage requires `pr` and `action`.") }
+        let default_repo = dad.github.infer_repo_from_git(cwd.clone())
+        let parsed = dad.diff.parse_pr_ref(pr_raw.clone(), default_repo)
+        let key = match parsed {
+            .Some(p) => dad.pr_key(p.owner.clone(), p.repo.clone(), p.number)
+            .None => pr_raw.clone()
+        }
+        let cur = dad.state.load_local_state(key.clone())
+        let next = dad.empty_local_state()
+        if act == "triage_finding" {
+            let fp = arg_str(args, "fingerprint")
+            let status = arg_str(args, "status")
+            let .Some(fp_v) = fp else {
+                fail dad.dad_err("triage_finding requires `fingerprint` and `status` (\"open\" | \"dismissed\" | \"addressed\").")
+            }
+            let status_v = status ?? ""
+            if status_v != "open" && status_v != "dismissed" && status_v != "addressed" {
+                fail dad.dad_err("triage_finding requires `fingerprint` and `status` (\"open\" | \"dismissed\" | \"addressed\").")
+            }
+            let next_dismissals = dismissals_of(cur.clone())
+            if status_v == "dismissed" {
+                let finding_fields = opt_field_of(args, "finding")
+                let f_path = arg_str(finding_fields, "path")
+                let f_title = arg_str(finding_fields, "title")
+                if f_path is .Some(pp) && f_title is .Some(tt) {
+                    let f_priority = arg_str(finding_fields, "priority") ?? "P2"
+                    let f_type = arg_str(finding_fields, "type") ?? "logic"
+                    let f_lens = arg_str(finding_fields, "lens") ?? "general"
+                    let finding = dad.VerifiedFinding {
+                        priority: f_priority
+                        finding_type: f_type.clone()
+                        path: pp.clone()
+                        line: .None
+                        title: tt.clone()
+                        why: ""
+                        fix: .None
+                        lens: f_lens.clone()
+                        check: .None
+                        was: .None
+                        fingerprint: dad.hash.finding_fingerprint(pp.clone(), f_type.clone(), f_lens.clone(), tt.clone())
+                    }
+                    let record = dad.learned.create_dismissal_record(finding, dad.proc.now_iso_utc())
+                    let kept: Vec<dad.DismissalRecord> = [record]
+                    for d in next_dismissals {
+                        if kept.len() < MAX_STORED_DISMISSALS {
+                            kept.push(d.clone())
+                        }
+                    }
+                    let merged = kept
+                    let triage = cur.finding_triage.clone()
+                    triage.put(fp_v.clone(), status_v.clone())
+                    next = dad.LocalReviewState {
+                        finding_triage: triage
+                        reviewed_chapter_keys: cur.reviewed_chapter_keys.clone()
+                        staged_drafts: cur.staged_drafts.clone()
+                        dismissals: .Some(merged)
+                    }
+                    dad.state.save_local_state(key.clone(), next.clone())?
+                    return json_obj([
+                        ("prKey", jstr(key.clone())),
+                        ("localState", std.json.encode(next.clone())),
+                    ])
+                }
+            }
+            let triage = cur.finding_triage.clone()
+            triage.put(fp_v.clone(), status_v.clone())
+            let dismissals_keep = cur.dismissals.clone()
+            next = dad.LocalReviewState {
+                finding_triage: triage
+                reviewed_chapter_keys: cur.reviewed_chapter_keys.clone()
+                staged_drafts: cur.staged_drafts.clone()
+                dismissals: dismissals_keep
+            }
+        } else if act == "toggle_chapter" {
+            let chapter_key = arg_str(args, "chapterKey")
+            let .Some(ck) = chapter_key else { fail dad.dad_err("toggle_chapter requires `chapterKey`.") }
+            let has = cur.reviewed_chapter_keys.contains(ck.clone())
+            let want = arg_bool(args, "reviewed") ?? !has
+            let keys: Vec<str> = []
+            if want {
+                for k in cur.reviewed_chapter_keys.clone() {
+                    keys.push(k.clone())
+                }
+                if !has {
+                    keys.push(ck.clone())
+                }
+            } else {
+                for k in cur.reviewed_chapter_keys.clone() {
+                    if k != ck {
+                        keys.push(k.clone())
+                    }
+                }
+            }
+            next = dad.LocalReviewState {
+                finding_triage: cur.finding_triage.clone()
+                reviewed_chapter_keys: keys
+                staged_drafts: cur.staged_drafts.clone()
+                dismissals: cur.dismissals.clone()
+            }
+        } else if act == "stage_draft" {
+            let path = arg_str(args, "path")
+            let line = arg_u64(args, "line")
+            let body = arg_str(args, "body")
+            let .Some(p) = path else { fail dad.dad_err("stage_draft requires `path`, `line`, and `body`.") }
+            let .Some(ln) = line else { fail dad.dad_err("stage_draft requires `path`, `line`, and `body`.") }
+            let .Some(bd) = body else { fail dad.dad_err("stage_draft requires `path`, `line`, and `body`.") }
+            let side_raw = arg_str(args, "side") ?? "RIGHT"
+            let side = if side_raw == "LEFT" { "LEFT" } else { "RIGHT" }
+            let start_line = arg_u64(args, "startLine")
+            let drafts: Vec<dad.StagedDraftComment> = []
+            for d in cur.staged_drafts.clone() {
+                drafts.push(d.clone())
+            }
+            let draft_id = "mcp-draft-${std.sys.Clock.now()}-${drafts.len() + 1}"
+            let draft = dad.StagedDraftComment {
+                id: draft_id
+                path: p.clone()
+                line: ln
+                side: side.clone()
+                start_line: start_line
+                start_side: match start_line {
+                    .Some(_) => .Some(side.clone())
+                    .None => .None
+                }
+                body: bd.clone()
+                created_at: dad.proc.now_iso_utc()
+                replies: .None
+            }
+            drafts.push(draft)
+            next = dad.LocalReviewState {
+                finding_triage: cur.finding_triage.clone()
+                reviewed_chapter_keys: cur.reviewed_chapter_keys.clone()
+                staged_drafts: drafts
+                dismissals: cur.dismissals.clone()
+            }
+        } else if act == "unstage_draft" {
+            let draft_id = arg_str(args, "draftId")
+            let .Some(did) = draft_id else { fail dad.dad_err("unstage_draft requires `draftId`.") }
+            let drafts: Vec<dad.StagedDraftComment> = []
+            for d in cur.staged_drafts.clone() {
+                if d.id != did {
+                    drafts.push(d.clone())
+                }
+            }
+            next = dad.LocalReviewState {
+                finding_triage: cur.finding_triage.clone()
+                reviewed_chapter_keys: cur.reviewed_chapter_keys.clone()
+                staged_drafts: drafts
+                dismissals: cur.dismissals.clone()
+            }
+        } else if act == "clear_drafts" {
+            next = dad.LocalReviewState {
+                finding_triage: cur.finding_triage.clone()
+                reviewed_chapter_keys: cur.reviewed_chapter_keys.clone()
+                staged_drafts: []
+                dismissals: cur.dismissals.clone()
+            }
+        } else {
+            fail dad.dad_err("Unknown dad_triage action \"${act}\".")
+        }
+        dad.state.save_local_state(key.clone(), next.clone())?
+        return json_obj([
+            ("prKey", jstr(key.clone())),
+            ("localState", std.json.encode(next.clone())),
+        ])
+    }
+
+    if name == "dad_threads" {
+        let pr_input = arg_str(args, "pr")
+        let .Some(pr_raw) = pr_input else { fail dad.dad_err("dad_threads requires `pr`.") }
+        let default_repo = dad.github.infer_repo_from_git(cwd.clone())
+        let parsed = dad.diff.parse_pr_ref(pr_raw.clone(), default_repo)
+        let .Some(pr) = parsed else { fail dad.dad_err("Could not parse PR reference \"${pr_raw}\".") }
+        let token = dad.github.resolve_github_token()?
+        let snapshot = dad.github.fetch_pr_snapshot(pr.clone(), token, API_BASE)?
+        let review = dad.review.score_coderabbit_threads(
+            snapshot.comments.clone(),
+            snapshot.resolution_by_comment_id.clone(),
+            snapshot.pr.head_sha.clone(),
+        )
+        let key = dad.pr_key(pr.owner.clone(), pr.repo.clone(), pr.number)
+        return json_obj([
+            ("pr", jstr(key)),
+            ("score", "${review.score}"),
+            ("findings", std.json.encode(review.findings.clone())),
+            ("sources", json_arr_of_str(review.sources.clone())),
+        ])
+    }
+
+    if name == "dad_open_drafts" {
+        let pr_input = arg_str(args, "pr")
+        if !is_local_desk_target(pr_input) {
+            let bad = local_desk_key(pr_input)
+            fail dad.dad_err("dad_open_drafts is only for local branch review handoff (\"local\"); \"${bad}\" targets a GitHub PR whose review comments belong on GitHub.")
+        }
+        let key = local_desk_key(pr_input)
+        let raw_wait = arg_u64(args, "waitMs") ?? 0
+        let wait_ms = std.num.min(raw_wait, MAX_DESK_WAIT_MS)
+        let attempts = std.num.min(wait_ms / 10, 400)
+        let st = dad.state.load_local_state(key.clone())
+        let awaiting = drafts_awaiting_agent(st.staged_drafts.clone())
+        let spins: u64 = 0
+        let found = awaiting
+        while found.len() == 0 && spins < attempts {
+            std.sys.Clock.sleep(std.time.nanos(10_000_000))
+            let again = dad.state.load_local_state(key)
+            let retry = drafts_awaiting_agent(again.staged_drafts.clone())
+            if retry.len() > 0 {
+                for d in retry {
+                    found.push(d.clone())
+                }
+            }
+            spins = spins + 1
+        }
+        let items: Vec<str> = []
+        for d in found.clone() {
+            items.push(std.json.encode(d))
+        }
+        return json_obj([
+            ("prKey", jstr(key.clone())),
+            ("count", "${found.len()}"),
+            ("drafts", json_arr(items)),
+            ("brief", jstr(format_desk_brief(found))),
+        ])
+    }
+
+    if name == "dad_reply_draft" {
+        let pr_input = arg_str(args, "pr")
+        if !is_local_desk_target(pr_input) {
+            let bad = local_desk_key(pr_input)
+            fail dad.dad_err("dad_reply_draft is only for local branch review handoff (\"local\"); \"${bad}\" targets a GitHub PR whose review comments belong on GitHub.")
+        }
+        let key = local_desk_key(pr_input)
+        let draft_id = arg_str(args, "draftId")
+        let body = arg_str(args, "body")
+        let .Some(did) = draft_id else { fail dad.dad_err("dad_reply_draft requires `draftId` and `body`.") }
+        let .Some(bd) = body else { fail dad.dad_err("dad_reply_draft requires `draftId` and `body`.") }
+        let author_raw = arg_str(args, "author") ?? "agent"
+        let author = if author_raw == "reviewer" { "reviewer" } else { "agent" }
+        let cur = dad.state.load_local_state(key)
+        let found_idx: Option<u64> = .None
+        let i: u64 = 0
+        while i < cur.staged_drafts.len() {
+            if cur.staged_drafts.get_view(i) is .Some(d) {
+                if d.id == did {
+                    found_idx = .Some(i)
+                }
+            }
+            i = i + 1
+        }
+        let .Some(target_idx) = found_idx else {
+            fail dad.dad_err("Draft \"${did}\" was not found under \"${key}\".")
+        }
+        let reply = dad.StagedDraftReply {
+            author: author.clone()
+            body: bd.clone()
+            created_at: dad.proc.now_iso_utc()
+        }
+        let next_drafts: Vec<dad.StagedDraftComment> = []
+        let j: u64 = 0
+        while j < cur.staged_drafts.len() {
+            let cur_draft = match cur.staged_drafts.get_cloned(j) {
+                .Some(d) => d
+                .None => {
+                    j = j + 1
+                    continue
+                }
+            }
+            if j == target_idx {
+                let replies: Vec<dad.StagedDraftReply> = []
+                if cur_draft.replies is .Some(existing) {
+                    for r in existing.clone() {
+                        replies.push(r.clone())
+                    }
+                }
+                replies.push(reply.clone())
+                next_drafts.push(dad.StagedDraftComment {
+                    id: cur_draft.id.clone()
+                    path: cur_draft.path.clone()
+                    line: cur_draft.line
+                    side: cur_draft.side.clone()
+                    start_line: cur_draft.start_line
+                    start_side: cur_draft.start_side.clone()
+                    body: cur_draft.body.clone()
+                    created_at: cur_draft.created_at.clone()
+                    replies: .Some(replies)
+                })
+            } else {
+                next_drafts.push(cur_draft.clone())
+            }
+            j = j + 1
+        }
+        let next_state = dad.LocalReviewState {
+            staged_drafts: next_drafts.clone()
+            ..cur.clone()
+        }
+        dad.state.save_local_state(key.clone(), next_state)?
+        let updated = match next_drafts.get_cloned(target_idx) {
+            .Some(d) => d
+            .None => {
+                let none_draft = dad.StagedDraftComment {
+                    id: did.clone()
+                    path: ""
+                    line: 0
+                    side: "RIGHT"
+                    start_line: .None
+                    start_side: .None
+                    body: bd.clone()
+                    created_at: dad.proc.now_iso_utc()
+                    replies: .Some([reply.clone()])
+                }
+                none_draft
+            }
+        }
+        let remaining = drafts_awaiting_agent(next_drafts).len()
+        let message = if remaining > 0 {
+            "Recorded ${author} reply on ${did}. ${remaining} draft(s) still awaiting agent action."
+        } else {
+            "Recorded ${author} reply on ${did}. No drafts currently awaiting agent action."
+        }
+        return json_obj([
+            ("prKey", jstr(key.clone())),
+            ("draft", std.json.encode(updated.clone())),
+            ("remainingAwaitingAgent", "${remaining}"),
+            ("message", jstr(message)),
+        ])
+    }
+
+    // GitHub write tools: refuse unless explicitly enabled.
+    if name == "dad_post_comment" || name == "dad_submit_review" || name == "dad_resolve_thread" {
+        if !allow_writes {
+            fail dad.dad_err("Tool \"${name}\" writes to GitHub and is disabled by default. Restart the MCP server with `dad mcp --allow-github-writes` to enable outbound GitHub mutations, or use `dad_triage` with action=\"stage_draft\" to stage comments locally.")
+        }
+        let pr_input = arg_str(args, "pr")
+        let .Some(pr_raw) = pr_input else { fail dad.dad_err("${name} requires `pr`.") }
+        let trimmed = pr_raw.trim()
+        if trimmed == "local" || trimmed.len() == 0 {
+            fail dad.dad_err("${name} requires a GitHub PR target (not \"local\").")
+        }
+        let default_repo = dad.github.infer_repo_from_git(cwd.clone())
+        let parsed = dad.diff.parse_pr_ref(trimmed, default_repo)
+        let .Some(pr) = parsed else { fail dad.dad_err("Could not parse PR reference \"${trimmed}\".") }
+        let token = dad.github.resolve_github_token()?
+        let snapshot = dad.github.fetch_pr_snapshot(pr.clone(), token, API_BASE)?
+        let key = key_of(snapshot.clone())
+
+        if name == "dad_post_comment" {
+            let path = arg_str(args, "path")
+            let line = arg_u64(args, "line")
+            let body = arg_str(args, "body")
+            let .Some(p) = path else { fail dad.dad_err("dad_post_comment requires `path`, `line`, and `body`.") }
+            let .Some(ln) = line else { fail dad.dad_err("dad_post_comment requires `path`, `line`, and `body`.") }
+            let .Some(bd) = body else { fail dad.dad_err("dad_post_comment requires `path`, `line`, and `body`.") }
+            let side_raw = arg_str(args, "side") ?? "RIGHT"
+            let side = if side_raw == "LEFT" { "LEFT" } else { "RIGHT" }
+            let start_line = arg_u64(args, "startLine")
+            let start_side_raw = arg_str(args, "startSide") ?? side.clone()
+            let start_side = if start_side_raw == "LEFT" { "LEFT" } else { "RIGHT" }
+            let in_reply_to = arg_i64(args, "inReplyToId")
+            let fp = arg_str(args, "findingFingerprint")
+            if fp is .Some(marker_fp) {
+                let open = dad.ci.existing_open_markers(snapshot.comments.clone())
+                if open.contains(marker_fp.clone()) {
+                    return json_obj([
+                        ("posted", "false"),
+                        ("skippedDuplicate", "true"),
+                        ("marker", jstr("dad:${marker_fp}")),
+                        ("reason", jstr("An unresolved GitHub thread already carries marker dad:${marker_fp}.")),
+                    ])
+                }
+            }
+            let final_body = match fp.clone() {
+                .Some(fp_value) => {
+                    let marker = dad.hash.inline_marker(fp_value.clone())
+                    if bd.contains("dad:${fp_value}") {
+                        bd.clone()
+                    } else {
+                        "${marker}\n${bd}"
+                    }
+                }
+                .None => bd.clone()
+            }
+            let comment = dad.github.post_comment(
+                pr.clone(),
+                token,
+                API_BASE,
+                snapshot.pr.head_sha.clone(),
+                snapshot.files.clone(),
+                dad.github.PostCommentInput {
+                    body: final_body
+                    path: .Some(p.clone())
+                    line: .Some(ln)
+                    side: .Some(side.clone())
+                    start_line: start_line
+                    start_side: .Some(start_side.clone())
+                    in_reply_to_id: in_reply_to
+                },
+            )?
+            return json_obj([
+                ("posted", "true"),
+                ("prKey", jstr(key)),
+                ("comment", std.json.encode(comment)),
+            ])
+        }
+
+        if name == "dad_submit_review" {
+            let event = arg_str(args, "event") ?? ""
+            if event != "APPROVE" && event != "REQUEST_CHANGES" && event != "COMMENT" {
+                fail dad.dad_err("dad_submit_review requires `event` (\"APPROVE\" | \"REQUEST_CHANGES\" | \"COMMENT\").")
+            }
+            let body_text = arg_str(args, "body") ?? ""
+            let flush = match arg_bool(args, "flushDrafts") {
+                .Some(v) => v
+                .None => match arg_bool(args, "includeStagedDrafts") {
+                    .Some(v3) => v3
+                    .None => true
+                }
+            }
+            let st = dad.state.load_local_state(key.clone())
+            let comments: Vec<dad.github.BatchedReviewComment> = []
+            if flush {
+                for d in st.staged_drafts.clone() {
+                    comments.push(dad.github.BatchedReviewComment {
+                        path: d.path.clone()
+                        line: d.line
+                        side: d.side.clone()
+                        start_line: d.start_line
+                        start_side: match d.start_side.clone() {
+                            .Some(s) => .Some(s)
+                            .None => .Some(d.side.clone())
+                        }
+                        body: d.body.clone()
+                    })
+                }
+            }
+            let extra = arg_field(args, "comments")
+            if extra is .Some(list) {
+                let it = list
+                loop {
+                    let elem = it.next_elem() catch { std.json.Bad { .. } => break }
+                    let .Some(cur) = elem else { break }
+                    let cpath = arg_str(.Some(cur), "path")
+                    let cline = arg_u64(.Some(cur), "line")
+                    let cbody = arg_str(.Some(cur), "body")
+                    if cpath is .Some(cp) && cline is .Some(cl) && cbody is .Some(cb) {
+                        let side_raw = arg_str(.Some(cur), "side") ?? "RIGHT"
+                        let cside = if side_raw == "LEFT" { "LEFT" } else { "RIGHT" }
+                        let cstart = arg_u64(.Some(cur), "startLine")
+                        comments.push(dad.github.BatchedReviewComment {
+                            path: cp.clone()
+                            line: cl
+                            side: cside.clone()
+                            start_line: cstart
+                            start_side: match cstart {
+                                .Some(_) => .Some(cside.clone())
+                                .None => .None
+                            }
+                            body: cb.clone()
+                        })
+                    }
+                }
+            }
+            let flush_count = comments.len()
+            let submitted = dad.github.submit_review(
+                pr.clone(),
+                token,
+                API_BASE,
+                snapshot.pr.head_sha.clone(),
+                snapshot.files.clone(),
+                dad.github.SubmitReviewInput {
+                    event: event.clone()
+                    body: body_text
+                    comments: comments.clone()
+                },
+            )?
+            if flush && st.staged_drafts.len() > 0 {
+                let cleared = dad.LocalReviewState {
+                    staged_drafts: []
+                    ..st.clone()
+                }
+                dad.state.save_local_state(key.clone(), cleared)?
+            }
+            let out_items: Vec<str> = []
+            for c in submitted {
+                out_items.push(std.json.encode(c))
+            }
+            return json_obj([
+                ("submitted", "true"),
+                ("prKey", jstr(key)),
+                ("event", jstr(event)),
+                ("flushedStagedDrafts", "${flush_count}"),
+                ("comments", json_arr(out_items)),
+            ])
+        }
+
+        // dad_resolve_thread
+        let thread_node_id = arg_str(args, "threadNodeId")
+        let .Some(node_id) = thread_node_id else { fail dad.dad_err("dad_resolve_thread requires `threadNodeId` and boolean `resolve`.") }
+        let resolve_raw: Option<bool> = match arg_bool(args, "resolve") {
+            .Some(v) => .Some(v)
+            .None => arg_bool(args, "resolved")
+        }
+        let .Some(resolve) = resolve_raw else { fail dad.dad_err("dad_resolve_thread requires `threadNodeId` and boolean `resolve`.") }
+        let resolved = dad.github.resolve_thread(token, API_BASE, node_id.clone(), resolve)?
+        return json_obj([
+            ("updated", "true"),
+            ("prKey", jstr(key)),
+            ("threadNodeId", jstr(node_id.clone())),
+            ("resolved", if resolved { "true" } else { "false" }),
+        ])
+    }
+
+    fail dad.dad_err("Unknown dad MCP tool: \"${name}\"")
+}
+
+priv fn opt_field_of(args: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> {
+    let .Some(a) = args else { return .None }
+    opt_field(a, key)
+}
+
+priv fn arg_field(args: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> {
+    let .Some(a) = args else { return .None }
+    opt_field(a, key)
+}
+
+// =========================================================================
+// Entry points
+// =========================================================================
+
+pub fn handle_json_rpc_line(
+    line: str,
+    allow_github_writes: bool,
+    cwd: str,
+) -> Option<str> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient
+} {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let kind = try cursor.kind()
+    let parsed_ok = match kind {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !parsed_ok {
+        return .Some(parse_error())
+    }
+
+    let id_field = opt_field(cursor, "id")
+    let id_present = id_field is .Some(_)
+    let id_json = match id_field {
+        .Some(cur) => raw_json(cur)
+        .None => "null"
+    }
+    let method = (try cursor.str_or("method", "")).ok() ?? ""
+
+    if method == "notifications/initialized" || method == "notifications/cancelled" {
+        return .None
+    }
+    if method.len() == 0 {
+        if !id_present {
+            return .None
+        }
+        return .Some(rpc_error(id_json, -32600, "Invalid Request: missing method"))
+    }
+
+    if method == "initialize" {
+        let capabilities = json_obj([
+            ("tools", "{}"),
+            ("resources", "{}"),
+        ])
+        let server_info = json_obj([
+            ("name", jstr("dad")),
+            ("version", jstr(DAD_MCP_VERSION)),
+        ])
+        let result = json_obj([
+            ("protocolVersion", jstr(MCP_PROTOCOL_VERSION)),
+            ("capabilities", capabilities),
+            ("serverInfo", server_info),
+            ("instructions", jstr(INIT_INSTRUCTIONS)),
+        ])
+        return .Some(rpc_result(id_json, result))
+    }
+
+    if method == "ping" {
+        return .Some(rpc_result(id_json, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(rpc_result(id_json, tools_list_result(allow_github_writes)))
+    }
+
+    if method == "resources/list" {
+        return .Some(rpc_result(id_json, resources_list_result()))
+    }
+
+    let params = opt_field(cursor, "params")
+
+    if method == "resources/read" {
+        let uri_arg = arg_str(params, "uri")
+        let .Some(uri) = uri_arg else {
+            return .Some(rpc_error(id_json, -32602, "resources/read requires params.uri"))
+        }
+        let outcome = try read_resource(uri.clone(), cwd.clone(), allow_github_writes)
+        return .Some(match outcome {
+            .Ok(content) => rpc_result(id_json, resource_read_result(uri.clone(), content))
+            .Err(err) => rpc_error(id_json, -32603, err.message.clone())
+        })
+    }
+
+    if method == "tools/call" {
+        let name_arg = arg_str(params, "name")
+        let .Some(name) = name_arg else {
+            return .Some(rpc_error(id_json, -32602, "tools/call requires params.name"))
+        }
+        let args: Option<std.json.Cursor> = match params {
+            .Some(p) => opt_field(p, "arguments")
+            .None => .None
+        }
+        let outcome = try call_tool(name.clone(), args, allow_github_writes, cwd.clone())
+        return .Some(match outcome {
+            .Ok(payload) => tool_ok(id_json, payload)
+            .Err(err) => tool_error(id_json, err.message.clone())
+        })
+    }
+
+    if !id_present {
+        return .None
+    }
+    .Some(rpc_error(id_json, -32601, "Method not found: ${method}"))
+}
+
+/// Run the `dad mcp` JSON-RPC 2.0 stdio server until stdin EOF. `stdout` stays pure JSON-RPC
+/// lines (one object per newline), and the process exits 0 on clean EOF.
+pub fn run_stdio(allow_github_writes: bool, cwd: str) -> u8 needs {
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient
+} {
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    loop {
+        let line = reader.next_line() catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+            std.io.TooLong { .. } => .None
+        }
+        let .Some(text) = line else { break }
+        let trimmed = text.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let response = handle_json_rpc_line(trimmed, allow_github_writes, cwd)
+        if response is .Some(payload) {
+            let payload_text = payload.clone()
+            let output = "${payload_text}\n"
+            let wrote = try std.sys.Stdio.write_out(output)
+            if wrote is .Err(_) {
+                break
+            }
+        }
+    }
+    0u8
+}

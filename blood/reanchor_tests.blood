@@ -99,7 +99,7 @@ priv fn mk_comment(
         line: line
         original_line: .None
         start_line: .None
-        side: .Some("RIGHT".clone())
+        side: .Some("RIGHT")
         in_reply_to_id: reply_to
         commit_id: .None
     }

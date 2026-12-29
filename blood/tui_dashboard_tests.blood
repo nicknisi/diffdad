@@ -1,0 +1,314 @@
+namespace dad.ui.dashboard
+
+// Headless coverage for the retained-frame dashboard: layout, tabs, selection, fuzzy search,
+// jump mode, and terminal outcomes.
+
+priv fn key_press(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn sample_sections() -> Vec<dad.DashboardSection> {
+    [
+        dad.DashboardSection { id: "needs-review", title: "Needs Review", query: "review-requested:@me" }
+        dad.DashboardSection { id: "assigned", title: "Assigned", query: "assignee:@me" }
+        dad.DashboardSection { id: "this-repo", title: "This Repo", query: "repo:acme/widgets" }
+    ]
+}
+
+priv fn sample_pr(owner: str, repo: str, number: u64, title: str, author: str) -> dad.OpenPrSummary {
+    dad.OpenPrSummary {
+        owner: owner.clone()
+        repo: repo.clone()
+        number
+        title: title.clone()
+        author: author.clone()
+        updated_at: "2025-01-02T03:04:05Z"
+        draft: false
+        additions: 12
+        deletions: 3
+        url: "https://github.com/${owner}/${repo}/pull/${number}"
+        review_decision: .None
+        ci_status: .None
+        unresolved_threads: .None
+    }
+}
+
+priv fn sample_state() -> DashboardState {
+    let prs: Map<str, Vec<dad.OpenPrSummary>> = Map.new()
+    let needs: Vec<dad.OpenPrSummary> = [
+        dad.OpenPrSummary {
+            owner: "acme"
+            repo: "widgets"
+            number: 412
+            title: "Tighten token verification"
+            author: "octocat"
+            updated_at: "2025-01-02T03:04:05Z"
+            draft: true
+            additions: 42
+            deletions: 7
+            url: "https://github.com/acme/widgets/pull/412"
+            review_decision: .Some("REVIEW_REQUIRED")
+            ci_status: .Some("failure")
+            unresolved_threads: .Some(2)
+        }
+        sample_pr("acme", "billing", 88, "Add invoice retry", "hubot")
+    ]
+    let assigned: Vec<dad.OpenPrSummary> = [sample_pr("acme", "authkit", 731, "Rotate refresh tokens", "mona")]
+    let repo_only: Vec<dad.OpenPrSummary> = [sample_pr("acme", "widgets", 900, "Bump dependencies", "dependabot")]
+    prs.put("needs-review", needs)
+    prs.put("assigned", assigned)
+    prs.put("this-repo", repo_only)
+
+    let local: Map<str, dad.LocalReviewState> = Map.new()
+    let triage: Map<str, str> = Map.new()
+    triage.put("fp-1", "dismissed")
+    triage.put("fp-2", "open")
+    local.put("acme/widgets#412", dad.LocalReviewState {
+        finding_triage: triage
+        reviewed_chapter_keys: ["ch-1", "ch-2"]
+        staged_drafts: []
+        dismissals: .None
+    })
+
+    make_dashboard_state(sample_sections(), prs, Map.new(), local, "dadcore", true, false)
+}
+
+test "dashboard renders the mascot, numbered tabs, PR rows, and a clean frame" {
+    let state = sample_state()
+    let app = tui.TestApp.new<DashboardMsg>(120, 32)
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+
+    assert app.contains("dad")
+    assert app.contains("PR Dashboard")
+    assert app.contains("1. Needs Review")
+    assert app.contains("2. Assigned")
+    assert app.contains("3. This Repo")
+    assert app.contains("acme/widgets#412")
+    assert app.contains("Tighten token verification")
+    assert app.contains("octocat")
+    assert app.contains("+42/-7")
+    assert app.contains("draft")
+    assert app.contains("ci:fail")
+    assert app.contains("review")
+    assert app.contains("2 threads")
+    assert app.contains("2 ch")
+    assert app.contains("1 triaged")
+    assert app.contains("Preview")
+    assert app.contains("2 PRs")
+
+    let layout_issues = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert layout_issues.len() == 0
+    let frame_issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert frame_issues.len() == 0
+}
+
+test "dashboard filters with fuzzy search and clears on escape" {
+    let state = sample_state()
+    let app = tui.TestApp.new<DashboardMsg>(120, 32)
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+    assert filtered_prs(state).len() == 2
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert handle_dashboard_event(mut state, key_press('/', 0)) is .None
+        assert state.search_mode
+        let _ = handle_dashboard_event(mut state, key_press('b', 0))
+        let _ = handle_dashboard_event(mut state, key_press('i', 0))
+        let _ = handle_dashboard_event(mut state, key_press('l', 0))
+        let _ = handle_dashboard_event(mut state, key_press('l', 0))
+        assert state.search_query == "bill"
+        assert filtered_prs(state).len() == 1
+        assert filtered_prs(state)[0].number == 88
+
+        let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+        assert app.contains("Search:")
+        assert app.contains("acme/billing#88")
+        assert !app.contains("acme/widgets#412")
+        assert app.contains("1 PR matched")
+
+        // Enter confirms the filter and returns to normal browsing.
+        assert handle_dashboard_event(mut state, key_press(terminal.KEY_ENTER, 0)) is .None
+        assert !state.search_mode
+        assert state.search_query == "bill"
+
+        // Esc clears the filter from normal mode.
+        assert handle_dashboard_event(mut state, key_press(terminal.KEY_ESCAPE, 0)) is .None
+        assert state.search_query == ""
+        assert filtered_prs(state).len() == 2
+    }
+}
+
+test "dashboard switches tabs with digits and Tab, and moves the selection" {
+    let state = sample_state()
+    let app = tui.TestApp.new<DashboardMsg>(120, 32)
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert handle_dashboard_event(mut state, key_press('2', 0)) is .None
+        assert state.active_tab == 1u64
+        assert state.selected == 0u64
+        let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+        assert app.contains("acme/authkit#731")
+        assert !app.contains("acme/widgets#412")
+
+        assert handle_dashboard_event(mut state, key_press(terminal.KEY_TAB, 0)) is .None
+        assert state.active_tab == 2u64
+        assert handle_dashboard_event(mut state, key_press(terminal.KEY_TAB, 0)) is .None
+        assert state.active_tab == 0u64
+        assert handle_dashboard_event(mut state, key_press(terminal.KEY_LEFT, 0)) is .None
+        assert state.active_tab == 2u64
+
+        // j / k move, G / g jump, and the selection never leaves the list.
+        assert handle_dashboard_event(mut state, key_press('g', 0)) is .None
+        assert state.selected == 0u64
+        assert handle_dashboard_event(mut state, key_press('j', 0)) is .None
+        assert state.selected == 0u64
+        assert handle_dashboard_event(mut state, key_press('G', 0)) is .None
+        assert state.selected == 0u64
+    }
+}
+
+test "dashboard selection moves and opens the highlighted pull request" {
+    let state = sample_state()
+    let app = tui.TestApp.new<DashboardMsg>(120, 32)
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert handle_dashboard_event(mut state, key_press('k', 0)) is .None
+        assert state.selected == 0u64
+        assert handle_dashboard_event(mut state, key_press('j', 0)) is .None
+        assert state.selected == 1u64
+        assert handle_dashboard_event(mut state, key_press('j', 0)) is .None
+        assert state.selected == 1u64
+        assert handle_dashboard_event(mut state, key_press('k', 0)) is .None
+        assert state.selected == 0u64
+        assert handle_dashboard_event(mut state, key_press('j', 0)) is .None
+        assert state.selected == 1u64
+
+        let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+        assert app.contains("acme/billing#88")
+
+        let opened = handle_dashboard_event(mut state, key_press(terminal.KEY_ENTER, 0))
+        match opened {
+            .Some(decision) => match decision {
+                .OpenPr(target) => assert target == "acme/billing#88"
+                _ => assert false
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "dashboard jump mode opens an arbitrary PR ref and cancels on escape" {
+    let state = sample_state()
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert handle_dashboard_event(mut state, key_press('a', 0)) is .None
+        assert state.jump_mode
+        let _ = handle_dashboard_event(mut state, key_press('a', 0))
+        let _ = handle_dashboard_event(mut state, key_press('c', 0))
+        let _ = handle_dashboard_event(mut state, key_press('m', 0))
+        let _ = handle_dashboard_event(mut state, key_press('e', 0))
+        assert state.jump_input == "acme"
+        assert handle_dashboard_event(mut state, key_press(terminal.KEY_ESCAPE, 0)) is .None
+        assert !state.jump_mode
+        assert state.jump_input == ""
+
+        let _ = handle_dashboard_event(mut state, key_press('a', 0))
+        let _ = handle_dashboard_event(mut state, key_press('a', 0))
+        let _ = handle_dashboard_event(mut state, key_press('c', 0))
+        let _ = handle_dashboard_event(mut state, key_press('m', 0))
+        let _ = handle_dashboard_event(mut state, key_press('e', 0))
+        let opened = handle_dashboard_event(mut state, key_press(terminal.KEY_ENTER, 0))
+        match opened {
+            .Some(decision) => match decision {
+                .OpenPr(target) => assert target == "acme"
+                _ => assert false
+            }
+            .None => assert false
+        }
+        assert !state.jump_mode
+    }
+}
+
+test "dashboard emits local, demo, config, refresh, and quit outcomes" {
+    let state = sample_state()
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert handle_dashboard_event(mut state, key_press('l', 0)) is .Some(.OpenLocal)
+        assert handle_dashboard_event(mut state, key_press('D', 0)) is .Some(.OpenDemo)
+        assert handle_dashboard_event(mut state, key_press('e', 0)) is .Some(.EditConfig)
+        assert handle_dashboard_event(mut state, key_press('r', 0)) is .Some(.Refresh)
+        assert handle_dashboard_event(mut state, key_press('t', 0)) is .None
+        assert state.accent_id == "paprika"
+        assert handle_dashboard_event(mut state, key_press('?', 0)) is .None
+        assert state.show_help
+        assert handle_dashboard_event(mut state, key_press(terminal.KEY_ESCAPE, 0)) is .None
+        assert !state.show_help
+        assert handle_dashboard_event(mut state, key_press('q', 0)) is .Some(.Quit)
+        assert handle_dashboard_event(mut state, key_press('c', terminal.MOD_CTRL)) is .Some(.Quit)
+    }
+}
+
+test "dashboard help overlay, errors banner, and empty sections stay well formed" {
+    let prs: Map<str, Vec<dad.OpenPrSummary>> = Map.new()
+    let errors: Map<str, str> = Map.new()
+    errors.put("needs-review", "rate limited")
+    let state = make_dashboard_state(sample_sections(), prs, errors, Map.new(), "sky", true, true)
+    let app = tui.TestApp.new<DashboardMsg>(100, 30)
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+
+    assert app.contains("0 PRs")
+    assert app.contains("GitHub fetch error: rate limited")
+    assert app.contains("No PRs here")
+
+    let layout_issues = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert layout_issues.len() == 0
+    let frame_issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert frame_issues.len() == 0
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert handle_dashboard_event(mut state, key_press('?', 0)) is .None
+    }
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+    assert app.contains("dad Dashboard Help")
+    assert app.contains("Fuzzy search PRs")
+    let help_layout = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert help_layout.len() == 0
+    let help_frame = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert help_frame.len() == 0
+}
+
+
+test "dashboard stays well formed on a narrow ASCII terminal with help open" {
+    let prs: Map<str, Vec<dad.OpenPrSummary>> = Map.new()
+    let rows: Vec<dad.OpenPrSummary> = [
+        sample_pr("acme", "widgets", 1, "A very long pull request title that should be truncated cleanly", "octocat")
+        sample_pr("acme", "widgets", 2, "Second change", "hubot")
+        sample_pr("acme", "widgets", 3, "Third change", "mona")
+    ]
+    prs.put("needs-review", rows)
+    let state = make_dashboard_state(sample_sections(), prs, Map.new(), Map.new(), "forest", false, true)
+    let app = tui.TestApp.new<DashboardMsg>(80, 24)
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+
+    assert app.contains("(o~o) dad")
+    assert app.contains("acme/widgets#1")
+    assert app.contains("+12/-3")
+    assert app.contains("j/k")
+
+    let layout_issues = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert layout_issues.len() == 0
+    let frame_issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert frame_issues.len() == 0
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        assert handle_dashboard_event(mut state, key_press('?', 0)) is .None
+    }
+    let _ = app.draw { mut v => draw_dashboard(state, mut v) }
+    assert app.contains("dad Dashboard Help")
+    assert app.contains("Launch the offline demo")
+    let help_layout = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert help_layout.len() == 0
+    let help_frame = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert help_frame.len() == 0
+}

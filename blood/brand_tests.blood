@@ -141,9 +141,9 @@ test "pixel sprites have consistent geometry and tokens" {
     let moods: Vec<str> = ["calm", "wink", "blocker", "reading", "syncing", "error"]
     for si in 0..sizes.len() {
         let size = sizes[si].clone()
-        let dims = dad.art.sprite_dimensions(size.clone())
+        let dims = dad.art.sprite_dimensions(size)
         for mi in 0..moods.len() {
-            let grid = dad.art.sprite_for(size.clone(), moods[mi].clone())
+            let grid = dad.art.sprite_for(size, moods[mi])
             assert grid.len() == dims.1 * 2
             for r in 0..grid.len() {
                 let row = grid[r].clone()

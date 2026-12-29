@@ -91,7 +91,7 @@ pub fn strip_json_comments(raw: str) -> str {
 
 fn slugify(s: str) -> str {
     let low = std.text.ascii_lower_str(s)
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(low.len())
     let bytes: [u8] = low
     let last_dash = false
     let i: u64 = 0
@@ -107,10 +107,11 @@ fn slugify(s: str) -> str {
         }
         i = i + 1
     }
-    while out.len() > 0 && out.ends_with("-") {
-        out = out[..out.len() - 1].clone()
+    let res = (try out.to_str()).ok() ?? ""
+    while res.len() > 0 && res.ends_with("-") {
+        res = res[..res.len() - 1].clone()
     }
-    out
+    res
 }
 
 fn section_id_from_title(idx: u64, title: str) -> str {
@@ -225,7 +226,7 @@ pub fn default_config_path() -> str needs { std.sys.Env } {
 }
 
 pub fn load_config() -> LoadedConfig needs { std.sys.Env, std.sys.Fs } {
-    let path = dad.proc.xdg_config_path()
+    let path = default_config_path()
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if !exists {
         return LoadedConfig { config: empty_config(), path: path.clone(), exists: false }
@@ -240,7 +241,7 @@ pub fn load_config() -> LoadedConfig needs { std.sys.Env, std.sys.Fs } {
 /// Ensures `~/.config/dad/config.json` exists (writing the starter file when missing) and
 /// returns the config path.
 pub fn ensure_starter_config() -> str needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
-    let path = dad.proc.xdg_config_path()
+    let path = default_config_path()
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
     if exists {
         return path

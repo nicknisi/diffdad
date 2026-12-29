@@ -256,7 +256,7 @@ fn trim_trailing_slashes(s: str) -> str {
     out.clone()
 }
 
-fn json_object_ok(text: str) -> bool {
+priv fn json_object_ok(text: str) -> bool {
     let trimmed = text.trim()
     if trimmed.len() == 0 || !trimmed.starts_with("{") {
         return false
@@ -282,7 +282,7 @@ fn json_root_str(text: str, key: str) -> Option<str> {
     cursor.opt_str(key) catch { std.json.Bad { .. } => .None }
 }
 
-fn fenced_json(text: str) -> Option<str> {
+priv fn fenced_json(text: str) -> Option<str> {
     let open_opt = (try text.find("```")).ok()
     let .Some(open_rel) = open_opt else { return .None }
     let after_open = open_rel + 3
@@ -305,7 +305,7 @@ fn fenced_json(text: str) -> Option<str> {
     .Some(inner.clone())
 }
 
-fn first_balanced_object(text: str) -> Option<str> {
+priv fn first_balanced_object(text: str) -> Option<str> {
     let bytes: [u8] = text
     let start: Option<u64> = .None
     let depth: u64 = 0
@@ -344,7 +344,7 @@ fn first_balanced_object(text: str) -> Option<str> {
 
 /// Pulls a JSON object out of a model reply: a fenced ```json block first, then the
 /// whole trimmed reply, then the first balanced `{...}` span.
-pub fn extract_json_object(raw: str) -> Option<str> {
+priv fn extract_json_object(raw: str) -> Option<str> {
     let trimmed = raw.trim()
     if trimmed.len() == 0 {
         return .None

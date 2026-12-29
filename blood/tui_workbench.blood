@@ -1,0 +1,1963 @@
+namespace dad.ui.workbench
+
+// Retained-frame review workbench: three tabs (findings / overview / recap) drawn with pkg/tui
+// and highlighted with pkg/syntax.
+//
+// Interaction is pure: `handle_workbench_event` only mutates `WorkbenchState` and records
+// pending side effects (clipboard, browser, local-state save) that `run_workbench_tui`
+// performs between frames, outside of the draw path.
+
+const SHORT_SHA_LEN: u64 = 7
+const PAGE_STEP: u64 = 12
+const MAX_CONTEXT_LINES: u64 = 60
+
+@derive(Copy, Eq)
+pub enum WorkbenchMsg {
+    SelectTab(u64)
+    SelectFinding(u64)
+    ToggleFinding(u64)
+    SelectChapter(u64)
+    ToggleChapter(u64)
+    SelectFile(u64)
+    Noop
+}
+
+@derive(Copy, Eq)
+priv enum RowKind {
+    Title
+    Section
+    Body
+    Quiet
+    Ok
+    Blank
+    FileHeader
+    HunkHeader
+    Add
+    Remove
+    Context
+}
+
+priv struct DiffRow {
+    kind: RowKind
+    selected: bool
+    old_num: Option<u64>
+    new_num: Option<u64>
+    text: str
+    spans: Vec<syntax.Span>
+}
+
+pub struct WorkbenchState {
+    pub snapshot: dad.PrSnapshot
+    pub review: dad.ReviewResult
+    pub story: dad.StoryDocument
+    pub recap: dad.RecapDocument
+    pub traces: Vec<dad.TraceSessionSummary>
+    pub threads: Vec<dad.InlineThread>
+    pub round: dad.ReviewRound
+    pub local_state: dad.LocalReviewState
+    pub active_tab: str
+    pub finding_filter: str
+    pub selected_finding: u64
+    pub selected_chapter: u64
+    pub selected_file: u64
+    pub all_files_mode: bool
+    pub diff_scroll: u64
+    pub detail_scroll: u64
+    pub checked_fps: Set<str>
+    pub show_help: bool
+    pub accent_id: str
+    pub color: bool
+    pub ascii: bool
+    pub is_demo: bool
+    pub sim_idx: u64
+    pub status_msg: str
+    pub quit_requested: bool
+    priv list_scroll: u64
+    priv list_view: u64
+    priv list_total: u64
+    priv detail_view: u64
+    priv detail_len: u64
+    priv pr_key: str
+    priv dirty: bool
+    priv pending_copy: bool
+    priv pending_open: bool
+    priv pending_prompt: str
+    priv pending_count: u64
+}
+
+// --- Small sanitizers and lookups -------------------------------------------
+
+priv fn one_line(s: str) -> str {
+    dad.sanitize.sanitize_one_line(s)
+}
+
+/// Sanitize diff content while preserving interior spacing (tabs become spaces).
+priv fn safe_term(s: str) -> str {
+    if terminal.has_term_hazard(s) {
+        terminal.sanitize(s)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn sha_short(sha: str) -> str {
+    let n = std.num.min(SHORT_SHA_LEN, sha.len())
+    sha[..n].clone()
+}
+
+priv fn fp_short(fp: str) -> str {
+    let n = std.num.min(6, fp.len())
+    fp[..n].clone()
+}
+
+priv fn triage_of(triage: Map<str, str>, fp: str) -> str {
+    match triage.lookup(fp.clone()) {
+        .Some(v) => v.clone()
+        .None => "open"
+    }
+}
+
+priv fn reviewed_has(keys: Vec<str>, key: str) -> bool {
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn reviewed_toggle(keys: Vec<str>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let had = false
+    let i: u64 = 0
+    while i < keys.len() {
+        if keys[i] == key {
+            had = true
+        } else {
+            out.push(keys[i].clone())
+        }
+        i += 1
+    }
+    if !had {
+        out.push(key.clone())
+    }
+    out
+}
+
+priv fn tab_id(idx: u64) -> str {
+    if idx == 0 {
+        return "findings"
+    }
+    if idx == 1 {
+        return "overview"
+    }
+    "recap"
+}
+
+priv fn lang_for(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".ts") || lower.ends_with(".mts") || lower.ends_with(".cts") {
+        return "ts"
+    }
+    if lower.ends_with(".tsx") {
+        return "tsx"
+    }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        return "js"
+    }
+    if lower.ends_with(".jsx") {
+        return "jsx"
+    }
+    if lower.ends_with(".blood") {
+        return "blood"
+    }
+    if lower.ends_with(".rs") {
+        return "rust"
+    }
+    if lower.ends_with(".py") || lower.ends_with(".pyi") {
+        return "python"
+    }
+    if lower.ends_with(".sh") || lower.ends_with(".bash") || lower.ends_with(".zsh") {
+        return "sh"
+    }
+    if lower.ends_with(".json") || lower.ends_with(".jsonc") {
+        return "json"
+    }
+    if lower.ends_with(".sql") {
+        return "sql"
+    }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") || lower.ends_with(".toml") {
+        return "yaml"
+    }
+    if lower.ends_with(".diff") || lower.ends_with(".patch") {
+        return "diff"
+    }
+    if lower.ends_with(".md") || lower.ends_with(".mdx") {
+        return "plain"
+    }
+    "generic"
+}
+
+/// Index of the snapshot file whose normalized path matches `norm`.
+priv fn file_index_for(s: WorkbenchState, norm: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.snapshot.files.len() {
+        if dad.hash.normalize_path(s.snapshot.files[i].file) == norm {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+// --- Selection model --------------------------------------------------------
+
+priv fn finding_less(s: WorkbenchState, a: u64, b: u64) -> bool {
+    let fa = s.review.findings[a]
+    let fb = s.review.findings[b]
+    let ra = dad.priority_rank(fa.priority)
+    let rb = dad.priority_rank(fb.priority)
+    if ra != rb {
+        return ra < rb
+    }
+    let pa = dad.hash.normalize_path(fa.path)
+    let pb = dad.hash.normalize_path(fb.path)
+    let cmp = std.text.cmp(pa, pb)
+    if cmp is .Equal {
+        let la = fa.line ?? 0
+        let lb = fb.line ?? 0
+        return la < lb
+    }
+    cmp is .Less
+}
+
+/// Review finding indices in priority, path, line order (stable for equal keys).
+pub fn filtered_findings(s: WorkbenchState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.review.findings.len() {
+        let f = s.review.findings[i]
+        let status = triage_of(s.local_state.finding_triage, f.fingerprint)
+        let keep = if s.finding_filter == "open" {
+            status == "open"
+        } else if s.finding_filter == "handled" {
+            status != "open"
+        } else {
+            true
+        }
+        if keep {
+            out.push(i)
+        }
+        i += 1
+    }
+    let p = 1
+    while p < out.len() {
+        let j = p
+        while j > 0 && finding_less(s, out[j], out[j - 1]) {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+        p += 1
+    }
+    out
+}
+
+priv fn chapter_less(s: WorkbenchState, a: u64, b: u64) -> bool {
+    let ca = s.story.chapters[a]
+    let cb = s.story.chapters[b]
+    let ra = dad.risk_rank(ca.risk)
+    let rb = dad.risk_rank(cb.risk)
+    if ra != rb {
+        return ra < rb
+    }
+    std.text.cmp(ca.title, cb.title) is .Less
+}
+
+/// Chapter indices ordered by risk, then title.
+pub fn ordered_chapters(s: WorkbenchState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.story.chapters.len() {
+        out.push(i)
+        i += 1
+    }
+    let p = 1
+    while p < out.len() {
+        let j = p
+        while j > 0 && chapter_less(s, out[j], out[j - 1]) {
+            out.swap(j, j - 1)
+            j -= 1
+        }
+        p += 1
+    }
+    out
+}
+
+priv fn collapse_for(s: WorkbenchState, ch: dad.StoryChapter) -> dad.reanchor.ChapterCollapseState {
+    dad.reanchor.chapter_collapse_state(ch, s.review.findings, s.local_state.finding_triage)
+}
+
+pub fn open_blocker_count(s: WorkbenchState) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.review.findings.len() {
+        let f = s.review.findings[i]
+        let status = triage_of(s.local_state.finding_triage, f.fingerprint)
+        if status == "open" && (f.priority == "P0" || f.priority == "P1") {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn checked_count(s: WorkbenchState) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.review.findings.len() {
+        if s.checked_fps.contains(s.review.findings[i].fingerprint) {
+            n += 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn selected_finding_index(s: WorkbenchState) -> Option<u64> {
+    let ids = filtered_findings(s)
+    if ids.len() == 0 || s.selected_finding >= ids.len() {
+        return .None
+    }
+    .Some(ids[s.selected_finding])
+}
+
+priv fn selected_fp(s: WorkbenchState) -> str {
+    let picked = selected_finding_index(s)
+    let .Some(idx) = picked else { return "" }
+    s.review.findings[idx].fingerprint.clone()
+}
+
+priv fn clamp_selection(mut s: WorkbenchState) {
+    if s.active_tab == "findings" {
+        let n = filtered_findings(s).len()
+        if n == 0 {
+            s.selected_finding = 0
+        } else if s.selected_finding >= n {
+            s.selected_finding = n - 1
+        }
+        return
+    }
+    if s.active_tab == "overview" {
+        if s.all_files_mode {
+            let n = s.snapshot.files.len()
+            if n == 0 {
+                s.selected_file = 0
+            } else if s.selected_file >= n {
+                s.selected_file = n - 1
+            }
+        } else {
+            let n = ordered_chapters(s).len()
+            if n == 0 {
+                s.selected_chapter = 0
+            } else if s.selected_chapter >= n {
+                s.selected_chapter = n - 1
+            }
+        }
+    }
+}
+
+priv fn ensure_list_visible(mut s: WorkbenchState, sel: u64) {
+    let view = if s.list_view > 0 { s.list_view } else { 1 }
+    if sel < s.list_scroll {
+        s.list_scroll = sel
+    } else if sel >= s.list_scroll + view {
+        s.list_scroll = sel - view + 1
+    }
+    let max = if s.list_total > view { s.list_total - view } else { 0 }
+    if s.list_scroll > max {
+        s.list_scroll = max
+    }
+}
+
+priv fn active_scroll(s: WorkbenchState) -> u64 {
+    if s.active_tab == "overview" {
+        s.diff_scroll
+    } else {
+        s.detail_scroll
+    }
+}
+
+priv fn set_active_scroll(mut s: WorkbenchState, v: u64) {
+    if s.active_tab == "overview" {
+        s.diff_scroll = v
+    } else {
+        s.detail_scroll = v
+    }
+}
+
+priv fn max_scroll(s: WorkbenchState) -> u64 {
+    let view = if s.detail_view > 0 { s.detail_view } else { 1 }
+    if s.detail_len > view {
+        s.detail_len - view
+    } else {
+        0
+    }
+}
+
+priv fn clamp_scroll(mut s: WorkbenchState) {
+    let max = max_scroll(s)
+    if active_scroll(s) > max {
+        set_active_scroll(mut s, max)
+    }
+}
+
+priv fn scroll_by(mut s: WorkbenchState, delta: i64) {
+    let current = active_scroll(s)
+    if delta < 0 {
+        let back = (-delta).to_u64()
+        if back >= current {
+            set_active_scroll(mut s, 0)
+        } else {
+            set_active_scroll(mut s, current - back)
+        }
+    } else {
+        set_active_scroll(mut s, current + delta.to_u64())
+    }
+    clamp_scroll(mut s)
+}
+
+// --- Construction -----------------------------------------------------------
+
+pub fn make_workbench_state(
+    snapshot: dad.PrSnapshot,
+    review: dad.ReviewResult,
+    story: dad.StoryDocument,
+    recap: dad.RecapDocument,
+    traces: Vec<dad.TraceSessionSummary>,
+    local_state: dad.LocalReviewState,
+    start_tab: str,
+    accent_id: str,
+    color: bool,
+    ascii: bool,
+    is_demo: bool,
+) -> WorkbenchState {
+    let checked: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < review.findings.len() {
+        let f = review.findings[i]
+        let status = triage_of(local_state.finding_triage, f.fingerprint)
+        if status == "open" && f.finding_type == "logic" {
+            checked.insert(f.fingerprint.clone())
+        }
+        i += 1
+    }
+    let tab = tab_id(if start_tab == "overview" {
+        1
+    } else if start_tab == "recap" {
+        2
+    } else {
+        0
+    })
+    let threads: Vec<dad.InlineThread> = []
+    let round = dad.ReviewRound {
+        state: if snapshot.pr.draft { "draft" } else { "awaiting-review" }
+        unresolved_threads: 0
+        carried_over_threads: 0
+        last_review_submitted_at: .None
+    }
+    WorkbenchState {
+        snapshot: snapshot.clone()
+        review: review.clone()
+        story: story.clone()
+        recap: recap.clone()
+        traces: traces.clone()
+        threads
+        round
+        local_state: local_state.clone()
+        active_tab: tab
+        finding_filter: "all"
+        selected_finding: 0
+        selected_chapter: 0
+        selected_file: 0
+        all_files_mode: false
+        diff_scroll: 0
+        detail_scroll: 0
+        checked_fps: checked
+        show_help: false
+        accent_id: accent_id.clone()
+        color
+        ascii
+        is_demo
+        sim_idx: 0
+        status_msg: ""
+        quit_requested: false
+        list_scroll: 0
+        list_view: 12
+        list_total: 0
+        detail_view: 12
+        detail_len: 0
+        pr_key: ""
+        dirty: false
+        pending_copy: false
+        pending_open: false
+        pending_prompt: ""
+        pending_count: 0
+    }
+}
+
+// --- Row builders -----------------------------------------------------------
+
+priv fn mk_row(kind: RowKind, text: str, selected: bool) -> DiffRow {
+    DiffRow {
+        kind
+        selected
+        old_num: .None
+        new_num: .None
+        text: text.clone()
+        spans: []
+    }
+}
+
+/// Sanitized word wrap into display rows of at most `width` visible columns.
+priv fn wrap_rows(raw: str, width: u64, kind: RowKind, mut rows: Vec<DiffRow>) {
+    let clean = one_line(raw)
+    if clean.len() == 0 {
+        rows.push(mk_row(kind, "", false))
+        return
+    }
+    let limit = if width < 12 { 12 } else { width }
+    let line = ""
+    for word in clean.split(" ") {
+        if word.len() == 0 {
+            continue
+        }
+        let w = dad.sanitize.visible_width(word)
+        if line.len() == 0 {
+            if w > limit {
+                line = dad.sanitize.truncate_plain(word, limit)
+            } else {
+                line = word.clone()
+            }
+        } else if dad.sanitize.visible_width(line) + 1 + w <= limit {
+            line.push(" ")
+            line.push(word)
+        } else {
+            rows.push(mk_row(kind, line, false))
+            if w > limit {
+                line = dad.sanitize.truncate_plain(word, limit)
+            } else {
+                line = word.clone()
+            }
+        }
+    }
+    if line.len() > 0 {
+        rows.push(mk_row(kind, line, false))
+    }
+}
+
+priv fn push_code_rows(mut rows: Vec<DiffRow>, hunk: dad.DiffHunk, lang: str) {
+    let lexer = syntax.start(lang)
+    let n = std.num.min(hunk.lines.len(), MAX_CONTEXT_LINES)
+    let i: u64 = 0
+    while i < n {
+        let line = hunk.lines[i]
+        let clean = safe_term(line.content)
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, clean, mut spans)
+        let kind = if line.kind == "add" {
+            RowKind.Add
+        } else if line.kind == "remove" {
+            RowKind.Remove
+        } else {
+            RowKind.Context
+        }
+        rows.push(DiffRow {
+            kind
+            selected: false
+            old_num: line.line_number.old
+            new_num: line.line_number.new
+            text: clean
+            spans
+        })
+        i += 1
+    }
+}
+
+priv fn push_hunk_rows(mut rows: Vec<DiffRow>, path: str, hunk: dad.DiffHunk) {
+    rows.push(mk_row(.HunkHeader, safe_term(hunk.header), false))
+    push_code_rows(mut rows, hunk, lang_for(path))
+}
+
+priv fn findings_list_rows(s: WorkbenchState) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let ids = filtered_findings(s)
+    if ids.len() == 0 {
+        return rows
+    }
+    let i: u64 = 0
+    while i < ids.len() {
+        let f = s.review.findings[ids[i]]
+        let status = triage_of(s.local_state.finding_triage, f.fingerprint)
+        let st = if status == "open" {
+            "o"
+        } else if status == "addressed" {
+            "+"
+        } else {
+            "x"
+        }
+        let box_mark = if s.checked_fps.contains(f.fingerprint) {
+            "[x]"
+        } else {
+            "[ ]"
+        }
+        let loc = match f.line {
+            .Some(l) => "${one_line(f.path)}:${l}"
+            .None => "${one_line(f.path)} [unanchored]"
+        }
+        let text = "${box_mark} [${f.priority}][${st}] ${one_line(f.title)}"
+        let row = mk_row(.Body, text, i == s.selected_finding)
+        rows.push(row)
+        rows.push(mk_row(.Quiet, "     ${loc} · ${f.lens} · #${fp_short(f.fingerprint)}", false))
+        i += 1
+    }
+    rows
+}
+
+priv fn chapters_list_rows(s: WorkbenchState) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let ids = ordered_chapters(s)
+    let i: u64 = 0
+    while i < ids.len() {
+        let ch = s.story.chapters[ids[i]]
+        let reviewed = reviewed_has(s.local_state.reviewed_chapter_keys, ch.key)
+        let mark = if reviewed { "[x]" } else { "[ ]" }
+        let risk = std.text.ascii_upper_str(ch.risk)
+        let collapse = collapse_for(s, ch)
+        let suffix = if collapse.escalated {
+            " [escalated: ${collapse.blocker_count} open]"
+        } else if collapse.collapsed {
+            " [collapsed: mechanical]"
+        } else {
+            ""
+        }
+        let text = "${mark} [${risk}] ${one_line(ch.title)}${suffix}"
+        rows.push(mk_row(.Body, text, i == s.selected_chapter))
+        i += 1
+    }
+    rows
+}
+
+priv fn files_list_rows(s: WorkbenchState) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let i: u64 = 0
+    while i < s.snapshot.files.len() {
+        let f = s.snapshot.files[i]
+        let text = "[${i}] ${one_line(f.file)} (${f.hunks.len()} hunks)"
+        rows.push(mk_row(.Body, text, i == s.selected_file))
+        i += 1
+    }
+    rows
+}
+
+priv fn finding_detail_rows(s: WorkbenchState, width: u64) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let picked = selected_finding_index(s)
+    let .Some(idx) = picked else {
+        rows.push(mk_row(.Quiet, "No finding selected. Press j/k to move, f to change the filter.", false))
+        return rows
+    }
+    let f = s.review.findings[idx]
+    let status = triage_of(s.local_state.finding_triage, f.fingerprint)
+    let checked = s.checked_fps.contains(f.fingerprint)
+    rows.push(mk_row(.Section, "${f.priority} · ${one_line(f.title)}", false))
+    let ck = if checked { "checked" } else { "unchecked" }
+    rows.push(mk_row(.Quiet, "LOCAL: ${std.text.ascii_upper_str(status)} · ${ck} · lens:${f.lens} · #${fp_short(f.fingerprint)}", false))
+    let loc = match f.line {
+        .Some(l) => "${one_line(f.path)}:${l}"
+        .None => "${one_line(f.path)} [unanchored]"
+    }
+    rows.push(mk_row(.Quiet, loc, false))
+    if f.was is .Some(was) {
+        rows.push(mk_row(.Quiet, "Downgraded from ${was} during verification.", false))
+    }
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "Why", false))
+    wrap_rows(f.why, width, .Body, mut rows)
+    if f.fix is .Some(fix_text) {
+        rows.push(mk_row(.Blank, " ", false))
+        rows.push(mk_row(.Title, "Suggested Fix", false))
+        wrap_rows(fix_text, width, .Ok, mut rows)
+    }
+    if f.check is .Some(check_text) {
+        rows.push(mk_row(.Blank, " ", false))
+        rows.push(mk_row(.Title, "Verification", false))
+        wrap_rows(check_text, width, .Quiet, mut rows)
+    }
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "Diff Context", false))
+    push_finding_context(mut rows, s, f)
+    rows
+}
+
+priv fn push_finding_context(mut rows: Vec<DiffRow>, s: WorkbenchState, f: dad.VerifiedFinding) {
+    let norm = dad.hash.normalize_path(f.path)
+    let found = file_index_for(s, norm)
+    let .Some(fi) = found else {
+        rows.push(mk_row(.Quiet, "No diff context: ${one_line(f.path)} is not in this change.", false))
+        return
+    }
+    let file = s.snapshot.files[fi]
+    let target = f.line ?? 0
+    let i: u64 = 0
+    let rendered = false
+    while i < file.hunks.len() && !rendered {
+        let hunk = file.hunks[i]
+        let end = hunk.new_start + (if hunk.new_count > 0 { hunk.new_count - 1 } else { 0 })
+        if f.line is .None || (target >= hunk.new_start && target <= end) {
+            rows.push(mk_row(.FileHeader, one_line(file.file), false))
+            push_hunk_rows(mut rows, file.file, hunk)
+            rendered = true
+        }
+        i += 1
+    }
+    if !rendered {
+        push_hunk_rows(mut rows, file.file, file.hunks[0])
+    }
+}
+
+priv fn chapter_detail_rows(s: WorkbenchState, width: u64) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    if s.all_files_mode {
+        return all_files_rows(s, width)
+    }
+    let ids = ordered_chapters(s)
+    if ids.len() == 0 {
+        rows.push(mk_row(.Quiet, "No chapters narrated for this change.", false))
+        return rows
+    }
+    let ch = s.story.chapters[ids[s.selected_chapter]]
+    let collapse = collapse_for(s, ch)
+    rows.push(mk_row(.Section, one_line(ch.title), false))
+    wrap_rows(ch.brief, width, .Body, mut rows)
+    if collapse.collapsed {
+        rows.push(mk_row(.Blank, " ", false))
+        rows.push(mk_row(.Quiet, "Collapsed mechanical chapter · ${collapse.blocker_count} open blockers.", false))
+        return rows
+    }
+    if collapse.escalated {
+        rows.push(mk_row(.Quiet, "Escalated: ${collapse.blocker_count} open P0/P1 finding anchored here.", false))
+    }
+    rows.push(mk_row(.Blank, " ", false))
+    let i: u64 = 0
+    while i < ch.hunks.len() {
+        let ref = ch.hunks[i]
+        let norm = dad.hash.normalize_path(ref.file)
+        let found = file_index_for(s, norm)
+        if found is .Some(fi) {
+            if ref.hunk_index < s.snapshot.files[fi].hunks.len() {
+                rows.push(mk_row(.FileHeader, one_line(ref.file), false))
+                push_hunk_rows(mut rows, ref.file, s.snapshot.files[fi].hunks[ref.hunk_index])
+            }
+        }
+        i += 1
+    }
+    push_thread_rows(mut rows, s, ch, width)
+    rows
+}
+
+priv fn all_files_rows(s: WorkbenchState, width: u64) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    if s.snapshot.files.len() == 0 {
+        rows.push(mk_row(.Quiet, "No files in this diff.", false))
+        return rows
+    }
+    let file = s.snapshot.files[s.selected_file]
+    rows.push(mk_row(.Section, one_line(file.file), false))
+    let i: u64 = 0
+    while i < file.hunks.len() {
+        push_hunk_rows(mut rows, file.file, file.hunks[i])
+        i += 1
+    }
+    rows
+}
+
+priv fn push_thread_rows(mut rows: Vec<DiffRow>, s: WorkbenchState, ch: dad.StoryChapter, width: u64) {
+    let i: u64 = 0
+    let shown = false
+    while i < s.threads.len() {
+        let t = s.threads[i]
+        let norm = dad.hash.normalize_path(t.path)
+        let matches = false
+        let j: u64 = 0
+        while j < ch.hunks.len() {
+            if dad.hash.normalize_path(ch.hunks[j].file) == norm {
+                matches = true
+            }
+            j += 1
+        }
+        if matches {
+            if !shown {
+                rows.push(mk_row(.Blank, " ", false))
+                rows.push(mk_row(.Title, "Inline Threads", false))
+            }
+            shown = true
+            let state = if t.is_resolved { "resolved" } else { "unresolved" }
+            let line = match t.line {
+                .Some(l) => "${l}"
+                .None => "?"
+            }
+            rows.push(mk_row(.Section, "Thread #${t.root_id} (${state}) ${one_line(t.path)}:${line}", false))
+            let k: u64 = 0
+            while k < t.comments.len() {
+                let c = t.comments[k]
+                wrap_rows("@${c.author}: ${c.body}", width, .Body, mut rows)
+                k += 1
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn recap_rows(s: WorkbenchState, width: u64) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    let rc = s.recap
+    rows.push(mk_row(.Title, "Goal", false))
+    wrap_rows(rc.goal, width, .Body, mut rows)
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "State of Play", false))
+    let i: u64 = 0
+    while i < rc.state_of_play.done.len() {
+        wrap_rows("[done] ${rc.state_of_play.done[i]}", width, .Ok, mut rows)
+        i += 1
+    }
+    let j: u64 = 0
+    while j < rc.state_of_play.wip.len() {
+        wrap_rows("[wip]  ${rc.state_of_play.wip[j]}", width, .Body, mut rows)
+        j += 1
+    }
+    let k: u64 = 0
+    while k < rc.state_of_play.not_started.len() {
+        wrap_rows("[todo] ${rc.state_of_play.not_started[k]}", width, .Quiet, mut rows)
+        k += 1
+    }
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "Decisions", false))
+    let d: u64 = 0
+    while d < rc.decisions.len() {
+        let dec = rc.decisions[d]
+        wrap_rows("- ${dec.decision} [${dec.source.source_type}:${dec.source.ref_str}]", width, .Body, mut rows)
+        wrap_rows("  Reason: ${dec.reason}", width, .Quiet, mut rows)
+        if dec.alternatives_ruled_out is .Some(alts) {
+            let x: u64 = 0
+            while x < alts.len() {
+                wrap_rows("  Ruled out: ${alts[x]}", width, .Quiet, mut rows)
+                x += 1
+            }
+        }
+        d += 1
+    }
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "Blockers", false))
+    let b: u64 = 0
+    while b < rc.blockers.len() {
+        let blk = rc.blockers[b]
+        wrap_rows("! [${blk.blocker_type}] ${blk.issue}", width, .Body, mut rows)
+        wrap_rows("  Evidence: ${blk.evidence}", width, .Quiet, mut rows)
+        b += 1
+    }
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "Mental Model", false))
+    wrap_rows("Sketch: ${rc.mental_model.sketch}", width, .Body, mut rows)
+    wrap_rows("Core files: ${std.text.join(rc.mental_model.core_files, ", ")}", width, .Quiet, mut rows)
+    wrap_rows("Touchpoints: ${std.text.join(rc.mental_model.touchpoints, ", ")}", width, .Quiet, mut rows)
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "How to Help", false))
+    let h: u64 = 0
+    while h < rc.how_to_help.len() {
+        let help = rc.how_to_help[h]
+        wrap_rows("> ${help.suggestion}", width, .Body, mut rows)
+        wrap_rows("  Why: ${help.why}", width, .Quiet, mut rows)
+        h += 1
+    }
+    rows.push(mk_row(.Blank, " ", false))
+    rows.push(mk_row(.Title, "Local Session Traces", false))
+    if s.traces.len() == 0 {
+        rows.push(mk_row(.Quiet, "No verified local agent sessions for this branch.", false))
+    }
+    let t: u64 = 0
+    while t < s.traces.len() {
+        let sess = s.traces[t]
+        let verified: u64 = 0
+        let withheld: u64 = 0
+        let p: u64 = 0
+        while p < sess.prompts.len() {
+            if sess.prompts[p].verified {
+                verified += 1
+            } else {
+                withheld += 1
+            }
+            p += 1
+        }
+        wrap_rows("- ${sess.agent} ${sess.session_id} (${verified} verified, ${withheld} withheld)", width, .Section, mut rows)
+        let q: u64 = 0
+        while q < sess.prompts.len() {
+            let prompt = sess.prompts[q]
+            if prompt.verified {
+                wrap_rows("\"${prompt.text}\"", width, .Quiet, mut rows)
+            }
+            q += 1
+        }
+        t += 1
+    }
+    rows
+}
+
+// --- Rendering --------------------------------------------------------------
+
+priv fn tone_color(tone: syntax.Tone, th: tui.Theme) -> tui.Color {
+    match tone {
+        .Keyword => tui.Color.rgb(198, 120, 221)
+        .StringLit => tui.Color.rgb(152, 195, 121)
+        .Comment => th.quiet.foreground
+        .Number => tui.Color.rgb(209, 154, 102)
+        .Type => tui.Color.rgb(86, 182, 194)
+        .Function => tui.Color.rgb(97, 175, 239)
+        .Property => tui.Color.rgb(224, 108, 117)
+        .Parameter => tui.Color.rgb(229, 192, 123)
+        .Constant => tui.Color.rgb(209, 154, 102)
+        .Operator => tui.Color.rgb(86, 182, 194)
+        .Punctuation => th.quiet.foreground
+        .Addition => th.ok.foreground
+        .Deletion => th.danger.foreground
+        .Info => th.accent.foreground
+        .Plain | .Space | .Variable => th.text.foreground
+    }
+}
+
+priv fn fmt_num(n: Option<u64>) -> str {
+    match n {
+        .None => "    "
+        .Some(v) => {
+            let t = "${v}"
+            if t.len() >= 4 {
+                return t
+            }
+            let out = ""
+            for _ in 0..(4 - t.len()) {
+                out.push(" ")
+            }
+            out.push(t)
+            out
+        }
+    }
+}
+
+priv fn accent_color(s: WorkbenchState, th: tui.Theme) -> tui.Color {
+    if !s.color {
+        return th.accent.foreground
+    }
+    let palette = dad.brand.get_accent_palette(s.accent_id)
+    tui.Color.rgb(palette.primary.r, palette.primary.g, palette.primary.b)
+}
+
+priv fn code_row(mut v: tui.View<WorkbenchMsg>, th: tui.Theme, row: DiffRow) {
+    let bg = match row.kind {
+        .Add => tui.Color.rgb(22, 46, 30)
+        .Remove => tui.Color.rgb(54, 24, 28)
+        _ => if row.selected { th.selected } else { tui.Color.default() }
+    }
+    let gutter_fg = match row.kind {
+        .Add => th.ok.foreground
+        .Remove => th.danger.foreground
+        _ => th.quiet.foreground
+    }
+    let marker = match row.kind {
+        .Add => "+"
+        .Remove => "-"
+        _ => " "
+    }
+    let nums = "${fmt_num(row.old_num)} ${fmt_num(row.new_num)} "
+    v.rich(.{ background: bg, width: .Fill }) { mut v =>
+        v.span(nums, .{ foreground: th.faint.foreground, background: bg })
+        v.span("${marker} ", .{ foreground: gutter_fg, background: bg, bold: true })
+        if row.spans.len() == 0 {
+            v.span(row.text, .{ foreground: th.text.foreground, background: bg })
+        } else {
+            for sp in row.spans {
+                if sp.end > sp.start && sp.end <= row.text.len() {
+                    let piece = row.text[sp.start..sp.end]
+                    let fg = tone_color(sp.tone, th)
+                    let is_keyword = sp.tone is .Keyword
+                    let is_comment = sp.tone is .Comment
+                    v.span(piece, .{
+                        foreground: fg
+                        background: bg
+                        bold: is_keyword
+                        italic: is_comment
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn render_row(mut v: tui.View<WorkbenchMsg>, th: tui.Theme, accent: tui.Color, row: DiffRow) {
+    let bg = if row.selected { th.selected } else { tui.Color.default() }
+    match row.kind {
+        .Title => v.rich(.{ background: bg, width: .Fill }) { mut v =>
+            v.span(row.text, .{ foreground: th.title.foreground, background: bg, bold: true })
+        }
+        .Section => v.rich(.{ background: bg, width: .Fill }) { mut v =>
+            v.span(row.text, .{ foreground: accent, background: bg, bold: true })
+        }
+        .Body => v.rich(.{ background: bg, width: .Fill }) { mut v =>
+            v.span(row.text, .{ foreground: th.text.foreground, background: bg })
+        }
+        .Quiet => v.rich(.{ background: bg, width: .Fill }) { mut v =>
+            v.span(row.text, .{ foreground: th.quiet.foreground, background: bg, dim: true })
+        }
+        .Ok => v.rich(.{ background: bg, width: .Fill }) { mut v =>
+            v.span(row.text, .{ foreground: th.ok.foreground, background: bg })
+        }
+        .Blank => v.rich(.{ background: bg, width: .Fill }) { mut v =>
+            v.span(" ", .{ background: bg })
+        }
+        .FileHeader => v.rich(.{ background: th.raised, width: .Fill }) { mut v =>
+            v.span(" FILE ", .{ foreground: accent, background: th.raised, bold: true })
+            v.span(row.text, .{ foreground: th.title.foreground, background: th.raised, bold: true })
+        }
+        .HunkHeader => v.rich(.{ background: bg, width: .Fill }) { mut v =>
+            v.span(row.text, .{ foreground: th.accent.foreground, background: bg, dim: true })
+        }
+        .Add | .Remove | .Context => code_row(mut v, th, row)
+    }
+}
+
+priv fn draw_pane(
+    mut s: WorkbenchState,
+    mut v: tui.View<WorkbenchMsg>,
+    th: tui.Theme,
+    key: str,
+    title: str,
+    rows: Vec<DiffRow>,
+    width: tui.Sizing,
+    use_diff_scroll: bool,
+) {
+    let total = rows.len()
+    let scroll = if use_diff_scroll { s.diff_scroll } else { s.detail_scroll }
+    let view = if s.detail_view > 0 { s.detail_view } else { 1 }
+    let end = std.num.min(scroll + view, total)
+    let accent = accent_color(s, th)
+    v.col_keyed(key, .{
+        width
+        height: .Fill
+        border: .Rounded
+        border_color: th.border
+        padding: .x(1)
+        clip: true
+    }) { mut v =>
+        v.row(.{ width: .Fill, justify: .SpaceBetween }) { mut v =>
+            v.rich(.{ width: .Fill }) { mut v =>
+                v.span(title, .{ foreground: accent, bold: true })
+            }
+            v.text("${scroll}-${end}/${total}", .{ foreground: th.faint.foreground, dim: true })
+        }
+        if total == 0 {
+            v.text("Nothing to show here yet.", .{ foreground: th.quiet.foreground, dim: true })
+        } else {
+            let i = scroll
+            while i < end {
+                render_row(mut v, th, accent, rows[i])
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn draw_list_pane(
+    mut s: WorkbenchState,
+    mut v: tui.View<WorkbenchMsg>,
+    th: tui.Theme,
+    key: str,
+    title: str,
+    header: Vec<DiffRow>,
+    rows: Vec<DiffRow>,
+    width: tui.Sizing,
+) {
+    let total = rows.len()
+    let view = if s.list_view > 0 { s.list_view } else { 1 }
+    let scroll = s.list_scroll
+    let end = std.num.min(scroll + view, total)
+    let accent = accent_color(s, th)
+    v.col_keyed(key, .{
+        width
+        height: .Fill
+        border: .Rounded
+        border_color: th.border
+        padding: .x(1)
+        clip: true
+    }) { mut v =>
+        v.row(.{ width: .Fill, justify: .SpaceBetween }) { mut v =>
+            v.rich(.{ width: .Fill }) { mut v =>
+                v.span(title, .{ foreground: accent, bold: true })
+            }
+            v.text("${total}", .{ foreground: th.faint.foreground, dim: true })
+        }
+        let h: u64 = 0
+        while h < header.len() {
+            render_row(mut v, th, accent, header[h])
+            h += 1
+        }
+        if total == 0 {
+            v.text("Nothing selected.", .{ foreground: th.quiet.foreground, dim: true })
+        } else {
+            let i = scroll
+            while i < end {
+                render_row(mut v, th, accent, rows[i])
+                i += 1
+            }
+        }
+    }
+}
+
+priv fn list_width(body_w: u64) -> u16 {
+    if body_w >= 110 {
+        44
+    } else if body_w >= 90 {
+        38
+    } else {
+        32
+    }
+}
+
+priv fn content_width(body_w: u64, left_w: u16) -> u64 {
+    let chrome = left_w.to_u64() + 8
+    if body_w > chrome + 16 {
+        body_w - chrome
+    } else {
+        20
+    }
+}
+
+priv fn overview_header_rows(s: WorkbenchState, width: u64) -> Vec<DiffRow> {
+    let rows: Vec<DiffRow> = []
+    wrap_rows("TL;DR: ${s.story.tldr}", width, .Body, mut rows)
+    rows.truncate(3)
+    if rows.len() == 3 {
+        rows.push(mk_row(.Quiet, "...", false))
+    }
+    let effort = if s.review.effort is .Some(e) {
+        "~${e.minutes}m · ${e.level} · ${e.code_lines} code / ${e.test_lines} test lines"
+    } else {
+        "Effort: not estimated"
+    }
+    rows.push(mk_row(.Quiet, effort, false))
+    rows.push(mk_row(.Blank, " ", false))
+    rows
+}
+
+priv fn draw_top_bar(s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.Theme) {
+    let accent = accent_color(s, th)
+    let blockers = open_blocker_count(s)
+    let mood = dad.brand.dad_mood_for(s.review.score, blockers > 0, false, false, s.round.state == "approved")
+    let face = dad.brand.dad_face_inline(mood, s.ascii)
+    let pr = s.snapshot.pr
+    let slug = "${one_line(pr.owner)}/${one_line(pr.repo)}#${pr.number}"
+    let title = one_line(pr.title)
+    let sha = one_line(sha_short(pr.head_sha))
+
+    v.rich(.{ width: .Fill }) { mut v =>
+        v.span("${face} ", .{ foreground: accent, bold: true })
+        v.span("dad", .{ foreground: th.title.foreground, bold: true })
+        v.span("  ${slug}", .{ foreground: th.accent.foreground, bold: true })
+        v.span("  ${title}", .{ foreground: th.text.foreground })
+        v.span("  [${sha}]", .{ foreground: th.quiet.foreground, dim: true })
+    }
+
+    let verdict = std.text.ascii_upper_str(s.story.verdict)
+    let verdict_color = if s.story.verdict == "safe" {
+        th.ok.foreground
+    } else if s.story.verdict == "caution" {
+        th.warn.foreground
+    } else {
+        th.danger.foreground
+    }
+    let score_color = if s.review.score >= 4 {
+        th.ok.foreground
+    } else if s.review.score == 3 {
+        th.warn.foreground
+    } else {
+        th.danger.foreground
+    }
+    let filled = if s.ascii { "*" } else { "●" }
+    let empty = if s.ascii { "." } else { "○" }
+    let pips = ""
+    let pi: u64 = 0
+    while pi < 5 {
+        pips.push(if pi < s.review.score { filled } else { empty })
+        pi += 1
+    }
+    let effort = if s.review.effort is .Some(e) {
+        "~${e.minutes}m ${e.level}"
+    } else {
+        ""
+    }
+    v.rich(.{ width: .Fill }) { mut v =>
+        v.span("${pips} ", .{ foreground: score_color })
+        v.span("Score ${s.review.score}/5", .{ foreground: score_color, bold: true })
+        v.span("  ·  Verdict ", .{ foreground: th.quiet.foreground })
+        v.span(verdict, .{ foreground: verdict_color, bold: true })
+        v.span("  ·  Impact ", .{ foreground: th.quiet.foreground })
+        v.span("${s.review.impact.band} (${s.review.impact.level}/5)", .{ foreground: th.text.foreground })
+        if effort.len() > 0 {
+            v.span("  ·  ${effort}", .{ foreground: th.quiet.foreground, dim: true })
+        }
+        if blockers > 0 {
+            v.span("  ·  ${blockers} open blocker(s)", .{ foreground: th.danger.foreground, bold: true })
+        }
+    }
+    v.rich(.{ width: .Fill }) { mut v =>
+        let i: u64 = 0
+        while i < 3 {
+            let active = s.active_tab == tab_id(i)
+            let label = if i == 0 {
+                "[1] Findings"
+            } else if i == 1 {
+                "[2] Overview"
+            } else {
+                "[3] Recap"
+            }
+            v.span(" ${label} ", .{
+                foreground: if active { accent } else { th.quiet.foreground }
+                background: if active { th.selected } else { tui.Color.default() }
+                bold: active
+            })
+            i += 1
+        }
+    }
+}
+
+priv fn draw_status(s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.Theme) {
+    let accent = accent_color(s, th)
+    let msg = one_line(s.status_msg)
+    v.rich(.{ background: th.raised, width: .Fill }) { mut v =>
+        v.span(" ${msg}", .{ foreground: accent, background: th.raised })
+    }
+}
+
+priv fn draw_hints(mut v: tui.View<WorkbenchMsg>) {
+    let hints: Vec<tui.kit.KeyHint> = [
+        tui.kit.KeyHint { key: "1/2/3", label: "tabs" }
+        tui.kit.KeyHint { key: "j/k", label: "move" }
+        tui.kit.KeyHint { key: "Space", label: "check" }
+        tui.kit.KeyHint { key: "d/a/u", label: "triage" }
+        tui.kit.KeyHint { key: "f", label: "filter" }
+        tui.kit.KeyHint { key: "c", label: "copy" }
+        tui.kit.KeyHint { key: "?", label: "help" }
+        tui.kit.KeyHint { key: "q", label: "quit" }
+    ]
+    tui.kit.key_hints(mut v, "workbench_hints", hints)
+}
+
+priv fn draw_help(mut v: tui.View<WorkbenchMsg>, th: tui.Theme) {
+    let width: u16 = if v.width() >= 90 {
+        68
+    } else if v.width() >= 60 {
+        56
+    } else {
+        40
+    }
+    v.overlay("workbench_help", .{
+        width: .Fixed(width)
+        height: .Hug
+        border: .Rounded
+        border_color: th.border_focus
+        background: th.overlay
+        padding: .all(1)
+        anchor: .Center
+    }) { mut v =>
+        v.text("dad workbench keys", .{ foreground: th.title.foreground, bold: true })
+        v.text("1/2/3      findings / overview / recap", .{ foreground: th.text.foreground })
+        v.text("Tab / S-Tab  cycle tabs", .{ foreground: th.text.foreground })
+        v.text("j/k        move   g/G first/last", .{ foreground: th.text.foreground })
+        v.text("J/K,C-d/u  scroll   Space check item", .{ foreground: th.text.foreground })
+        v.text("A          check all visible findings", .{ foreground: th.text.foreground })
+        v.text("d/a/u      dismiss / addressed / open", .{ foreground: th.text.foreground })
+        v.text("f          cycle filter  F  all files", .{ foreground: th.text.foreground })
+        v.text("v          toggle chapter reviewed", .{ foreground: th.text.foreground })
+        v.text("c/y/Y      copy fix prompt  o  open PR", .{ foreground: th.text.foreground })
+        v.text("t          accent   ! demo event", .{ foreground: th.text.foreground })
+        v.text("?          close help   q/Q quit", .{ foreground: th.text.foreground })
+    }
+}
+
+priv fn draw_findings(mut s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.Theme) {
+    let body_w = v.width().to_u64()
+    let left_w = list_width(body_w)
+    let text_w = content_width(body_w, left_w)
+    let list_rows = findings_list_rows(s)
+    let detail_rows = finding_detail_rows(s, text_w)
+    s.list_total = list_rows.len()
+    s.detail_len = detail_rows.len()
+    ensure_list_visible(mut s, s.selected_finding)
+    clamp_scroll(mut s)
+    let open_n: u64 = 0
+    let total = s.review.findings.len()
+    let i: u64 = 0
+    while i < total {
+        let f = s.review.findings[i]
+        if triage_of(s.local_state.finding_triage, f.fingerprint) == "open" {
+            open_n += 1
+        }
+        i += 1
+    }
+    let title = "Verified Findings (${open_n} open of ${total} · ${checked_count(s)} checked)"
+    let header: Vec<DiffRow> = []
+    v.row(.{ width: .Fill, height: .Fill }) { mut v =>
+        draw_list_pane(mut s, mut v, th, "findings_list", title, header, list_rows, .Fixed(left_w))
+        draw_pane(mut s, mut v, th, "findings_detail", "Finding detail", detail_rows, .Fill, false)
+    }
+}
+
+priv fn draw_overview(mut s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.Theme) {
+    let body_w = v.width().to_u64()
+    let left_w = list_width(body_w)
+    let text_w = content_width(body_w, left_w)
+    let left_text_w = if left_w > 6 { left_w.to_u64() - 4 } else { 20 }
+    let header = overview_header_rows(s, left_text_w)
+    let list_rows = if s.all_files_mode {
+        files_list_rows(s)
+    } else {
+        chapters_list_rows(s)
+    }
+    let detail_rows = chapter_detail_rows(s, text_w)
+    s.list_total = list_rows.len()
+    s.detail_len = detail_rows.len()
+    let trimmed = s.list_view
+    s.list_view = if trimmed > header.len() { trimmed - header.len() } else { 1 }
+    let sel = if s.all_files_mode { s.selected_file } else { s.selected_chapter }
+    ensure_list_visible(mut s, sel)
+    clamp_scroll(mut s)
+    let title = if s.all_files_mode {
+        "All Files (${s.snapshot.files.len()})"
+    } else {
+        "Chapters (${s.story.chapters.len()}, risk-ordered)"
+    }
+    let detail_title = if s.all_files_mode {
+        "File diff"
+    } else {
+        "Chapter diff"
+    }
+    v.row(.{ width: .Fill, height: .Fill }) { mut v =>
+        draw_list_pane(mut s, mut v, th, "overview_list", title, header, list_rows, .Fixed(left_w))
+        draw_pane(mut s, mut v, th, "overview_detail", detail_title, detail_rows, .Fill, true)
+    }
+}
+
+priv fn draw_recap(mut s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.Theme) {
+    let body_w = v.width().to_u64()
+    let text_w = if body_w > 12 { body_w - 8 } else { 20 }
+    let rows = recap_rows(s, text_w)
+    s.detail_len = rows.len()
+    clamp_scroll(mut s)
+    v.col(.{ width: .Fill, height: .Fill }) { mut v =>
+        draw_pane(mut s, mut v, th, "recap_pane", "PR Recap & Local Agent Intent", rows, .Fill, false)
+    }
+}
+
+pub fn draw_workbench(mut s: WorkbenchState, mut v: tui.View<WorkbenchMsg>) {
+    let th = v.theme()
+    let total_h = v.height().to_u64()
+    let has_status = s.status_msg.len() > 0
+    let reserved: u64 = if has_status { 5 } else { 4 }
+    let body_h = if total_h > reserved + 3 { total_h - reserved } else { 3 }
+    let inner = if body_h > 3 { body_h - 3 } else { 1 }
+    s.detail_view = inner
+    s.list_view = inner
+    clamp_selection(mut s)
+    v.col(.{ width: .Fill, height: .Fill }) { mut v =>
+        draw_top_bar(s, mut v, th)
+        v.row(.{ width: .Fill, height: .Fill }) { mut v =>
+            if s.active_tab == "findings" {
+                draw_findings(mut s, mut v, th)
+            } else if s.active_tab == "overview" {
+                draw_overview(mut s, mut v, th)
+            } else {
+                draw_recap(mut s, mut v, th)
+            }
+        }
+        if has_status {
+            draw_status(s, mut v, th)
+        }
+        draw_hints(mut v)
+        if s.show_help {
+            draw_help(mut v, th)
+        }
+    }
+}
+
+// --- Messages ---------------------------------------------------------------
+
+pub fn update_workbench(mut s: WorkbenchState, msg: WorkbenchMsg) -> tui.Action {
+    match msg {
+        .SelectTab(idx) => {
+            switch_tab(mut s, idx)
+            .Redraw
+        }
+        .SelectFinding(idx) => {
+            s.selected_finding = idx
+            s.detail_scroll = 0
+            clamp_selection(mut s)
+            .Redraw
+        }
+        .ToggleFinding(idx) => {
+            s.selected_finding = idx
+            clamp_selection(mut s)
+            toggle_check(mut s)
+            .Redraw
+        }
+        .SelectChapter(idx) => {
+            s.selected_chapter = idx
+            s.diff_scroll = 0
+            clamp_selection(mut s)
+            .Redraw
+        }
+        .ToggleChapter(idx) => {
+            s.selected_chapter = idx
+            clamp_selection(mut s)
+            toggle_chapter_reviewed(mut s)
+            .Redraw
+        }
+        .SelectFile(idx) => {
+            s.selected_file = idx
+            s.diff_scroll = 0
+            clamp_selection(mut s)
+            .Redraw
+        }
+        .Noop => .None
+    }
+}
+
+priv fn switch_tab(mut s: WorkbenchState, idx: u64) {
+    s.active_tab = tab_id(idx)
+    s.list_scroll = 0
+    s.detail_scroll = 0
+    s.diff_scroll = 0
+    clamp_selection(mut s)
+}
+
+priv fn cycle_tab(mut s: WorkbenchState, step: u64) {
+    let current: u64 = if s.active_tab == "findings" {
+        0
+    } else if s.active_tab == "overview" {
+        1
+    } else {
+        2
+    }
+    switch_tab(mut s, (current + step) % 3)
+}
+
+priv fn toggle_check(mut s: WorkbenchState) {
+    let fp = selected_fp(s)
+    if fp.len() == 0 {
+        s.status_msg = "No finding selected."
+        return
+    }
+    if s.checked_fps.contains(fp) {
+        let _ = s.checked_fps.remove(fp)
+        s.status_msg = "Unchecked #${fp_short(fp)} (${checked_count(s)} checked)."
+    } else {
+        s.checked_fps.insert(fp.clone())
+        s.status_msg = "Checked #${fp_short(fp)} (${checked_count(s)} checked)."
+    }
+}
+
+priv fn toggle_check_all(mut s: WorkbenchState) {
+    let ids = filtered_findings(s)
+    if ids.len() == 0 {
+        s.status_msg = "No findings in this filter."
+        return
+    }
+    let all_checked = true
+    let i: u64 = 0
+    while i < ids.len() {
+        if !s.checked_fps.contains(s.review.findings[ids[i]].fingerprint) {
+            all_checked = false
+        }
+        i += 1
+    }
+    let j: u64 = 0
+    while j < ids.len() {
+        let fp = s.review.findings[ids[j]].fingerprint.clone()
+        if all_checked {
+            let _ = s.checked_fps.remove(fp)
+        } else {
+            s.checked_fps.insert(fp)
+        }
+        j += 1
+    }
+    if all_checked {
+        s.status_msg = "Cleared checked findings (${checked_count(s)} remain)."
+    } else {
+        s.status_msg = "Checked all visible findings (${checked_count(s)} checked)."
+    }
+}
+
+priv fn set_triage(mut s: WorkbenchState, status: str) {
+    let fp = selected_fp(s)
+    if fp.len() == 0 {
+        s.status_msg = "No finding selected."
+        return
+    }
+    s.local_state.finding_triage.insert(fp.clone(), status.clone())
+    s.dirty = true
+    s.status_msg = "Finding #${fp_short(fp)} marked ${status}."
+}
+
+priv fn cycle_filter(mut s: WorkbenchState) {
+    if s.finding_filter == "all" {
+        s.finding_filter = "open"
+    } else if s.finding_filter == "open" {
+        s.finding_filter = "handled"
+    } else {
+        s.finding_filter = "all"
+    }
+    s.selected_finding = 0
+    s.list_scroll = 0
+    s.detail_scroll = 0
+    clamp_selection(mut s)
+    s.status_msg = "Finding filter: ${s.finding_filter}."
+}
+
+priv fn toggle_chapter_reviewed(mut s: WorkbenchState) {
+    let ids = ordered_chapters(s)
+    if ids.len() == 0 {
+        s.status_msg = "No chapters to review."
+        return
+    }
+    let ch = s.story.chapters[ids[s.selected_chapter]]
+    let key = ch.key.clone()
+    let reviewed = reviewed_has(s.local_state.reviewed_chapter_keys, key)
+    let next_keys = reviewed_toggle(s.local_state.reviewed_chapter_keys, key)
+    s.local_state.reviewed_chapter_keys = next_keys
+    s.dirty = true
+    if reviewed {
+        s.status_msg = "Chapter marked unreviewed."
+    } else {
+        s.status_msg = "Chapter marked reviewed."
+    }
+}
+
+priv fn move_selection(mut s: WorkbenchState, delta: i64) {
+    if s.active_tab == "findings" {
+        let n = filtered_findings(s).len()
+        if n == 0 {
+            return
+        }
+        if delta < 0 {
+            let back = (-delta).to_u64()
+            s.selected_finding = if back >= s.selected_finding { 0 } else { s.selected_finding - back }
+        } else {
+            let next = s.selected_finding + delta.to_u64()
+            s.selected_finding = if next >= n { n - 1 } else { next }
+        }
+        s.detail_scroll = 0
+        return
+    }
+    if s.active_tab == "overview" {
+        if s.all_files_mode {
+            let n = s.snapshot.files.len()
+            if n == 0 {
+                return
+            }
+            if delta < 0 {
+                let back = (-delta).to_u64()
+                s.selected_file = if back >= s.selected_file { 0 } else { s.selected_file - back }
+            } else {
+                let next = s.selected_file + delta.to_u64()
+                s.selected_file = if next >= n { n - 1 } else { next }
+            }
+        } else {
+            let n = ordered_chapters(s).len()
+            if n == 0 {
+                return
+            }
+            if delta < 0 {
+                let back = (-delta).to_u64()
+                s.selected_chapter = if back >= s.selected_chapter { 0 } else { s.selected_chapter - back }
+            } else {
+                let next = s.selected_chapter + delta.to_u64()
+                s.selected_chapter = if next >= n { n - 1 } else { next }
+            }
+        }
+        s.diff_scroll = 0
+        return
+    }
+    scroll_by(mut s, delta)
+}
+
+priv fn jump_selection(mut s: WorkbenchState, to_end: bool) {
+    if s.active_tab == "findings" {
+        let n = filtered_findings(s).len()
+        s.selected_finding = if to_end && n > 0 { n - 1 } else { 0 }
+        s.detail_scroll = 0
+        return
+    }
+    if s.active_tab == "overview" {
+        if s.all_files_mode {
+            let n = s.snapshot.files.len()
+            s.selected_file = if to_end && n > 0 { n - 1 } else { 0 }
+        } else {
+            let n = ordered_chapters(s).len()
+            s.selected_chapter = if to_end && n > 0 { n - 1 } else { 0 }
+        }
+        s.diff_scroll = 0
+        return
+    }
+    if to_end {
+        scroll_by(mut s, 1_000_000)
+    } else {
+        set_active_scroll(mut s, 0)
+    }
+}
+
+// --- Clipboard / browser / persistence intents ------------------------------
+
+priv fn queue_copy(mut s: WorkbenchState, mode: u8) {
+    let chosen: Vec<dad.VerifiedFinding> = []
+    if mode == 1 {
+        let picked = selected_finding_index(s)
+        if picked is .Some(idx) {
+            chosen.push(s.review.findings[idx].clone())
+        }
+    } else if mode == 2 {
+        let ids = filtered_findings(s)
+        let i: u64 = 0
+        while i < ids.len() {
+            let f = s.review.findings[ids[i]]
+            if s.checked_fps.contains(f.fingerprint) {
+                chosen.push(f.clone())
+            }
+            i += 1
+        }
+    } else {
+        let i: u64 = 0
+        while i < s.review.findings.len() {
+            let f = s.review.findings[i]
+            if s.checked_fps.contains(f.fingerprint) {
+                chosen.push(f.clone())
+            }
+            i += 1
+        }
+        if chosen.len() == 0 {
+            let picked = selected_finding_index(s)
+            if picked is .Some(idx) {
+                chosen.push(s.review.findings[idx].clone())
+            }
+        }
+    }
+    if chosen.len() == 0 {
+        s.status_msg = "No finding selected to copy."
+        return
+    }
+    s.pending_prompt = dad.plain.format_fix_prompt(s.snapshot, chosen)
+    s.pending_count = chosen.len()
+    s.pending_copy = true
+    s.status_msg = "Copying fix prompt for ${chosen.len()} finding(s) to the clipboard."
+}
+
+priv fn cycle_accent(mut s: WorkbenchState) {
+    s.accent_id = dad.brand.next_accent_id(s.accent_id)
+    s.status_msg = "Accent palette: ${s.accent_id}."
+}
+
+priv fn cycle_demo_event(mut s: WorkbenchState) {
+    if !s.is_demo {
+        s.status_msg = "Demo events are only available in demo mode."
+        return
+    }
+    let events = dad.fixture.demo_simulated_events()
+    if events.len() == 0 {
+        s.status_msg = "No simulated events available."
+        return
+    }
+    let idx = s.sim_idx % events.len()
+    let ev = events[idx]
+    s.sim_idx = s.sim_idx + 1
+    if s.threads.len() > 0 {
+        let root_id = s.threads[0].root_id
+        let notice = dad.round.detect_reply_conflict(s.threads, s.threads, root_id)
+        if notice is .Some(msg) {
+            s.status_msg = msg
+            return
+        }
+    }
+    s.status_msg = "Simulated: ${one_line(ev.label)} - ${one_line(ev.summary)}"
+}
+
+priv fn apply_pending(mut s: WorkbenchState) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if s.pending_copy {
+        s.pending_copy = false
+        let prompt = s.pending_prompt.clone()
+        let n = s.pending_count
+        s.pending_prompt = ""
+        s.pending_count = 0
+        if prompt.len() > 0 {
+            if dad.proc.copy_to_clipboard(prompt) {
+                let noun = if n == 1 { "finding" } else { "findings" }
+                s.status_msg = "Copied fix prompt for ${n} ${noun} to the clipboard."
+            } else {
+                s.status_msg = "Clipboard unavailable - fix prompt kept in memory."
+            }
+        }
+    }
+    if s.pending_open {
+        s.pending_open = false
+        let url = s.snapshot.pr.url.clone()
+        if dad.proc.open_url_in_browser(url) {
+            s.status_msg = "Opened the pull request in your browser."
+        } else {
+            s.status_msg = "Could not open a browser for this pull request."
+        }
+    }
+    if s.dirty {
+        s.dirty = false
+        if s.pr_key.len() > 0 {
+            let saved = true
+            dad.state.save_local_state(s.pr_key, s.local_state) catch {
+                dad.DadError { .. } => saved = false
+            }
+            if !saved {
+                s.status_msg = "Could not save local review state."
+            }
+        }
+    }
+}
+
+// --- Event handling ---------------------------------------------------------
+
+priv fn key(ev: terminal.Event, code: u32, mods: u8) -> bool {
+    tui.matches_chord(tui.chord(code, mods), ev)
+}
+
+pub fn handle_workbench_event(mut s: WorkbenchState, ev: terminal.Event) -> bool {
+    if s.quit_requested {
+        return true
+    }
+    match ev {
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_DOWN {
+                scroll_by(mut s, 3)
+            } else if kind == terminal.MOUSE_SCROLL_UP {
+                scroll_by(mut s, -3)
+            }
+            false
+        }
+        .Key { .. } => handle_key(mut s, ev),
+        _ => false,
+    }
+}
+
+priv fn handle_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
+    if key(ev, terminal.KEY_ESCAPE, 0) ||
+        key(ev, 'c', terminal.MOD_CTRL) ||
+        key(ev, 'q', 0) ||
+        key(ev, 'Q', 0) {
+        s.quit_requested = true
+        return true
+    }
+    if key(ev, '1', 0) {
+        switch_tab(mut s, 0)
+        return false
+    }
+    if key(ev, '2', 0) {
+        switch_tab(mut s, 1)
+        return false
+    }
+    if key(ev, '3', 0) {
+        switch_tab(mut s, 2)
+        return false
+    }
+    if key(ev, terminal.KEY_TAB, terminal.MOD_SHIFT) {
+        cycle_tab(mut s, 2)
+        return false
+    }
+    if key(ev, terminal.KEY_TAB, 0) {
+        cycle_tab(mut s, 1)
+        return false
+    }
+    if key(ev, '?', 0) {
+        s.show_help = !s.show_help
+        return false
+    }
+    if key(ev, 't', 0) {
+        cycle_accent(mut s)
+        return false
+    }
+    if key(ev, '!', 0) {
+        cycle_demo_event(mut s)
+        return false
+    }
+    if key(ev, 'o', 0) {
+        s.pending_open = true
+        s.status_msg = "Opening the pull request in your browser."
+        return false
+    }
+    // Scrolling.
+    if key(ev, 'J', 0) || key(ev, 'J', terminal.MOD_SHIFT) || key(ev, 'd', terminal.MOD_CTRL) ||
+        key(ev, terminal.KEY_PAGE_DOWN, 0) {
+        scroll_by(mut s, PAGE_STEP.to_i64())
+        return false
+    }
+    if key(ev, 'K', 0) || key(ev, 'K', terminal.MOD_SHIFT) || key(ev, 'u', terminal.MOD_CTRL) ||
+        key(ev, terminal.KEY_PAGE_UP, 0) {
+        scroll_by(mut s, -PAGE_STEP.to_i64())
+        return false
+    }
+    // Movement.
+    if key(ev, 'j', 0) || key(ev, terminal.KEY_DOWN, 0) {
+        move_selection(mut s, 1)
+        return false
+    }
+    if key(ev, 'k', 0) || key(ev, terminal.KEY_UP, 0) {
+        move_selection(mut s, -1)
+        return false
+    }
+    if key(ev, 'g', 0) || key(ev, terminal.KEY_HOME, 0) {
+        jump_selection(mut s, false)
+        return false
+    }
+    if key(ev, 'G', 0) || key(ev, 'G', terminal.MOD_SHIFT) || key(ev, terminal.KEY_END, 0) {
+        jump_selection(mut s, true)
+        return false
+    }
+    // Tab-scoped actions.
+    if key(ev, ' ', 0) {
+        if s.active_tab == "overview" {
+            toggle_chapter_reviewed(mut s)
+        } else if s.active_tab == "findings" {
+            toggle_check(mut s)
+        } else {
+            scroll_by(mut s, 1)
+        }
+        return false
+    }
+    if key(ev, 'A', 0) || key(ev, 'A', terminal.MOD_SHIFT) {
+        if s.active_tab == "findings" {
+            toggle_check_all(mut s)
+        } else {
+            s.status_msg = "Checking findings is available on the Findings tab."
+        }
+        return false
+    }
+    if key(ev, 'd', 0) {
+        set_triage(mut s, "dismissed")
+        return false
+    }
+    if key(ev, 'a', 0) {
+        set_triage(mut s, "addressed")
+        return false
+    }
+    if key(ev, 'u', 0) {
+        set_triage(mut s, "open")
+        return false
+    }
+    if key(ev, 'f', 0) {
+        cycle_filter(mut s)
+        return false
+    }
+    if key(ev, 'F', 0) || key(ev, 'F', terminal.MOD_SHIFT) {
+        if s.active_tab != "overview" {
+            switch_tab(mut s, 1)
+        }
+        s.all_files_mode = !s.all_files_mode
+        s.diff_scroll = 0
+        clamp_selection(mut s)
+        if s.all_files_mode {
+            s.status_msg = "Overview: All Files raw diff view."
+        } else {
+            s.status_msg = "Overview: risk-ordered chapters view."
+        }
+        return false
+    }
+    if key(ev, 'v', 0) {
+        if s.active_tab == "overview" {
+            toggle_chapter_reviewed(mut s)
+        } else {
+            s.status_msg = "Chapter review toggles live on the Overview tab."
+        }
+        return false
+    }
+    if key(ev, 'c', 0) {
+        queue_copy(mut s, 3)
+        return false
+    }
+    if key(ev, 'y', 0) {
+        queue_copy(mut s, 1)
+        return false
+    }
+    if key(ev, 'Y', 0) || key(ev, 'Y', terminal.MOD_SHIFT) {
+        queue_copy(mut s, 2)
+        return false
+    }
+    false
+}
+
+priv fn event_action(mut s: WorkbenchState, ev: terminal.Event) -> tui.Action needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let quit = handle_workbench_event(mut s, ev)
+    apply_pending(mut s)
+    if quit {
+        .Quit
+    } else {
+        .Redraw
+    }
+}
+
+// --- Real terminal loop -----------------------------------------------------
+
+pub fn run_workbench_tui(
+    mut state: WorkbenchState,
+    persist_pr_key: Option<str>,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+} {
+    if persist_pr_key is .Some(k) {
+        state.pr_key = k.clone()
+    }
+    let title = "dad - ${one_line(state.snapshot.pr.title)}"
+    let config = tui.RunConfig { title }
+    let rt = tui.Runtime.new<WorkbenchMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<WorkbenchMsg>(16)
+    defer std.sync.Channel.release(inbox)
+
+    let status = tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut s, mut v => draw_workbench(mut s, mut v) },
+        { mut s, move msg => update_workbench(mut s, msg) },
+        { mut s, ev, _ => event_action(mut s, ev) },
+    )
+    if status == 0 {
+        std.sys.Stdio.write_out("Measure twice, merge once.\n") catch {
+            std.sys.IoError { .. } => return 0u8
+        }
+        0u8
+    } else {
+        1u8
+    }
+}

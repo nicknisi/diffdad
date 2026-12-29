@@ -65,8 +65,8 @@ priv fn sample_draft() -> dad.StagedDraftComment {
 
 priv fn sample_local_state() -> dad.LocalReviewState {
     let triage: Map<str, str> = Map.new()
-    triage.put("fp-logic-1".clone(), "acknowledged".clone())
-    triage.put("fp-style-2".clone(), "dismissed".clone())
+    triage.put("fp-logic-1", "acknowledged")
+    triage.put("fp-style-2", "dismissed")
     let drafts: Vec<dad.StagedDraftComment> = []
     drafts.push(sample_draft())
     let dismissals: Vec<dad.DismissalRecord> = []
@@ -546,7 +546,7 @@ test "state: saving one PR keeps the other entries in the state file" {
 
             // Overwriting a key replaces its entry rather than appending a duplicate.
             let mut_state = empty_state()
-            mut_state.reviewed_chapter_keys.push("chapter-z".clone())
+            mut_state.reviewed_chapter_keys.push("chapter-z")
             dad.state.save_local_state("acme/core#13", mut_state)?
             let after = dad.state.load_all_local_states()
             assert after.len() == 2

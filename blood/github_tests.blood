@@ -304,11 +304,11 @@ test "fetch_local_git_snapshot diffs a real repository against its base" {
         let _ = git_run(dir, ["init", "-q", "-b", "main", "."])?
         dad.proc.write_atomic_str(app, "one\n")?
         let _ = git_run(dir, ["add", "app.txt"])?
-        let _ = git_run(dir, ["-c", "user.name=Dad Tester", "-c", "user.email=dad@example.com", "commit", "-q", "-m", "Seed commit"])?
+        let _ = git_run(dir, ["-c", "commit.gpgsign=false", "-c", "user.name=Dad Tester", "-c", "user.email=dad@example.com", "commit", "-q", "-m", "Seed commit"])?
         let _ = git_run(dir, ["checkout", "-q", "-b", "feature"])?
         dad.proc.write_atomic_str(app, "one\ntwo\n")?
         let _ = git_run(dir, ["add", "app.txt"])?
-        let _ = git_run(dir, ["-c", "user.name=Dad Tester", "-c", "user.email=dad@example.com", "commit", "-q", "-m", "Add widget line"])?
+        let _ = git_run(dir, ["-c", "commit.gpgsign=false", "-c", "user.name=Dad Tester", "-c", "user.email=dad@example.com", "commit", "-q", "-m", "Add widget line"])?
 
         let snapshot = fetch_local_git_snapshot(dir, .Some("main"))?
         assert snapshot.source == "local"

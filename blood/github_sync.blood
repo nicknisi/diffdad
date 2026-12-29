@@ -605,10 +605,10 @@ priv fn parse_force_pushes(raw: str) -> Vec<dad.ForcePushEvent> {
                 if login.len() > 0 {
                     login
                 } else {
-                    "unknown".clone()
+                    "unknown"
                 }
             }
-            .None => "unknown".clone()
+            .None => "unknown"
         }
         let before_sha = match jfield(item, "before_commit") {
             .Some(bc) => jstr(bc, "sha")
@@ -1146,7 +1146,7 @@ pub fn search_dashboard_prs(
 priv fn normalize_range(line: u64, side: str, start_line: Option<u64>, start_side: Option<str>) -> NormRange {
     let end_line: u64 = line
     let end_side: str = side.clone()
-    let start_at: Option<u64> = start_line.clone()
+    let start_at: Option<u64> = start_line
     let start_side_at: Option<str> = start_side.clone()
 
     if start_at is .Some(sl) && sl != end_line && sl > end_line {
@@ -1204,13 +1204,13 @@ pub fn post_comment(
         .Some(s) => s.clone()
         .None => "RIGHT"
     }
-    let norm = normalize_range(line, side, input.start_line.clone(), input.start_side.clone())
+    let norm = normalize_range(line, side, input.start_line, input.start_side.clone())
     let err = dad.diff.validate_comment_range(
         files,
         path.clone(),
         norm.line,
         norm.side.clone(),
-        norm.start_line.clone(),
+        norm.start_line,
         norm.start_side.clone(),
     )
     if err is .Some(message) {
@@ -1223,7 +1223,7 @@ pub fn post_comment(
         path: path.clone()
         line: norm.line
         side: norm.side.clone()
-        start_line: norm.start_line.clone()
+        start_line: norm.start_line
         start_side: norm.start_side.clone()
     })
     let res = gh_ok("POST", url, token, JSON_ACCEPT, .Some(payload))?
@@ -1240,13 +1240,13 @@ pub fn submit_review(
 ) -> Vec<dad.PrComment> needs { dad.proc.HttpClient, std.sys.Clock } fails { dad.DadError } {
     let wire_comments: Vec<ReviewCommentPayload> = []
     for cm in input.comments {
-        let norm = normalize_range(cm.line, cm.side.clone(), cm.start_line.clone(), cm.start_side.clone())
+        let norm = normalize_range(cm.line, cm.side.clone(), cm.start_line, cm.start_side.clone())
         let err = dad.diff.validate_comment_range(
             files,
             cm.path.clone(),
             norm.line,
             norm.side.clone(),
-            norm.start_line.clone(),
+            norm.start_line,
             norm.start_side.clone(),
         )
         if err is .Some(message) {
@@ -1257,7 +1257,7 @@ pub fn submit_review(
             path: cm.path.clone()
             line: norm.line
             side: norm.side.clone()
-            start_line: norm.start_line.clone()
+            start_line: norm.start_line
             start_side: norm.start_side.clone()
         })
     }
@@ -1291,7 +1291,7 @@ pub fn submit_review(
     } else {
         match fetch_viewer_login(token, api_base) {
             .Some(login) => login
-            .None => "".clone()
+            .None => ""
         }
     }
 
@@ -1307,7 +1307,7 @@ pub fn submit_review(
             path: .Some(cm.path.clone())
             line: .Some(cm.line)
             original_line: .None
-            start_line: cm.start_line.clone()
+            start_line: cm.start_line
             side: .Some(cm.side.clone())
             in_reply_to_id: .None
             commit_id: .None
@@ -1338,7 +1338,7 @@ pub fn resolve_thread(
     let errors = jarray(c, "errors")
     if errors.len() > 0 {
         let first = jstr(errors[0], "message")
-        let message = if first.len() > 0 { first } else { "GraphQL error".clone() }
+        let message = if first.len() > 0 { first } else { "GraphQL error" }
         fail dad.dad_err(message)
     }
     let mutation_key = if resolved { "resolveReviewThread" } else { "unresolveReviewThread" }
@@ -1348,7 +1348,7 @@ pub fn resolve_thread(
     jbool(thread, "isResolved")
 }
 
-pub fn read_base_file(
+priv fn read_base_file(
     pr: dad.ParsedPrRef,
     token: str,
     api_base: str,

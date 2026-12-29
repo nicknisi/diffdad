@@ -232,7 +232,7 @@ pub fn dad_mood_for(score: u64, has_blockers: bool, loading: bool, has_error: bo
 
 /// SGR prefix for a foreground color, respecting `--no-color` and `--ansi16`.
 /// Returns an empty string when color is disabled, so it composes with `style_wrap`.
-pub fn fg_rgb(rgb: Rgb, color: bool, truecolor: bool, ansi16_fallback: str) -> str {
+priv fn fg_rgb(rgb: Rgb, color: bool, truecolor: bool, ansi16_fallback: str) -> str {
     if !color {
         return ""
     }
@@ -247,7 +247,7 @@ pub fn fg_rgb(rgb: Rgb, color: bool, truecolor: bool, ansi16_fallback: str) -> s
 }
 
 /// Wrap `text` in a precomputed SGR prefix plus a reset (identity when `color` is false).
-pub fn style_wrap(text: str, prefix: str, color: bool) -> str {
+priv fn style_wrap(text: str, prefix: str, color: bool) -> str {
     if !color || prefix.len() == 0 {
         return text.clone()
     }

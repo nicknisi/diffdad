@@ -197,7 +197,7 @@ priv fn resolve_detail(anchor: dad.HunkAnchor, files: Vec<dad.DiffFile>) -> Opti
     .None
 }
 
-pub fn resolve_anchor(anchor: dad.HunkAnchor, files: Vec<dad.DiffFile>) -> Option<ResolvedAnchor> {
+priv fn resolve_anchor(anchor: dad.HunkAnchor, files: Vec<dad.DiffFile>) -> Option<ResolvedAnchor> {
     let detail = resolve_detail(anchor, files)
     let .Some(d) = detail else { return .None }
     .Some(ResolvedAnchor { file: d.file, hunk_index: d.hunk_index, strategy: d.strategy })
@@ -245,7 +245,7 @@ pub fn reanchor_story(story: dad.StoryDocument, files: Vec<dad.DiffFile>, head_s
             title: chapter.title.clone()
             brief: chapter.brief.clone()
             risk: chapter.risk.clone()
-            suppress: chapter.suppress.clone()
+            suppress: chapter.suppress
             hunks: next_hunks
         })
     }

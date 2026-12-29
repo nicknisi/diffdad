@@ -41,7 +41,7 @@ priv struct GreptileConfigFile {
 
 /// Single source of truth for guideline file glob patterns so working-tree edits cannot
 /// tamper with base-ref review rules.
-pub fn claude_disallowed_guideline_patterns() -> Vec<str> {
+priv fn claude_disallowed_guideline_patterns() -> Vec<str> {
     let patterns: Vec<str> = [
         "AGENTS.md",
         "**/AGENTS.md",
@@ -144,7 +144,7 @@ priv fn normalize_posix(path: str) -> str {
             if stack.len() > 0 {
                 let _ = try stack.pop()
             } else {
-                stack.push("..".clone())
+                stack.push("..")
             }
             continue
         }
@@ -285,7 +285,7 @@ pub fn in_scope(path: str, scope: Vec<str>) -> bool {
         return true
     }
     for pattern in scope {
-        if pattern.starts_with("!") && glob_match(pattern[1..].clone(), path.clone()) {
+        if pattern.starts_with("!") && glob_match(pattern[1..].clone(), path) {
             return false
         }
     }
@@ -295,7 +295,7 @@ pub fn in_scope(path: str, scope: Vec<str>) -> bool {
             continue
         }
         positives = positives + 1
-        if glob_match(pattern.clone(), path.clone()) {
+        if glob_match(pattern, path) {
             return true
         }
     }
@@ -536,7 +536,7 @@ priv fn parse_frontmatter(text: str) -> (Vec<str>, str) {
 priv fn find_word(hay: str, needle: str) -> bool {
     let from: u64 = 0
     loop {
-        let found = (try hay.find_from(needle.clone(), from)).ok()
+        let found = (try hay.find_from(needle, from)).ok()
         let .Some(idx) = found else { return false }
         let before_ok = idx == 0 || !is_word_byte(hay.byte(idx - 1))
         let after = idx + needle.len()
@@ -573,7 +573,7 @@ priv fn contains_prohibition(clause: str) -> bool {
         "no raw",
     ]
     for marker in markers {
-        if find_word(lower.clone(), marker) {
+        if find_word(lower, marker) {
             return true
         }
     }
@@ -584,7 +584,7 @@ priv fn positive_before(before: str) -> bool {
     let lower = std.text.trim_end(std.text.ascii_lower_str(before))
     let verbs: Vec<str> = ["use", "prefer", "switch to", "replace with", "call"]
     for verb in verbs {
-        if lower.ends_with(verb.clone()) {
+        if lower.ends_with(verb) {
             let idx = lower.len() - verb.len()
             if idx == 0 || !is_word_byte(lower.byte(idx - 1)) {
                 return true
@@ -611,7 +611,7 @@ priv fn negated_before(before: str) -> bool {
         "not",
     ]
     for marker in markers {
-        if find_word(lower.clone(), marker) {
+        if find_word(lower, marker) {
             return true
         }
     }
@@ -852,7 +852,7 @@ priv fn rule_applies(rule: RepoRule, changed_paths: Vec<str>) -> bool {
         return true
     }
     for path in changed_paths {
-        if in_scope(path.clone(), rule.scope.clone()) {
+        if in_scope(path, rule.scope) {
             return true
         }
     }
@@ -943,7 +943,7 @@ pub fn parse_rules_from_files(files: Map<str, str>, changed_paths: Vec<str>) -> 
             if imported.len() == 0 {
                 continue
             }
-            push_prose_rule(mut all, mut seen_content, import_path.clone(), imported.clone(), scope.clone())
+            push_prose_rule(mut all, mut seen_content, import_path, imported, scope)
         }
     }
 
@@ -952,7 +952,7 @@ pub fn parse_rules_from_files(files: Map<str, str>, changed_paths: Vec<str>) -> 
     let blocks: Vec<str> = []
     let seen_sources: Set<str> = Set.new()
     for rule in all {
-        if !rule_applies(rule.clone(), changed_paths.clone()) {
+        if !rule_applies(rule, changed_paths) {
             continue
         }
         record_source(mut sources, mut seen_sources, rule.source.clone())
@@ -1090,10 +1090,10 @@ pub fn pre_match_forbid_rules(rules: Vec<RepoRule>, files: Vec<dad.DiffFile>) ->
                 for call_symbol in extract_call_symbols(line.content.clone()) {
                     for rule in rules {
                         for forbidden in rule.forbid {
-                            if (counts.get_cloned(forbidden.clone()) ?? 0) > 3 {
+                            if (counts.get_cloned(forbidden) ?? 0) > 3 {
                                 continue
                             }
-                            if !matches_forbidden_symbol(call_symbol.clone(), forbidden.clone()) {
+                            if !matches_forbidden_symbol(call_symbol, forbidden) {
                                 continue
                             }
                             let hit_key = "${file_path}:${line_number}:${forbidden}"

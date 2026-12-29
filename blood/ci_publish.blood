@@ -357,21 +357,11 @@ pub fn build_inline_publish_plan_full(
         items.push(InlinePublishItem {
             path: f.path.clone()
             line: line
-            side: "RIGHT".clone()
+            side: "RIGHT"
             body: format_inline_finding_body(f)
             fingerprint: f.fingerprint.clone()
         })
     }
 
     InlinePublishPlan { items: items, skipped: skipped, fallback: fallback }
-}
-
-/// Hunk-attachable, deduplicated inline comments for a review round.
-pub fn build_inline_publish_plan(
-    existing_comments: Vec<dad.PrComment>,
-    findings: Vec<dad.VerifiedFinding>,
-    files: Vec<dad.DiffFile>,
-) -> Vec<InlinePublishItem> {
-    let plan = build_inline_publish_plan_full(existing_comments, findings, files)
-    plan.items
 }

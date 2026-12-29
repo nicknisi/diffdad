@@ -557,7 +557,7 @@ pub fn format_fix_prompt(snapshot: dad.PrSnapshot, findings: Vec<dad.VerifiedFin
     }
 
     let count_label = if findings.len() == 1 {
-        "this review finding".clone()
+        "this review finding"
     } else {
         "these ${findings.len()} review findings"
     }

@@ -102,7 +102,7 @@ priv fn root_comment_index(comments: Vec<dad.PrComment>, by_id: Map<i64, u64>, s
     let seen: Vec<i64> = []
     let .Some(first) = comments.get_view(start) else { return start }
     let cur_id = first.id
-    let cur_parent = first.in_reply_to_id.clone()
+    let cur_parent = first.in_reply_to_id
     loop {
         let parent = match cur_parent {
             .Some(p) => p
@@ -120,7 +120,7 @@ priv fn root_comment_index(comments: Vec<dad.PrComment>, by_id: Map<i64, u64>, s
         cur = ni
         let .Some(nc) = comments.get_view(ni) else { break }
         cur_id = nc.id
-        cur_parent = nc.in_reply_to_id.clone()
+        cur_parent = nc.in_reply_to_id
     }
     cur
 }

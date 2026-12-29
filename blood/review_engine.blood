@@ -651,7 +651,7 @@ priv fn enrich_impact_with_sql(
 /// Build an immediate zero-LLM preliminary review (impact + effort signals) so story
 /// generation can overlap with the real review. `cwd` yields repo-wide SQL migration hazards
 /// for diffs that touch `.sql`; everything else is pure diff arithmetic.
-pub fn build_preliminary_review(
+priv fn build_preliminary_review(
     snapshot: dad.PrSnapshot,
     cwd: str,
 ) -> dad.ReviewResult needs { std.sys.Process, std.sys.Fs } {
@@ -1056,7 +1056,7 @@ priv fn parse_one_finding(cursor: std.json.Cursor, lens: str, allowed: Vec<str>)
     let line = line_of(cursor)
     let raw_title = cursor.opt_str("title") catch { std.json.Bad { .. } => .None }
     let title = clean_title(raw_title)
-    let why = cursor.str_or("why", "") catch { std.json.Bad { .. } => "" }
+    let why = (try cursor.str_or("why", "")).ok() ?? ""
     let raw_fix = cursor.opt_str("fix") catch { std.json.Bad { .. } => .None }
     let fix = clean_fix(raw_fix)
     .Some(ParsedFinding {
@@ -1118,7 +1118,7 @@ pub fn parse_findings_json(
     loop {
         let elem = it.next_elem() catch { std.json.Bad { .. } => break }
         let .Some(cursor) = elem else { break }
-        let one = parse_one_finding(cursor, lens, allowed_types.clone())
+        let one = parse_one_finding(cursor, lens, allowed_types)
         if one is .Some(finding) {
             parsed.push(finding.clone())
         }
@@ -1141,7 +1141,7 @@ pub fn parse_findings_json(
 
     let out: Vec<dad.VerifiedFinding> = []
     for finding in parsed {
-        if !anchor_ok(files.clone(), finding.path.clone(), finding.line) {
+        if !anchor_ok(files, finding.path, finding.line) {
             continue
         }
         let fingerprint = dad.hash.finding_fingerprint(
@@ -1251,6 +1251,11 @@ pub fn run_live_review(
         let paths = changed_paths_of(snapshot.files)
         let rules = dad.rules.load_base_ref_rules(opts.cwd, opts.base_ref, paths)
         rules_block = rules.prompt_block.clone()
+        let forbid_hits = dad.rules.pre_match_forbid_rules(rules.rules, snapshot.files)
+        if forbid_hits.len() > 0 {
+            let hint_block = "<forbidden-pattern-hits>\n${std.text.join(forbid_hits, "\n")}\n</forbidden-pattern-hits>"
+            rules_block = join_blocks([rules_block, hint_block])
+        }
         let report = dad.impact.analyze_repo_impact(opts.cwd, snapshot.files)
         if report.prompt_block.trim().len() > 0 {
             impact_block = report.prompt_block.clone()
@@ -1271,12 +1276,12 @@ pub fn run_live_review(
     let findings: Vec<dad.VerifiedFinding> = []
     for spec in lens_plan(opts.types.clone(), opts.quick) {
         let (system, user) = build_lens_prompt(
-            spec.name.clone(),
+            spec.name,
             snapshot,
-            noise.diff.clone(),
-            rules_block.clone(),
-            impact_block.clone(),
-            prior_block.clone(),
+            noise.diff,
+            rules_block,
+            impact_block,
+            prior_block,
             opts,
         )
         let reply = call_model(system, user)?
@@ -1629,7 +1634,7 @@ pub fn score_coderabbit_threads(
             resolved += 1
             continue
         }
-        if !thread_applies_to_head(thread.clone(), head_sha.clone()) {
+        if !thread_applies_to_head(thread, head_sha) {
             stale += 1
             continue
         }

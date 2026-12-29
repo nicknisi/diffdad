@@ -1,8 +1,163 @@
 namespace dad
 
+priv fn run_workbench_request(
+    bundle: dad.cli.ReviewBundle,
+    start_tab: str,
+    accent_id: str,
+    color: bool,
+    ascii: bool,
+    is_demo: bool,
+    persist_pr_key: Option<str>,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+} {
+    let state = dad.ui.workbench.make_workbench_state(
+        bundle.snapshot,
+        bundle.review,
+        bundle.story,
+        bundle.recap,
+        bundle.traces,
+        bundle.local_state,
+        start_tab,
+        accent_id,
+        color,
+        ascii,
+        is_demo,
+    )
+    dad.ui.workbench.run_workbench_tui(mut state, persist_pr_key)
+}
+
+priv fn load_dashboard_prs(
+    sections: Vec<dad.DashboardSection>,
+) -> (Map<str, Vec<dad.OpenPrSummary>>, Map<str, str>) needs {
+    std.sys.Env,
+    std.sys.Process,
+    dad.proc.HttpClient,
+} {
+    let prs_by_section: Map<str, Vec<dad.OpenPrSummary>> = Map.new()
+    let errors_by_section: Map<str, str> = Map.new()
+    let token_res = try dad.github.resolve_github_token()
+    match token_res {
+        .Ok(token) => {
+            for sec in sections {
+                let res = dad.github.search_dashboard_prs(sec, token, "https://api.github.com")
+                prs_by_section.insert(sec.id.clone(), res.prs)
+                if res.error is .Some(err_msg) {
+                    errors_by_section.insert(sec.id.clone(), err_msg)
+                }
+            }
+        }
+        .Err(e) => {
+            for sec in sections {
+                prs_by_section.insert(sec.id.clone(), [])
+                errors_by_section.insert(sec.id.clone(), e.message.clone())
+            }
+        }
+    }
+    (prs_by_section, errors_by_section)
+}
+
+priv fn run_dashboard_loop(
+    initial_sections: Vec<dad.DashboardSection>,
+    initial_accent: str,
+    color: bool,
+    ascii: bool,
+    cwd: str,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    dad.proc.HttpClient,
+} {
+    let sections = initial_sections.clone()
+    let accent = initial_accent.clone()
+    while true {
+        let local_states = dad.state.load_all_local_states()
+        let loaded = load_dashboard_prs(sections)
+        let state = dad.ui.dashboard.make_dashboard_state(
+            sections,
+            loaded.0,
+            loaded.1,
+            local_states,
+            accent,
+            color,
+            ascii,
+        )
+        let outcome = dad.ui.dashboard.run_dashboard_tui(mut state)
+        match outcome {
+            .Quit => return 0u8
+            .Refresh => continue
+            .EditConfig => {
+                let _ = dad.cli.dispatch_cli(["config", "--edit"], cwd, true)
+                let cfg_loaded = dad.config.load_config()
+                let repo = dad.github.infer_repo_from_git(cwd)
+                sections = dad.config.build_dashboard_sections(cfg_loaded.config, repo)
+                if cfg_loaded.config.accent is .Some(a) && dad.brand.is_valid_accent(a) {
+                    accent = a
+                }
+            }
+            .OpenDemo => {
+                let req = dad.cli.dispatch_cli(["demo", "--accent", accent.clone()], cwd, true)
+                if req is .RunWorkbench { bundle, start_tab, accent_id, color: c, ascii: a, is_demo, persist_pr_key } {
+                    let _ = run_workbench_request(bundle, start_tab, accent_id, c, a, is_demo, persist_pr_key)
+                }
+            }
+            .OpenLocal => {
+                let req = dad.cli.dispatch_cli(["local", "--accent", accent.clone()], cwd, true)
+                if req is .RunWorkbench { bundle, start_tab, accent_id, color: c, ascii: a, is_demo, persist_pr_key } {
+                    let _ = run_workbench_request(bundle, start_tab, accent_id, c, a, is_demo, persist_pr_key)
+                }
+            }
+            .OpenPr(pr_ref) => {
+                let req = dad.cli.dispatch_cli([pr_ref, "--accent", accent.clone()], cwd, true)
+                if req is .RunWorkbench { bundle, start_tab, accent_id, color: c, ascii: a, is_demo, persist_pr_key } {
+                    let _ = run_workbench_request(bundle, start_tab, accent_id, c, a, is_demo, persist_pr_key)
+                }
+            }
+        }
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let _ = try std.sys.Stdio.write_out("dad 0.22.0\n")
-        0
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        dad.proc.CurlHttpClient,
+    } {
+        let args = std.os.args()
+        let cwd = (try std.sys.cwd()).ok() ?? "."
+        let is_tty = std.sys.Stdio.is_tty(1)
+        let req = dad.cli.dispatch_cli(args, cwd, is_tty)
+        match req {
+            .None(code) => code
+            .RunMcp { allow_github_writes, cwd: mcp_cwd } => {
+                dad.mcp.run_stdio(allow_github_writes, mcp_cwd)
+            }
+            .RunWorkbench { bundle, start_tab, accent_id, color, ascii, is_demo, persist_pr_key } => {
+                run_workbench_request(bundle, start_tab, accent_id, color, ascii, is_demo, persist_pr_key)
+            }
+            .RunDashboard { sections, accent_id, color, ascii, cwd: dash_cwd } => {
+                run_dashboard_loop(sections, accent_id, color, ascii, dash_cwd)
+            }
+        }
     }
 }

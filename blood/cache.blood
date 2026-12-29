@@ -14,7 +14,7 @@ pub fn cache_key_hash(parts: Vec<str>) -> str {
 }
 
 fn sanitize_segment(value: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(80)
     let bytes: [u8] = value
     let i: u64 = 0
     while i < bytes.len() && out.len() < 80 {
@@ -35,7 +35,7 @@ fn sanitize_segment(value: str) -> str {
     if out.len() == 0 {
         return "default"
     }
-    out
+    (try out.to_str()).ok() ?? "default"
 }
 
 pub fn cache_entry_path(namespace_name: str, key: str) -> str needs { std.sys.Env } {

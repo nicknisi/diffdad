@@ -1,0 +1,617 @@
+namespace dad.cli
+
+// Tests for the CLI front end: flag parsing/validation, help/version/logo/config/doctor
+// rendering, the offline demo report paths, and the heuristic review pipeline.
+
+priv fn default_cfg() -> dad.DadConfig {
+    dad.DadConfig {
+        accent: .None
+        backend: .None
+        model: .None
+        thinking: .None
+        poll_seconds: .None
+        include_default_sections: .None
+        sections: .None
+    }
+}
+
+// dispatch_cli and run_review_pipeline declare dad.proc.HttpClient; no test performs network I/O.
+priv layer OfflineHttpClient: dad.proc.HttpClient {
+    fn send(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse fails { dad.DadError } {
+        let _ = req
+        fail dad.dad_err("offline test client: network disabled")
+    }
+}
+
+priv fn exit_code(req: InteractiveRequest) -> i64 {
+    match req {
+        InteractiveRequest.None(code) => code.to_i64(),
+        _ => -1
+    }
+}
+
+priv fn text_has(haystack: str, needle: str) -> bool {
+    haystack.contains(needle)
+}
+
+// --- parse_cli_args ---------------------------------------------------------
+
+test "parse_cli_args defaults match the documented CLI" {
+    let parsed = parse_cli_args([], default_cfg())?
+    assert parsed.positionals.len() == 0
+    assert !parsed.plain
+    assert !parsed.comment
+    assert !parsed.json
+    assert !parsed.no_ai
+    assert !parsed.no_cache
+    assert !parsed.local
+    assert !parsed.quick
+    assert !parsed.no_tools
+    assert !parsed.allow_github_writes
+    assert !parsed.edit
+    assert !parsed.help
+    assert !parsed.version
+    assert !parsed.no_color
+    assert !parsed.ansi16
+    assert !parsed.ascii
+    assert !parsed.escalate_demo
+    assert parsed.impact == "signals"
+    assert parsed.accent == "dadcore"
+    assert parsed.tab == "findings"
+    assert parsed.backend == "auto"
+    assert parsed.types.len() == 1
+    assert parsed.types[0] == "logic"
+    assert parsed.poll_seconds == 30
+    assert parsed.min_score is .None
+    assert parsed.state is .None
+    assert parsed.context is .None
+    assert parsed.pr is .None
+    assert parsed.model is .None
+    assert parsed.thinking is .None
+    assert parsed.base is .None
+}
+
+test "parse_cli_args reads every flag and keeps positionals" {
+    let args: Vec<str> = [
+        "--plain",
+        "--json",
+        "--comment",
+        "--no-ai",
+        "--no-cache",
+        "--quick",
+        "--no-tools",
+        "--allow-github-writes",
+        "--no-color",
+        "--ansi16",
+        "--ascii",
+        "--escalate-demo",
+        "--state",
+        "state.json",
+        "--context",
+        "tight scope",
+        "--types",
+        "all",
+        "--pr",
+        "#3",
+        "--backend",
+        "claude",
+        "--model",
+        "claude-x",
+        "--thinking",
+        "high",
+        "--base",
+        "develop",
+        "--poll",
+        "15",
+        "--min-score",
+        "3",
+        "--accent",
+        "plum",
+        "--tab",
+        "overview",
+        "--impact",
+        "model",
+        "owner/repo#7",
+    ]
+    let parsed = parse_cli_args(args, default_cfg())?
+    assert parsed.positionals.len() == 1
+    assert parsed.positionals[0] == "owner/repo#7"
+    assert parsed.plain
+    assert parsed.json
+    assert parsed.comment
+    assert parsed.no_ai
+    assert parsed.no_cache
+    assert parsed.quick
+    assert parsed.no_tools
+    assert parsed.allow_github_writes
+    assert parsed.no_color
+    assert parsed.ansi16
+    assert parsed.ascii
+    assert parsed.escalate_demo
+    assert parsed.state == .Some("state.json")
+    assert parsed.context == .Some("tight scope")
+    assert parsed.types.len() == 3
+    assert parsed.types[0] == "logic"
+    assert parsed.types[1] == "syntax"
+    assert parsed.types[2] == "style"
+    assert parsed.pr == .Some("#3")
+    assert parsed.backend == "claude"
+    assert parsed.model == .Some("claude-x")
+    assert parsed.thinking == .Some("high")
+    assert parsed.base == .Some("develop")
+    assert parsed.poll_seconds == 15
+    assert parsed.min_score == .Some(3)
+    assert parsed.accent == "plum"
+    assert parsed.tab == "overview"
+    assert parsed.impact == "model"
+}
+
+test "parse_cli_args accepts --flag=value and short flags" {
+    let parsed = parse_cli_args(["--accent=forest", "--tab=recap", "--min-score=2", "-h"], default_cfg())?
+    assert parsed.accent == "forest"
+    assert parsed.tab == "recap"
+    assert parsed.min_score == .Some(2)
+    assert parsed.help
+
+    let versioned = parse_cli_args(["-v"], default_cfg())?
+    assert versioned.version
+    let upper = parse_cli_args(["-V"], default_cfg())?
+    assert upper.version
+}
+
+test "parse_cli_args applies config defaults" {
+    let cfg = dad.DadConfig {
+        accent: .Some("tomato")
+        backend: .Some("codex")
+        model: .Some("gpt-x")
+        thinking: .Some("low")
+        poll_seconds: .Some(5)
+        include_default_sections: .None
+        sections: .None
+    }
+    let parsed = parse_cli_args([], cfg)?
+    assert parsed.accent == "tomato"
+    assert parsed.backend == "codex"
+    assert parsed.model == .Some("gpt-x")
+    assert parsed.thinking == .Some("low")
+    assert parsed.poll_seconds == 5
+
+    // Explicit flags win over the config.
+    let overridden = parse_cli_args(["--accent", "sky", "--backend", "pi", "--poll", "0"], dad.DadConfig {
+        accent: .Some("tomato")
+        backend: .Some("codex")
+        model: .None
+        thinking: .None
+        poll_seconds: .Some(5)
+        include_default_sections: .None
+        sections: .None
+    })?
+    assert overridden.accent == "sky"
+    assert overridden.backend == "pi"
+    assert overridden.poll_seconds == 0
+}
+
+test "parse_cli_args resolves comma-separated finding types" {
+    let parsed = parse_cli_args(["--types", "logic,style"], default_cfg())?
+    assert parsed.types.len() == 2
+    assert parsed.types[0] == "logic"
+    assert parsed.types[1] == "style"
+
+    let deduped = parse_cli_args(["--types", "syntax,SYNTAX,logic"], default_cfg())?
+    assert deduped.types.len() == 2
+    assert deduped.types[0] == "syntax"
+    assert deduped.types[1] == "logic"
+
+    let empty = parse_cli_args(["--types", "  "], default_cfg())?
+    assert empty.types.len() == 1
+    assert empty.types[0] == "logic"
+}
+
+test "parse_cli_args rejects an unknown accent" {
+    match (try parse_cli_args(["--accent", "neon"], default_cfg())) {
+        .Err(e) => {
+            assert e.message.contains("unknown --accent \"neon\"")
+            assert e.message.contains("dadcore, paprika, classic, tomato, forest, plum, sky")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_args rejects an unknown tab" {
+    match (try parse_cli_args(["--tab", "settings"], default_cfg())) {
+        .Err(e) => {
+            assert e.message.contains("unknown --tab \"settings\"")
+            assert e.message.contains("findings, overview, recap")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_args rejects a bad impact mode" {
+    match (try parse_cli_args(["--impact", "guess"], default_cfg())) {
+        .Err(e) => {
+            assert e.message.contains("--impact must be \"signals\" or \"model\", not \"guess\"")
+        }
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_args rejects a bad --types value" {
+    match (try parse_cli_args(["--types", "logic,bogus"], default_cfg())) {
+        .Err(e) => assert e.message.contains("--types must be logic, syntax, style, or all, not \"logic,bogus\"")
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_args rejects an out-of-range --min-score" {
+    match (try parse_cli_args(["--min-score", "9"], default_cfg())) {
+        .Err(e) => assert e.message.contains("--min-score must be an integer from 1 to 5")
+        .Ok(_) => assert false
+    }
+    match (try parse_cli_args(["--min-score", "0"], default_cfg())) {
+        .Err(e) => assert e.message.contains("--min-score must be an integer from 1 to 5")
+        .Ok(_) => assert false
+    }
+    match (try parse_cli_args(["--min-score", "abc"], default_cfg())) {
+        .Err(e) => assert e.message.contains("--min-score must be an integer from 1 to 5")
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_args rejects an unknown backend" {
+    match (try parse_cli_args(["--backend", "cloud"], default_cfg())) {
+        .Err(e) => assert e.message.contains("--backend must be auto")
+        .Ok(_) => assert false
+    }
+}
+
+test "parse_cli_args rejects unknown options, missing values and boolean values" {
+    match (try parse_cli_args(["--wat"], default_cfg())) {
+        .Err(e) => assert e.message.contains("unknown option \"--wat\"")
+        .Ok(_) => assert false
+    }
+    match (try parse_cli_args(["-z"], default_cfg())) {
+        .Err(e) => assert e.message.contains("unknown option \"-z\"")
+        .Ok(_) => assert false
+    }
+    match (try parse_cli_args(["--state"], default_cfg())) {
+        .Err(e) => assert e.message.contains("option \"--state\" requires a value")
+        .Ok(_) => assert false
+    }
+    match (try parse_cli_args(["--plain=yes"], default_cfg())) {
+        .Err(e) => assert e.message.contains("option \"--plain\" does not take a value")
+        .Ok(_) => assert false
+    }
+}
+
+// --- help / version / logo --------------------------------------------------
+
+test "dispatch --help and -h print the usage text" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["--help"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("Measure twice, merge once.")
+        assert text.contains("dad local")
+        assert text.contains("dad demo")
+        assert text.contains("dad threads")
+        assert text.contains("post inline")
+        assert text.contains("dad mcp")
+        assert text.contains("dad config")
+        assert text.contains("dad doctor")
+        assert text.contains("dad logo")
+        assert text.contains("--plain")
+        assert text.contains("--json")
+        assert text.contains("--comment")
+        assert text.contains("--state")
+        assert text.contains("--no-ai")
+        assert text.contains("--backend")
+        assert text.contains("--min-score")
+        assert text.contains("--accent")
+        assert text.contains("--tab")
+        assert text.contains("--version")
+        assert text.contains("$$EDITOR")
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["-h"], "/tmp", false)
+        assert exit_code(req) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == CLI_USAGE
+    }
+}
+
+test "dispatch --version, -v and -V print the version" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        assert exit_code(dispatch_cli(["--version"], "/tmp", false)) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "0.22.0\n"
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        assert exit_code(dispatch_cli(["-v"], "/tmp", false)) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "0.22.0\n"
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        assert exit_code(dispatch_cli(["-V"], "/tmp", false)) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "0.22.0\n"
+    }
+}
+
+test "dispatch logo --no-color --ascii is pure ASCII art" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["logo", "--no-color", "--ascii"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("Measure twice, merge once.")
+        assert text.contains("(o~o)")
+        assert text.contains(".---.")
+        assert text.contains("Accents: dadcore, paprika, classic, tomato, forest, plum, sky")
+        assert !text.contains(dad.brand.esc())
+    }
+}
+
+test "dispatch logo honors --accent" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        assert exit_code(dispatch_cli(["logo", "--no-color", "--ascii", "--accent", "sky"], "/tmp", false)) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("(Sky)")
+        assert !text.contains(dad.brand.esc())
+    }
+}
+
+// --- config / doctor --------------------------------------------------------
+
+test "dispatch config prints the config summary" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let req = dispatch_cli(["config", "--no-color"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("dad config")
+        assert text.contains("Path:")
+        assert text.contains("/home/tester/.config/dad/config.json")
+        assert text.contains("Accent:   dadcore")
+        assert text.contains("Backend: auto")
+        assert text.contains("Dashboard tabs:")
+        assert text.contains("Needs Review")
+        assert !text.contains(dad.brand.esc())
+    }
+}
+
+test "dispatch doctor reports runtime, auth, paths and backends" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("DIFFDAD_GITHUB_TOKEN", "test-token")
+        let req = dispatch_cli(["doctor", "--no-color"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("dad doctor")
+        assert text.contains("Blood 0.0.25 (native)")
+        assert text.contains("GitHub auth:  authenticated")
+        assert text.contains("State file:")
+        assert text.contains("/home/tester/.local/state/dad/review-state.json")
+        assert text.contains("Cache dir:")
+        assert text.contains("/home/tester/.cache/dad")
+        assert text.contains("Auto backend:")
+        assert text.contains("Backends:")
+        assert text.contains("pi")
+        assert text.contains("claude")
+        assert text.contains("codex")
+        assert text.contains("anthropic")
+        assert text.contains("openai")
+        assert !text.contains(dad.brand.esc())
+    }
+}
+
+// --- mcp / misuse -----------------------------------------------------------
+
+test "dispatch mcp returns a RunMcp request" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["mcp", "--allow-github-writes"], "/work", false)
+        let ok = match req {
+            .RunMcp { allow_github_writes, cwd } => allow_github_writes && cwd == "/work",
+            _ => false
+        }
+        assert ok
+        let plain = dispatch_cli(["mcp"], "/work", false)
+        let plain_ok = match plain {
+            .RunMcp { allow_github_writes, .. } => !allow_github_writes,
+            _ => false
+        }
+        assert plain_ok
+    }
+}
+
+test "dispatch threads without --pr exits 2 with a hint" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["threads"], "/tmp", false)
+        assert exit_code(req) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("dad threads: provide --pr")
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "dispatch post inline without --state exits 2" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["post", "inline", "--pr", "#1"], "/tmp", false)
+        assert exit_code(req) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("dad post inline: --state <path> is required")
+    }
+}
+
+test "dispatch unrecognized command exits 2" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["frobnicate"], "/tmp", false)
+        assert exit_code(req) == 2
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("unrecognized command or PR reference \"frobnicate\"")
+        assert text.contains("dad demo")
+    }
+}
+
+test "dispatch malformed flags exit 2 with the dad prefix" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["--accent", "neon"], "/tmp", false)
+        assert exit_code(req) == 2
+        assert std.sys.Stdio.Capture.stderr_text()? == "dad: unknown --accent \"neon\". Valid: dadcore, paprika, classic, tomato, forest, plum, sky\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+// --- demo -------------------------------------------------------------------
+
+test "dispatch demo --json emits the structured report" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["demo", "--json", "--no-color"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("\"pr\"")
+        assert text.contains("\"owner\": \"workos\"")
+        assert text.contains("\"number\": 412")
+        assert text.contains("\"review\"")
+        assert text.contains("\"story\"")
+        assert text.contains("\"recap\"")
+        assert text.contains("\"round\"")
+        assert text.contains("\"threads\"")
+        assert text.contains("\"score\": 2")
+    }
+}
+
+test "dispatch demo --plain prints the non-interactive report" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["demo", "--plain", "--no-color"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("workos/authkit-node#412")
+        assert text.contains("## Verified Findings (4)")
+        assert text.contains("Score: 2/5")
+        assert text.contains("Verdict: RISKY")
+        assert text.contains("## Chapters (4)")
+        assert !text.contains(dad.brand.esc())
+    }
+}
+
+test "dispatch demo without a tty falls back to the plain report" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["demo"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("## Verified Findings (4)")
+        assert !text.contains("## Overview")
+    }
+}
+
+test "dispatch demo --plain --ascii uses ASCII art" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["demo", "--plain", "--no-color", "--ascii"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("(!~!) dad")
+        assert !text.contains(dad.brand.esc())
+    }
+}
+
+test "dispatch demo --comment emits GitHub markdown" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["demo", "--comment", "--no-color"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("## Confidence Score: 2/5")
+        assert text.contains("TL;DR (RISKY)")
+        assert text.contains("Last reviewed commit:")
+        assert text.contains("**Impact: 4/5 (high).**")
+        assert !text.contains(dad.brand.esc())
+    }
+}
+
+test "dispatch demo enforces --min-score" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        assert exit_code(dispatch_cli(["demo", "--json", "--min-score", "4"], "/tmp", false)) == 1
+    }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        assert exit_code(dispatch_cli(["demo", "--json", "--min-score", "2"], "/tmp", false)) == 0
+    }
+}
+
+test "dispatch demo --escalate-demo adds the suppressed blocker" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["demo", "--plain", "--no-color", "--escalate-demo"], "/tmp", false)
+        assert exit_code(req) == 0
+        let text = std.sys.Stdio.Capture.stdout_text()?
+        assert text.contains("## Verified Findings (5)")
+        assert text.contains("Integrity mismatch risk on lockfile bump")
+    }
+}
+
+test "dispatch demo opens the workbench with the requested tab on a tty" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli(["demo", "--tab", "recap", "--accent", "sky"], "/tmp", true)
+        let ok = match req {
+            .RunWorkbench { bundle, start_tab, accent_id, is_demo, persist_pr_key, color, .. } => {
+                start_tab == "recap" && accent_id == "sky" && is_demo && persist_pr_key is .None && bundle.review.score == 2
+                    && bundle.threads.len() == 2 && bundle.round.unresolved_threads == 2 && color
+            }
+            _ => false
+        }
+        assert ok
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+// --- bare dad ---------------------------------------------------------------
+
+test "bare dad without a tty prints usage" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli([], "/tmp", false)
+        assert exit_code(req) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == CLI_USAGE
+    }
+}
+
+test "bare dad on a tty opens the dashboard" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let req = dispatch_cli([], "/tmp", true)
+        let ok = match req {
+            .RunDashboard { sections, accent_id, cwd, .. } => {
+                sections.len() >= 2 && accent_id == "dadcore" && cwd == "/tmp"
+            }
+            _ => false
+        }
+        assert ok
+    }
+}
+
+// --- review pipeline --------------------------------------------------------
+
+test "run_review_pipeline --no-ai builds the heuristic bundle" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let snapshot = dad.fixture.build_demo_bundle(false).snapshot
+        let parsed = parse_cli_args(["--no-ai"], default_cfg())?
+        let bundle = run_review_pipeline(snapshot, parsed, "")?
+        assert bundle.review.score == 5
+        assert bundle.review.findings.len() == 0
+        assert bundle.review.head == dad.fixture.DEMO_HEAD_SHA_V1
+        assert bundle.story.chapters.len() == 5
+        assert bundle.story.narrated_sha == dad.fixture.DEMO_HEAD_SHA_V1
+        assert bundle.recap.goal.len() > 0
+        assert bundle.traces.len() == 0
+        assert bundle.threads.len() == 2
+        assert bundle.round.unresolved_threads == 2
+        assert bundle.local_state.reviewed_chapter_keys.len() == 0
+    }
+}
+
+test "run_review_pipeline writes --state atomically" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
+        let snapshot = dad.fixture.build_demo_bundle(false).snapshot
+        let parsed = parse_cli_args(["--no-ai", "--state", "/review-state.json"], default_cfg())?
+        let bundle = run_review_pipeline(snapshot, parsed, "")?
+        assert bundle.review.score == 5
+        let loaded = dad.state.load_core_state("/review-state.json")
+        match loaded {
+            .Some(state) => {
+                assert state.head == dad.fixture.DEMO_HEAD_SHA_V1
+                assert state.score == 5
+                assert state.total_files == 6
+            }
+            .None => assert false
+        }
+    }
+}

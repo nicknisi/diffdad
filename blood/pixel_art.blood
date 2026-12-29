@@ -500,9 +500,10 @@ pub fn render_pixel_art(
     if !color || ascii {
         return dad.brand.dad_portrait(mood, ascii)
     }
+    let dims = sprite_dimensions(size)
     let grid = sprite_for(size, mood)
     if grid.len() % 2 == 1 {
-        let width = grid[0].len()
+        let width = if grid.len() > 0 { grid[0].len() } else { dims.0 }
         grid.push(std.text.repeat(".", width))
     }
     let lines: Vec<str> = []

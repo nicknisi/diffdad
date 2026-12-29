@@ -156,7 +156,7 @@ priv fn bump_gist(gists: Vec<GistStat>, gist: str, at: str) -> Vec<GistStat> {
     let found = false
     for entry in gists {
         if entry.text == gist {
-            let newest = if std.text.cmp(at.clone(), entry.newest_at.clone()) is .Greater {
+            let newest = if std.text.cmp(at, entry.newest_at) is .Greater {
                 at.clone()
             } else {
                 entry.newest_at.clone()

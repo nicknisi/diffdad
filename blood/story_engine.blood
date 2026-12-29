@@ -602,7 +602,7 @@ pub fn generate_live_story(
 
 /// Same as `generate_live_story` for a callback that forwards its failures, which are then
 /// forwarded again: unparseable replies still fall back, model failures do not.
-pub fn generate_live_story_try<E>(
+priv fn generate_live_story_try<E>(
     snapshot: dad.PrSnapshot,
     review: dad.ReviewResult,
     call_model: (str, str) -> str fails E,

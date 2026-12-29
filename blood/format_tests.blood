@@ -741,10 +741,6 @@ test "inline plan dedupes open markers and validates hunk membership" {
     assert plan.items[0].body.contains("<!-- dad:111111111111 -->")
     assert plan.items[0].body.contains("**P1** · **Race on cold start**")
     assert plan.items[0].body.contains("Suggested fix: Use a promise cache.")
-
-    let items = dad.ci.build_inline_publish_plan(existing, all, fx_files())
-    assert items.len() == 1
-    assert items[0].fingerprint == "111111111111"
 }
 
 test "inline plan posts findings when nothing is open yet" {

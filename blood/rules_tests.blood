@@ -26,7 +26,7 @@ priv fn t_line(kind: str, content: str, new_line: Option<u64>) -> dad.DiffLine {
     dad.DiffLine {
         kind: kind.clone()
         content: content.clone()
-        line_number: dad.DiffLineNumber { old: .None, new: new_line.clone() }
+        line_number: dad.DiffLineNumber { old: .None, new: new_line }
     }
 }
 

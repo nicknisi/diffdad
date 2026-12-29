@@ -234,7 +234,7 @@ pub fn build_heuristic_recap(snapshot: dad.PrSnapshot, traces: Vec<dad.TraceSess
             touchpoints: touchpoints.clone()
             sketch: "${snapshot.pr.branch} -> ${snapshot.pr.base} (${snapshot.files.len()} files, ${snapshot.commits.len()} commits)"
         }
-        how_to_help: how_to_help.clone()
+        how_to_help: how_to_help
     }
 }
 

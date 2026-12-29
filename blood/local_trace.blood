@@ -172,7 +172,6 @@ pub fn parse_session_transcript(raw: str) -> ParsedTranscript {
     let ended_at = ""
     let prompts: Vec<dad.TracePrompt> = []
     let seen: Vec<str> = []
-    let collapsed: Option<str> = .None
 
     for line in raw.split("\n") {
         let trimmed = std.text.trim(line)
@@ -232,11 +231,7 @@ pub fn parse_session_transcript(raw: str) -> ParsedTranscript {
             continue
         }
         seen.push(slice.clone())
-        if collapsed is .None {
-            collapsed = .Some(collapse_ws(raw))
-        }
-        let hay = collapsed ?? ""
-        let verified = hay.contains(slice)
+        let verified = verify_prompt_in_transcript(slice, raw)
         prompts.push(dad.TracePrompt {
             text: slice
             verified: verified

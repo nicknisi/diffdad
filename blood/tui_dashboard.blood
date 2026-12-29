@@ -1,0 +1,685 @@
+namespace dad.ui.dashboard
+
+// Retained-frame tabbed PR dashboard for `dad`, built on pkg/tui + pkg/terminal + pkg/fuzzy.
+// Mirrors packages/tui/src/dashboard.ts: numbered section tabs, fuzzy PR search, PR jump input,
+// local review-state badges, help overlay, and a keybinding footer.
+
+@derive(Eq, Show)
+pub enum DashboardOutcome {
+    OpenPr(str)
+    OpenLocal
+    OpenDemo
+    EditConfig
+    Refresh
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub enum DashboardMsg {
+    Noop
+    SelectTab(u64)
+}
+
+pub struct DashboardState {
+    pub sections: Vec<dad.DashboardSection>
+    pub active_tab: u64
+    pub prs_by_section: Map<str, Vec<dad.OpenPrSummary>>
+    pub errors_by_section: Map<str, str>
+    pub local_states: Map<str, dad.LocalReviewState>
+    pub selected: u64
+    pub search_mode: bool
+    pub search_query: str
+    pub jump_mode: bool
+    pub jump_input: str
+    pub show_help: bool
+    pub accent_id: str
+    pub color: bool
+    pub ascii: bool
+    pub status_msg: str
+    pub outcome: Option<DashboardOutcome>
+}
+
+pub fn make_dashboard_state(
+    sections: Vec<dad.DashboardSection>, prs_by_section: Map<str, Vec<dad.OpenPrSummary>>,
+    errors_by_section: Map<str, str>, local_states: Map<str, dad.LocalReviewState>,
+    accent_id: str, color: bool, ascii: bool,
+) -> DashboardState {
+    let accent = if dad.brand.is_valid_accent(accent_id) { accent_id.clone() } else { "dadcore" }
+    DashboardState {
+        sections: sections.clone(), active_tab: 0, prs_by_section: prs_by_section.clone()
+        errors_by_section: errors_by_section.clone(), local_states: local_states.clone()
+        selected: 0, search_mode: false, search_query: "", jump_mode: false, jump_input: ""
+        show_help: false, accent_id: accent, color, ascii, status_msg: "", outcome: .None
+    }
+}
+
+// --- Selection & filtering --------------------------------------------------
+
+priv fn clamp_idx(sel: u64, n: u64) -> u64 {
+    if n == 0 { 0 } else if sel >= n { n - 1 } else { sel }
+}
+
+priv fn active_index(s: DashboardState) -> Option<u64> {
+    let n = s.sections.len()
+    if n == 0 || s.active_tab >= n { return .None }
+    .Some(s.active_tab)
+}
+
+@derive(Copy)
+priv struct ScoredPr {
+    score: i64
+    idx: u64
+}
+
+/// Descending fuzzy score, then ascending original index for a stable tie-break.
+priv fn cmp_scored_desc(a: ScoredPr, b: ScoredPr) -> std.Ordering {
+    if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal }
+}
+
+/// PRs for the active section, fuzzy-ranked through `pkg/fuzzy` when a search query is active.
+pub fn filtered_prs(s: DashboardState) -> Vec<dad.OpenPrSummary> {
+    let out: Vec<dad.OpenPrSummary> = []
+    let .Some(idx) = active_index(s) else { return out }
+    let .Some(prs) = s.prs_by_section.lookup(s.sections[idx].id.clone()) else { return out }
+    let query = s.search_query.trim()
+    if query.len() == 0 {
+        for p in prs {
+            out.push(p.clone())
+        }
+        return out
+    }
+    let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Insensitive)
+    let needle: [u8] = query
+    let ranked: Vec<ScoredPr> = []
+    for i in 0..prs.len() {
+        let hay = pr_search_text(prs[i])
+        let bytes: [u8] = hay
+        if matcher.score_only(needle, bytes) is .Some(score) {
+            ranked.push(ScoredPr { score, idx: i })
+        }
+    }
+    ranked.sort_by { a, b => cmp_scored_desc(a, b) }
+    for r in ranked {
+        out.push(prs[r.idx].clone())
+    }
+    out
+}
+
+// --- Text helpers -----------------------------------------------------------
+
+priv fn pr_ref(p: dad.OpenPrSummary) -> str {
+    "${p.owner}/${p.repo}#${p.number}"
+}
+
+priv fn pr_search_text(p: dad.OpenPrSummary) -> str {
+    "${p.owner}/${p.repo}#${p.number} ${p.title} ${p.author}"
+}
+
+priv fn section_title(s: DashboardState) -> str {
+    match active_index(s) {
+        .Some(idx) => dad.sanitize.sanitize_one_line(s.sections[idx].title)
+        .None => "Sections"
+    }
+}
+
+priv fn pr_count_label(total: u64, filtered: bool) -> str {
+    let out = "${total} PR"
+    if total != 1 { out.push("s") }
+    if filtered { out.push(" matched") }
+    out
+}
+
+priv fn empty_hint(filtered: bool) -> str {
+    if filtered {
+        "No PRs match this search - press Esc to clear."
+    } else {
+        "No PRs here - press r to refresh or e to edit config."
+    }
+}
+
+/// Compact local-state badge: reviewed chapters, staged drafts, and triaged findings.
+priv fn local_badge(st: dad.LocalReviewState) -> str {
+    let out = ""
+    if st.reviewed_chapter_keys.len() > 0 { out.push("${st.reviewed_chapter_keys.len()} ch") }
+    if st.staged_drafts.len() > 0 {
+        if out.len() > 0 { out.push(" / ") }
+        out.push("${st.staged_drafts.len()} drafts")
+    }
+    let triaged: u64 = 0
+    for v in st.finding_triage.values_view() {
+        if v != "open" { triaged += 1 }
+    }
+    if triaged > 0 {
+        if out.len() > 0 { out.push(" / ") }
+        out.push("${triaged} triaged")
+    }
+    out
+}
+
+priv fn local_badge_text(s: DashboardState, key: str) -> str {
+    match s.local_states.lookup(key.clone()) {
+        .Some(st) => local_badge(st)
+        .None => ""
+    }
+}
+
+priv fn help_lines() -> Vec<str> {
+    [
+        "1-9 / Tab / Shift-Tab  Switch dashboard sections"
+        "j / k or Up / Down     Move PR selection"
+        "g / G                  Jump to top / bottom"
+        "Enter                  Open the PR review workbench"
+        "/                      Fuzzy search PRs (Esc clears)"
+        "a                      Jump to a PR ref (owner/repo#123)"
+        "l                      Review the local git branch"
+        "r                      Refresh the active section"
+        "o                      Open the PR in your browser"
+        "e                      Edit ~/.config/dad/config.json"
+        "t                      Cycle the accent palette"
+        "D                      Launch the offline demo"
+        "q / Ctrl-C             Quit"
+    ]
+}
+
+// --- Rendering --------------------------------------------------------------
+
+priv fn draw_pr_row(mut v: tui.View<DashboardMsg>, s: DashboardState, p: dad.OpenPrSummary, is_sel: bool, th: tui.Theme, index: u64, pane_w: u64) {
+    let bg = if is_sel { th.selected } else { tui.Color.default() }
+    let ref_txt = pr_ref(p)
+    let overhead = ref_txt.len() + 4
+    let budget = if pane_w > overhead + 8 { pane_w - overhead } else { 8 }
+    let title = dad.sanitize.truncate_plain(p.title, budget)
+    let author = dad.sanitize.sanitize_one_line(p.author)
+    let ptr = if is_sel { "▸ " } else { "  " }
+    let local = local_badge_text(s, ref_txt.clone())
+    let row_fg = if is_sel { th.title.foreground } else { th.text.foreground }
+    v.col_keyed("pr_${index}", .{ width: .Fill, background: bg, selected: is_sel }) { mut v =>
+        v.rich(.{ width: .Fill, background: bg }) { mut v =>
+            v.span(ptr, .{ foreground: th.accent.foreground, background: bg, bold: true })
+            v.span(ref_txt, .{ foreground: th.accent.foreground, background: bg, bold: true })
+            v.span(" ", .{ background: bg })
+            v.span(title, .{ foreground: row_fg, background: bg, bold: is_sel })
+        }
+        v.rich(.{ width: .Fill, background: bg }) { mut v =>
+            v.span(ptr, .{ foreground: th.faint.foreground, background: bg })
+            v.span("@${author} +${p.additions}/-${p.deletions}", .{ foreground: th.quiet.foreground, background: bg })
+            if p.draft { v.span("  draft", .{ foreground: th.warn.foreground, background: bg }) }
+            if p.ci_status is .Some(ci) {
+                if ci == "success" { v.span("  ci:ok", .{ foreground: th.ok.foreground, background: bg }) }
+                else if ci == "failure" { v.span("  ci:fail", .{ foreground: th.danger.foreground, background: bg }) }
+                else if ci == "pending" { v.span("  ci:run", .{ foreground: th.warn.foreground, background: bg }) }
+            }
+            if p.review_decision is .Some(decision) {
+                if decision == "APPROVED" { v.span("  approved", .{ foreground: th.ok.foreground, background: bg }) }
+                else if decision == "CHANGES_REQUESTED" { v.span("  changes", .{ foreground: th.danger.foreground, background: bg }) }
+                else if decision == "REVIEW_REQUIRED" { v.span("  review", .{ foreground: th.warn.foreground, background: bg }) }
+            }
+            if p.unresolved_threads is .Some(threads) {
+                if threads > 0 { v.span("  ${threads} threads", .{ foreground: th.danger.foreground, background: bg }) }
+            }
+            if local.len() > 0 { v.span("  [${local}]", .{ foreground: th.link.foreground, background: bg }) }
+        }
+    }
+}
+
+priv fn draw_pr_list(mut v: tui.View<DashboardMsg>, s: DashboardState, list: Vec<dad.OpenPrSummary>, th: tui.Theme, viewport: u64, pane_w: u64) {
+    let total = list.len()
+    let sel = clamp_idx(s.selected, total)
+    let filtered = s.search_query.trim().len() > 0
+    let count = pr_count_label(total, filtered)
+    let heading = section_title(s)
+    v.row(.{ width: .Fill, justify: .SpaceBetween }) { mut v =>
+        v.text(heading, .{ foreground: th.title.foreground, bold: true })
+        v.text(count, .{ foreground: th.quiet.foreground, dim: true })
+    }
+    if total == 0 {
+        v.text(empty_hint(filtered), .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
+        return
+    }
+    let vp = if viewport == 0 { 1 } else { viewport }
+    let half = vp / 2
+    let start0 = if sel > half { sel - half } else { 0 }
+    let start = if start0 + vp > total && total > vp { total - vp } else { start0 }
+    let end = if start + vp < total { start + vp } else { total }
+    for i in start..end {
+        draw_pr_row(mut v, s, list[i], i == sel, th, i, pane_w)
+    }
+}
+
+priv fn draw_pr_preview(mut v: tui.View<DashboardMsg>, s: DashboardState, sel: Option<dad.OpenPrSummary>, th: tui.Theme) {
+    v.text("Preview", .{ foreground: th.title.foreground, bold: true })
+    match sel {
+        .None => {
+            v.text("Select a pull request to inspect it.", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
+        }
+        .Some(p) => {
+            let ref_txt = pr_ref(p)
+            let author = dad.sanitize.sanitize_one_line(p.author)
+            v.text(dad.sanitize.sanitize_one_line(p.title), .{ foreground: th.text.foreground, bold: true, width: .Fill })
+            v.text(ref_txt.clone(), .{ foreground: th.accent.foreground, width: .Fill })
+            v.text("@${author}  +${p.additions}/-${p.deletions}", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
+            if p.updated_at.len() > 0 { v.text("updated ${dad.sanitize.sanitize_one_line(p.updated_at)}", .{ foreground: th.faint.foreground, dim: true, width: .Fill }) }
+            if p.url.len() > 0 { v.text(dad.sanitize.sanitize_one_line(p.url), .{ foreground: th.link.foreground, width: .Fill }) }
+            v.divider(foreground: th.border, border: .Single)
+            v.text("Local review progress", .{ foreground: th.accent.foreground, bold: true })
+            let local = local_badge_text(s, ref_txt)
+            if local.len() > 0 { v.text(local, .{ foreground: th.text.foreground, width: .Fill }) }
+            else { v.text("Not opened locally yet - press Enter to start.", .{ foreground: th.quiet.foreground, dim: true, width: .Fill }) }
+        }
+    }
+}
+
+/// Bordered, horizontally padded pane used by both the PR list and the preview.
+priv fn panel_box(width: tui.Sizing, th: tui.Theme) -> tui.Box {
+    tui.Box { width, height: .Fill, border: .Rounded, border_color: th.border, padding: .x(1), clip: true }
+}
+
+priv fn dashboard_hints(cols: u64) -> Vec<tui.kit.KeyHint> {
+    let hints: Vec<tui.kit.KeyHint> = []
+    if cols >= 104 { hints.push(tui.kit.KeyHint { key: "1-9/Tab", label: "sections" }) }
+    hints.push(tui.kit.KeyHint { key: "j/k", label: "move" })
+    hints.push(tui.kit.KeyHint { key: "Enter", label: "open" })
+    hints.push(tui.kit.KeyHint { key: "/", label: "search" })
+    if cols >= 96 { hints.push(tui.kit.KeyHint { key: "a", label: "jump" }) }
+    hints.push(tui.kit.KeyHint { key: "l", label: "local" })
+    if cols >= 96 {
+        hints.push(tui.kit.KeyHint { key: "r", label: "refresh" })
+        hints.push(tui.kit.KeyHint { key: "D", label: "demo" })
+        hints.push(tui.kit.KeyHint { key: "?", label: "help" })
+    }
+    hints.push(tui.kit.KeyHint { key: "q", label: "quit" })
+    hints
+}
+
+pub fn draw_dashboard(s: DashboardState, mut v: tui.View<DashboardMsg>) {
+    let th = v.theme()
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let accent = th.accent.foreground
+    let list = filtered_prs(s)
+    let list_n = list.len()
+
+    let has_err = false
+    let err_text = ""
+    if active_index(s) is .Some(idx) {
+        if s.errors_by_section.lookup(s.sections[idx].id.clone()) is .Some(msg) {
+            has_err = true
+            err_text = msg
+        }
+    }
+
+    let mood = if has_err { "error" } else if s.search_mode || s.jump_mode { "reading" } else { "calm" }
+    let face = dad.brand.dad_face_inline(mood, s.ascii)
+    let show_search = (s.search_mode || s.search_query.trim().len() > 0) && rows >= 10
+    let show_jump = s.jump_mode && rows >= 10
+    let show_banner = (has_err || s.status_msg.trim().len() > 0) && rows >= 12
+
+    let extras = (if show_search { 1u64 } else { 0u64 }) + (if show_jump { 1u64 } else { 0u64 }) + (if show_banner { 1u64 } else { 0u64 })
+    let body_rows = if rows > 3 + extras + 2 { rows - 3 - extras } else { 5 }
+    let list_rows = if body_rows > 3 { body_rows - 3 } else { 2 }
+    let list_vp = if list_rows >= 2 { list_rows / 2 } else { 1 }
+
+    let sel_idx = clamp_idx(s.selected, list_n)
+    let sel_pr: Option<dad.OpenPrSummary> = if list_n == 0 { .None } else { .Some(list[sel_idx].clone()) }
+    let sel_label = if list_n == 0 { 0 } else { sel_idx + 1 }
+    let status_right = "${s.sections.len()} tabs / ${sel_label} of ${list_n} prs"
+
+    v.col(.{ width: .Fill, height: .Fill }) { mut v =>
+        v.row_keyed("dash_top", .{ width: .Fill, height: .fixed(1), gap: 1, background: th.raised, padding: .x(1) }) { mut v =>
+            v.text(face, .{ foreground: accent, bold: true })
+            v.text("dad", .{ foreground: accent, bold: true })
+            v.text("PR Dashboard", .{ foreground: th.title.foreground, bold: true })
+            v.spacer(.Fill, .fixed(1))
+            v.text(status_right, .{ foreground: th.quiet.foreground, dim: true })
+        }
+
+        let tabs: Vec<tui.kit.TabItem> = []
+        for i in 0..s.sections.len() {
+            let label = "${i + 1}. ${dad.sanitize.sanitize_one_line(s.sections[i].title)}"
+            tabs.push(tui.kit.TabItem { label: label })
+        }
+        tui.kit.tabs(mut v, "dash_tabs", tabs, s.active_tab)
+
+        if show_search {
+            v.row_keyed("dash_search", .{ width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1) }) { mut v =>
+                v.text("Search:", .{ foreground: accent, bold: true })
+                v.text("${dad.sanitize.sanitize_one_line(s.search_query)}_", .{ foreground: th.text.foreground, width: .Fill })
+                v.text("Enter done / Esc clear", .{ foreground: th.quiet.foreground, dim: true })
+            }
+        }
+
+        if show_jump {
+            v.row_keyed("dash_jump", .{ width: .Fill, height: .fixed(1), gap: 1, background: th.sunken, padding: .x(1) }) { mut v =>
+                v.text("Open PR:", .{ foreground: accent, bold: true })
+                v.text("${dad.sanitize.sanitize_one_line(s.jump_input)}_", .{ foreground: th.text.foreground, width: .Fill })
+                v.text("owner/repo#123 - Enter open / Esc cancel", .{ foreground: th.quiet.foreground, dim: true })
+            }
+        }
+
+        if show_banner {
+            if has_err {
+                let msg = "GitHub fetch error: ${dad.sanitize.sanitize_one_line(err_text)} - press r to retry"
+                v.text(msg, .{ foreground: th.danger.foreground, width: .Fill })
+            } else {
+                v.text(dad.sanitize.sanitize_one_line(s.status_msg), .{ foreground: th.link.foreground, width: .Fill })
+            }
+        }
+
+        v.row(.{ width: .Fill, height: .Fill }) { mut v =>
+            if cols >= 96 {
+                let list_w: u16 = ((cols * 66) / 100).to_u16()
+                let pane_w = if list_w.to_u64() > 4 { list_w.to_u64() - 4 } else { 1 }
+                v.col_keyed("dash_list", panel_box(.Fixed(list_w), th)) { mut v =>
+                    draw_pr_list(mut v, s, list, th, list_vp, pane_w)
+                }
+                v.col_keyed("dash_preview", panel_box(.Fill, th)) { mut v =>
+                    draw_pr_preview(mut v, s, sel_pr, th)
+                }
+            } else {
+                let pane_w = if cols > 4 { cols - 4 } else { 1 }
+                v.col_keyed("dash_list", panel_box(.Fill, th)) { mut v =>
+                    draw_pr_list(mut v, s, list, th, list_vp, pane_w)
+                }
+            }
+        }
+
+        tui.kit.key_hints(mut v, "dash_hints", dashboard_hints(cols))
+
+        if s.show_help {
+            let lines = help_lines()
+            let need_h = 4u64 + lines.len()
+            if rows >= need_h && cols >= 56 {
+                let bw: u16 = if cols >= 84 { 80 } else { (cols - 4).to_u16() }
+                v.overlay("dash_help", .{
+                    width: .Fixed(bw), height: .Fixed(need_h.to_u16()), background: th.overlay
+                    border: .Rounded, border_color: th.accent.foreground, padding: .x(1), anchor: .Center
+                }) { mut v =>
+                    v.text("dad Dashboard Help", .{ foreground: th.accent.foreground, bold: true })
+                    for line in lines {
+                        v.text(line, .{ foreground: th.text.foreground, width: .Fill })
+                    }
+                    v.text("Esc or ? closes help", .{ foreground: th.quiet.foreground, dim: true })
+                }
+            }
+        }
+    }
+}
+
+// --- Events -----------------------------------------------------------------
+
+priv fn is_key(ev: terminal.Event, code: u32) -> bool {
+    tui.matches_chord(tui.chord(code, 0), ev)
+}
+
+priv fn is_ctrl_key(ev: terminal.Event, code: u32) -> bool {
+    tui.matches_chord(tui.chord(code, terminal.MOD_CTRL), ev)
+}
+
+priv fn typed_char(ev: terminal.Event) -> Option<str> {
+    if ev is .Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 { return .None }
+        if code >= 0x20 && code <= 0x7e { return .Some(std.text.from_scalar(code)) }
+    }
+    .None
+}
+
+priv fn backspace(prev: str) -> str {
+    if prev.len() == 0 { return "" }
+    let cut = std.text.floor_char_boundary(prev, prev.len() - 1)
+    prev[..cut].clone()
+}
+
+priv fn push_typed(mut buf: str, ev: terminal.Event) -> bool {
+    match typed_char(ev) {
+        .Some(ch) => {
+            buf.push(ch)
+            true
+        }
+        .None => false
+    }
+}
+
+priv fn switch_tab(mut s: DashboardState, idx: u64) {
+    let n = s.sections.len()
+    if n == 0 { return }
+    s.active_tab = if idx < n { idx } else { n - 1 }
+    s.selected = 0
+    s.search_query = ""
+    s.status_msg = ""
+}
+
+priv fn cycle_tab(mut s: DashboardState, forward: bool) {
+    let n = s.sections.len()
+    if n == 0 { return }
+    let cur = if s.active_tab < n { s.active_tab } else { 0 }
+    let next = if forward { (cur + 1) % n } else { (cur + n - 1) % n }
+    switch_tab(mut s, next)
+}
+
+priv fn move_selection(mut s: DashboardState, delta: i64) {
+    let n = filtered_prs(s).len()
+    if n == 0 {
+        s.selected = 0
+        return
+    }
+    let cur = clamp_idx(s.selected, n)
+    let next = if delta < 0 {
+        let back = (-delta).to_u64()
+        if back > cur { 0 } else { cur - back }
+    } else {
+        cur + delta.to_u64()
+    }
+    s.selected = if next >= n { n - 1 } else { next }
+}
+
+priv fn jump_selection(mut s: DashboardState, bottom: bool) {
+    let n = filtered_prs(s).len()
+    if n == 0 {
+        s.selected = 0
+        return
+    }
+    s.selected = if bottom { n - 1 } else { 0 }
+}
+
+priv fn open_selected(mut s: DashboardState) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let prs = filtered_prs(s)
+    if prs.len() == 0 { return false }
+    let url = prs[clamp_idx(s.selected, prs.len())].url.clone()
+    if url.len() == 0 { return false }
+    let ok = dad.proc.open_url_in_browser(url.clone())
+    s.status_msg = if ok { "Opened ${url} in your browser" } else { "Could not open ${url}" }
+    ok
+}
+
+priv fn handle_search_key(mut s: DashboardState, ev: terminal.Event) -> Option<DashboardOutcome> {
+    if is_key(ev, terminal.KEY_ESCAPE) {
+        s.search_mode = false
+        s.search_query = ""
+        s.selected = 0
+        return .None
+    }
+    if is_key(ev, terminal.KEY_ENTER) {
+        s.search_mode = false
+        return .None
+    }
+    if is_key(ev, terminal.KEY_BACKSPACE) || is_ctrl_key(ev, 'h') {
+        let next = backspace(s.search_query)
+        s.search_query = next
+        s.selected = 0
+        return .None
+    }
+    if push_typed(mut s.search_query, ev) { s.selected = 0 }
+    .None
+}
+
+priv fn handle_jump_key(mut s: DashboardState, ev: terminal.Event) -> Option<DashboardOutcome> {
+    if is_key(ev, terminal.KEY_ESCAPE) {
+        s.jump_mode = false
+        s.jump_input = ""
+        return .None
+    }
+    if is_key(ev, terminal.KEY_ENTER) {
+        let raw = s.jump_input.trim()
+        let target = raw.clone()
+        s.jump_mode = false
+        s.jump_input = ""
+        if target.len() == 0 { return .None }
+        return .Some(.OpenPr(target))
+    }
+    if is_key(ev, terminal.KEY_BACKSPACE) {
+        let next = backspace(s.jump_input)
+        s.jump_input = next
+        return .None
+    }
+    let _ = push_typed(mut s.jump_input, ev)
+    .None
+}
+
+/// Routes one terminal event into the dashboard, mutating `s` and returning a terminal outcome.
+/// Routes one terminal event into the dashboard, mutating `s` and returning a terminal outcome.
+pub fn handle_dashboard_event(
+    mut s: DashboardState, ev: terminal.Event,
+) -> Option<DashboardOutcome> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if ev is .Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_DOWN {
+            move_selection(mut s, 1)
+        } else if kind == terminal.MOUSE_SCROLL_UP {
+            move_selection(mut s, -1)
+        }
+        return .None
+    }
+    if is_ctrl_key(ev, 'c') { return .Some(.Quit) }
+    if s.show_help {
+        if is_key(ev, 'q') { return .Some(.Quit) }
+        s.show_help = false
+        return .None
+    }
+    if s.jump_mode { return handle_jump_key(mut s, ev) }
+    if s.search_mode { return handle_search_key(mut s, ev) }
+
+    if is_key(ev, 'q') { return .Some(.Quit) }
+    if is_key(ev, '?') {
+        s.show_help = true
+        return .None
+    }
+    if is_key(ev, '/') {
+        s.search_mode = true
+        return .None
+    }
+    if is_key(ev, 'a') {
+        s.jump_mode = true
+        s.jump_input = ""
+        return .None
+    }
+    if is_key(ev, 'l') { return .Some(.OpenLocal) }
+    if is_key(ev, 'D') { return .Some(.OpenDemo) }
+    if is_key(ev, 'e') { return .Some(.EditConfig) }
+    if is_key(ev, 'r') { return .Some(.Refresh) }
+    if is_key(ev, 't') {
+        let next = dad.brand.next_accent_id(s.accent_id)
+        s.accent_id = next
+        s.status_msg = "Accent palette: ${s.accent_id}"
+        return .None
+    }
+    if is_key(ev, terminal.KEY_ESCAPE) {
+        if s.search_query.len() > 0 {
+            s.search_query = ""
+            s.selected = 0
+        }
+        s.status_msg = ""
+        return .None
+    }
+    if is_key(ev, terminal.KEY_TAB) || is_key(ev, terminal.KEY_RIGHT) {
+        cycle_tab(mut s, true)
+        return .None
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) || is_key(ev, terminal.KEY_LEFT) {
+        cycle_tab(mut s, false)
+        return .None
+    }
+    let digit_one: u8 = '1'
+    for d in 0u64..9u64 {
+        let code: u32 = (digit_one.to_u64() + d).to_u32()
+        if tui.matches_chord(tui.chord(code, 0), ev) {
+            switch_tab(mut s, d)
+            return .None
+        }
+    }
+    if is_key(ev, 'j') || is_key(ev, terminal.KEY_DOWN) {
+        move_selection(mut s, 1)
+        return .None
+    }
+    if is_key(ev, 'k') || is_key(ev, terminal.KEY_UP) {
+        move_selection(mut s, -1)
+        return .None
+    }
+    if is_key(ev, 'g') || is_key(ev, terminal.KEY_HOME) {
+        jump_selection(mut s, false)
+        return .None
+    }
+    if is_key(ev, 'G') || is_key(ev, terminal.KEY_END) {
+        jump_selection(mut s, true)
+        return .None
+    }
+    if is_key(ev, 'o') {
+        let _ = open_selected(mut s)
+        return .None
+    }
+    if is_key(ev, terminal.KEY_ENTER) {
+        let prs = filtered_prs(s)
+        if prs.len() > 0 {
+            let target = pr_ref(prs[clamp_idx(s.selected, prs.len())])
+            return .Some(.OpenPr(target))
+        }
+    }
+    .None
+}
+
+pub fn update_dashboard(mut s: DashboardState, msg: DashboardMsg) -> tui.Action {
+    match msg {
+        .Noop => .None
+        .SelectTab(idx) => {
+            switch_tab(mut s, idx)
+            .Redraw
+        }
+    }
+}
+
+priv fn dashboard_event_action(mut s: DashboardState, ev: terminal.Event) -> tui.Action needs {
+    std.sys.Process, std.sys.Env, std.sys.Fs,
+} {
+    if handle_dashboard_event(mut s, ev) is .Some(decision) {
+        s.outcome = .Some(decision)
+        .Quit
+    } else {
+        .Redraw
+    }
+}
+
+pub fn run_dashboard_tui(mut state: DashboardState) -> DashboardOutcome needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let config = tui.RunConfig { title: "dad - PR Dashboard" }
+    let rt = tui.Runtime.new<DashboardMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<DashboardMsg>(16)
+    defer std.sync.Channel.release(inbox)
+
+    let _ = tui.run(
+        mut rt,
+        mut state,
+        config,
+        wake,
+        inbox,
+        { mut st, mut v => draw_dashboard(st, mut v) },
+        { mut st, move msg => update_dashboard(mut st, msg) },
+        { mut st, ev, _ => dashboard_event_action(mut st, ev) },
+    )
+    match state.outcome {
+        .Some(decision) => decision.clone()
+        .None => .Quit
+    }
+}
