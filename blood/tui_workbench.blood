@@ -4346,8 +4346,44 @@ priv fn sync_live(mut s: WorkbenchState) needs {
 
 // --- Event handling ---------------------------------------------------------
 
+priv fn is_modifier_key_code(code: u32) -> bool {
+    (code >= 57441u32 && code <= 57454u32) || (code >= 57358u32 && code <= 57360u32)
+}
+
+priv fn is_ignored_key_event(ev: terminal.Event) -> bool {
+    match ev {
+        .Key { code, kind, .. } => kind == terminal.KEY_RELEASE || is_modifier_key_code(code)
+        _ => false
+    }
+}
+
 priv fn key(ev: terminal.Event, code: u32, mods: u8) -> bool {
-    tui.matches_chord(tui.chord(code, mods), ev)
+    if tui.matches_chord(tui.chord(code, mods), ev) {
+        return true
+    }
+    if mods == 0 && code >= 0x21u32 && code <= 0x7eu32 {
+        let is_letter = (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z')
+        if !is_letter {
+            if ev is .Key { code: ec, mods: em, kind, .. } {
+                if kind == terminal.KEY_RELEASE {
+                    return false
+                }
+                let m = em & tui.engine.KEY_MOD_MASK
+                if m == terminal.MOD_SHIFT {
+                    if ec == code {
+                        return true
+                    }
+                    if code == '?' && ec == '/' {
+                        return true
+                    }
+                    if code == '!' && ec == '1' {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn key_char(ev: terminal.Event) -> Option<str> {
@@ -4360,7 +4396,7 @@ priv fn key_char(ev: terminal.Event) -> Option<str> {
             if (mods & blocked) != 0 {
                 return .None
             }
-            if code < 32u32 || code > 0x10ffffu32 {
+            if code < 32u32 || code == 127u32 || (code >= 0xe000u32 && code <= 0xf8ffu32) || code > 0x10ffffu32 {
                 return .None
             }
             .Some(std.text.from_scalar(code))
@@ -4548,6 +4584,9 @@ priv fn request_quit(mut s: WorkbenchState, hard: bool) {
 }
 
 priv fn handle_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
+    if is_ignored_key_event(ev) {
+        return false
+    }
     if key(ev, 'c', terminal.MOD_CTRL) {
         s.exit_reason = "quit"
         s.quit_requested = true
@@ -4767,11 +4806,22 @@ priv fn handle_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
     false
 }
 
+priv fn is_passive_event(ev: terminal.Event) -> bool {
+    match ev {
+        .Key { .. } => is_ignored_key_event(ev)
+        .Mouse { kind, .. } => kind != terminal.MOUSE_SCROLL_DOWN && kind != terminal.MOUSE_SCROLL_UP
+        _ => true
+    }
+}
+
 priv fn event_action(mut s: WorkbenchState, ev: terminal.Event) -> tui.Action needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
 } {
+    if is_passive_event(ev) {
+        return .None
+    }
     let quit = handle_workbench_event(mut s, ev)
     apply_pending(mut s)
     if quit {
@@ -4804,7 +4854,7 @@ pub fn run_workbench_tui(
         state.pr_key = k.clone()
     }
     let title = "dad - ${one_line(state.snapshot.pr.title)}"
-    let config = tui.RunConfig { title, tick_ms: TICK_MS }
+    let config = tui.RunConfig { title, tick_ms: TICK_MS, kitty: false }
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<WorkbenchMsg>(16)
@@ -4878,7 +4928,7 @@ pub fn run_workbench_session(
     } else {
         "dad - ${one_line(state.snapshot.pr.title)}"
     }
-    let config = tui.RunConfig { title, tick_ms: TICK_MS }
+    let config = tui.RunConfig { title, tick_ms: TICK_MS, kitty: false }
     while true {
         let rt = tui.Runtime.new<WorkbenchMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         if state.loading {
@@ -4948,6 +4998,9 @@ priv fn session_event_action(
     std.sys.Clock,
     dad.proc.HttpClient,
 } {
+    if is_passive_event(ev) {
+        return .None
+    }
     let quit = handle_workbench_event(mut s, ev)
     flush_workbench_command(mut s, cmd_sink)
     apply_pending_live(mut s)

@@ -122,3 +122,36 @@ test "async dashboard updates tab counts, local badges, and preserves memory" {
     assert restored.pending_load.is_none()
     assert dad.ui.dashboard.filtered_prs(restored).len() == 1
 }
+
+test "dashboard handles Kitty shifted ? and keeps help open across releases and focus events" {
+    let s = dad.ui.dashboard.make_async_dashboard_state(
+        sample_sections(),
+        .None,
+        true,
+        "workos/riker",
+        "pi",
+        "/Users/nicknisi/.config/dad/config.json",
+        .None,
+        "dadcore",
+        true,
+        false,
+    )
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let kitty_qmark = terminal.Event.Key { code: '?', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: '/' }
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, kitty_qmark) is .None
+        assert s.show_help
+
+        // Key release, bare Shift, and Focus events must not dismiss help.
+        let release_qmark = terminal.Event.Key { code: '?', mods: terminal.MOD_SHIFT, kind: terminal.KEY_RELEASE, key: '/' }
+        let bare_shift = terminal.Event.Key { code: 57441u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57441u32 }
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, release_qmark) is .None
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, bare_shift) is .None
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, terminal.Event.Focus { gained: true }) is .None
+        assert s.show_help
+
+        // Esc closes help cleanly.
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, esc) is .None
+        assert !s.show_help
+    }
+}

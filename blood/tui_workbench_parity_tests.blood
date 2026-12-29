@@ -517,3 +517,36 @@ test "overview shows GitHub threads, uncovered hunks, and [/]/V range comments" 
     assert !handle_workbench_event(mut state, pkey('g', 0))
     assert state.last_command == .Some(.GenerateRecap)
 }
+
+test "workbench handles Kitty shifted ? / ! and ignores key releases and bare modifiers" {
+    let state = browsing_state()
+    // Kitty `?` arrives with MOD_SHIFT (both `code='?'` and fallback `code='/'`).
+    let kitty_qmark = terminal.Event.Key { code: '?', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: '/' }
+    assert !handle_workbench_event(mut state, kitty_qmark)
+    assert state.show_help
+
+    // Releasing `?` or pressing/releasing bare Left Shift must not dismiss Help.
+    let release_qmark = terminal.Event.Key { code: '?', mods: terminal.MOD_SHIFT, kind: terminal.KEY_RELEASE, key: '/' }
+    let bare_shift = terminal.Event.Key { code: 57441u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57441u32 }
+    assert !handle_workbench_event(mut state, release_qmark)
+    assert !handle_workbench_event(mut state, bare_shift)
+    assert state.show_help
+
+    // Real keypress dismisses Help; fallback Shift+/ re-opens it.
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_ESCAPE, 0))
+    assert !state.show_help
+    let shift_slash = terminal.Event.Key { code: '/', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: '/' }
+    assert !handle_workbench_event(mut state, shift_slash)
+    assert state.show_help
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_ESCAPE, 0))
+
+    // Kitty `!` arrives with MOD_SHIFT and cycles the demo simulation.
+    let kitty_bang = terminal.Event.Key { code: '!', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: '1' }
+    assert !handle_workbench_event(mut state, kitty_bang)
+    assert state.sim_idx == 1u64
+
+    // Bare Shift inside compose modal must not inject PUA characters into modal_input.
+    assert !handle_workbench_event(mut state, pkey('C', 0))
+    assert !handle_workbench_event(mut state, bare_shift)
+    assert state.modal_input == ""
+}
