@@ -117,7 +117,7 @@ function createSampleGitRepo(): { readonly dir: string; readonly cleanup: () => 
     ["import { a } from './a';", "import { b } from './b';", '', 'export const sum = () => a() + b();', ''].join('\n'),
   );
   git(['add', '.']);
-  git(['commit', '-m', 'Initial commit']);
+  git(['-c', 'commit.gpgsign=false', 'commit', '-m', 'Initial commit']);
 
   git(['checkout', '-b', 'feat/session-rotation']);
   writeFileSync(
@@ -140,7 +140,7 @@ function createSampleGitRepo(): { readonly dir: string; readonly cleanup: () => 
     ["import { b } from './b';", "import { a } from './a';", '', 'export const sum = () => a() + b();', ''].join('\n'),
   );
   git(['add', '.']);
-  git(['commit', '-m', 'Add session revocation check']);
+  git(['-c', 'commit.gpgsign=false', 'commit', '-m', 'Add session revocation check']);
 
   return {
     dir,
@@ -616,8 +616,14 @@ for key in [b'j', b'2', b'3', b'1', b'?', b'?', b'q']:
 
 drain(0.5)
 if proc.poll() is None:
-    os.write(master, b'Q')
-    drain(0.5)
+    try:
+        proc.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.write(master, b'Q')
+            drain(0.5)
+        except OSError:
+            pass
 if proc.poll() is None:
     proc.terminate()
     proc.wait(timeout=3)
