@@ -1,27 +1,13 @@
-import { defaultCacheDir, FakeGitHubSyncAdapter, type GitHubSyncAdapter } from './adapters.ts';
-import { createModelHost, parseBackend } from './backends.ts';
-import { dadFaceInline } from './brand.ts';
-import { ReviewDiskCache } from './cache.ts';
-import { parsePrRef } from './diff-parser.ts';
-import {
-  HeuristicReviewEngine,
-  HeuristicStoryEngine,
-  LiveRecapEngine,
-  LiveReviewEngine,
-  LiveStoryEngine,
-  withDiskCache,
-} from './engines.ts';
-import { buildDemoFixture, createDemoEngines } from './fixture.ts';
-import { GhGitHubSyncAdapter, inferRepoFromGit, LocalGitSyncAdapter, resolveGitHubToken } from './github-sync.ts';
-import { formatPlainReview } from './plain.ts';
-import { buildInlineThreads, deriveReviewRound } from './review-round.ts';
-import { sanitizeTerminalText } from './sanitize.ts';
-import type { ActiveTab } from './types.ts';
+import { execFile } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 
-/**
- * Minimal structural Pi Extension API surface (duck-typed so `packages/tui` keeps zero
- * third-party runtime dependencies and passes strict Node >= 22 pure-ESM boundary tests).
- */
+const execFileAsync = promisify(execFile);
+
+export type ActiveTab = 'overview' | 'findings' | 'recap';
+
 export interface PiCommandContext {
   readonly cwd?: string;
   readonly ui?: {
@@ -56,144 +42,76 @@ export interface PiExtensionAPI {
   }): void;
 }
 
-async function runPiReviewCommand(rawArgs: string, section: 'all' | ActiveTab, ctx: PiCommandContext): Promise<string> {
-  const cwd = ctx.cwd ?? process.cwd();
+function isExecutable(candidate: string): boolean {
+  try {
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveDadBinary(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const override = env['DAD_BIN']?.trim();
+  if (override) return override;
+
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, '..', '..', '..', 'blood', 'dad'),
+    resolve(here, '..', '..', 'blood', 'dad'),
+    join(env['HOME'] ?? '', '.local', 'bin', 'dad'),
+  ];
+  for (const candidate of candidates) {
+    if (isExecutable(candidate)) return candidate;
+  }
+  return 'dad';
+}
+
+function buildCliArgs(rawArgs: string, section: 'all' | ActiveTab): string[] {
   const tokens = rawArgs.trim().split(/\s+/).filter(Boolean);
-  const noAi = tokens.includes('--no-ai');
-  const isDemo = tokens[0] === 'demo';
-  const refArg = tokens.find((t) => !t.startsWith('--') && t !== 'demo' && t !== 'local');
-  const backendFlagIdx = tokens.indexOf('--backend');
-  const backendChoice =
-    backendFlagIdx >= 0 && tokens[backendFlagIdx + 1] ? (parseBackend(tokens[backendFlagIdx + 1]) ?? 'auto') : 'auto';
+  const out: string[] = [];
 
-  if (isDemo) {
-    const bundle = buildDemoFixture();
-    const gh = new FakeGitHubSyncAdapter(bundle.snapshot);
-    const engines = createDemoEngines(bundle);
-    const snapshot = await gh.fetchSnapshot();
-    const review = await engines.reviewEngine.runReview(snapshot);
-    const story = await engines.storyEngine.generateStory(snapshot, review);
-    const { recap, traces } = await engines.recapEngine.generateRecap(snapshot);
-    const threads = buildInlineThreads({
-      comments: snapshot.comments,
-      prAuthor: snapshot.pr.author,
-      resolutionByCommentId: snapshot.resolutionByCommentId,
-      headSha: snapshot.pr.headSha,
-      lastNarratedSha: story.narratedSha,
-      commits: snapshot.commits,
-    });
-    const round = deriveReviewRound({
-      headSha: snapshot.pr.headSha,
-      lastNarratedSha: story.narratedSha,
-      comments: snapshot.comments,
-      reviews: snapshot.reviews,
-      commits: snapshot.commits,
-      prAuthor: snapshot.pr.author,
-      resolutionByCommentId: snapshot.resolutionByCommentId,
-    });
-    return sanitizeTerminalText(
-      formatPlainReview({
-        snapshot,
-        review,
-        story,
-        recap,
-        traces,
-        threads,
-        round,
-        localState: { findingTriage: {}, reviewedChapterKeys: [], stagedDrafts: [] },
-        color: false,
-        truecolor: false,
-        ascii: false,
-        accentId: 'dadcore',
-        section,
-      }),
-    );
+  const first = tokens[0];
+  if (!first || first.startsWith('-')) {
+    out.push('local');
   }
+  out.push(...tokens);
 
-  let github: GitHubSyncAdapter;
-  if (refArg) {
-    const defaultRepo = await inferRepoFromGit(cwd);
-    const pr = parsePrRef(refArg, defaultRepo);
-    if (!pr) {
-      throw new Error(`Could not parse PR reference "${refArg}". Use owner/repo#123 or a GitHub PR URL.`);
-    }
-    const token = await resolveGitHubToken();
-    github = new GhGitHubSyncAdapter({ token, owner: pr.owner, repo: pr.repo, number: pr.number });
-  } else {
-    github = new LocalGitSyncAdapter({ cwd });
+  if (!out.includes('--plain') && !out.includes('--json') && !out.includes('--comment')) {
+    out.push('--plain');
   }
-
-  let host = null;
-  if (!noAi) {
-    try {
-      host = createModelHost({ backend: backendChoice });
-    } catch {
-      host = null;
-    }
+  if (!out.includes('--no-color')) {
+    out.push('--no-color');
   }
-  const cache = new ReviewDiskCache(defaultCacheDir());
-  const rawEngines = {
-    reviewEngine: host ? new LiveReviewEngine({ backend: host.backend, cwd, github }) : new HeuristicReviewEngine(),
-    storyEngine: host ? new LiveStoryEngine({ host, cwd }) : new HeuristicStoryEngine(),
-    recapEngine: new LiveRecapEngine({ host, github, cwd }),
-  };
-  const engines = host
-    ? withDiskCache({ cache, modelKey: `${host.backend}:${host.model ?? 'default'}`, ...rawEngines })
-    : rawEngines;
+  if (section !== 'all' && !out.includes('--tab')) {
+    out.push('--tab', section);
+  }
+  return out;
+}
 
-  const snapshot = await github.fetchSnapshot();
-  const review = await engines.reviewEngine.runReview(snapshot);
-  const story = await engines.storyEngine.generateStory(snapshot, review);
-  const { recap, traces } = await engines.recapEngine.generateRecap(snapshot);
-  const threads = buildInlineThreads({
-    comments: snapshot.comments,
-    prAuthor: snapshot.pr.author,
-    resolutionByCommentId: snapshot.resolutionByCommentId,
-    headSha: snapshot.pr.headSha,
-    lastNarratedSha: story.narratedSha,
-    commits: snapshot.commits,
+async function runDadBinary(rawArgs: string, section: 'all' | ActiveTab, ctx: PiCommandContext): Promise<string> {
+  const bin = resolveDadBinary();
+  const argv = buildCliArgs(rawArgs, section);
+  const cwd = ctx.cwd ?? process.cwd();
+  const { stdout } = await execFileAsync(bin, argv, {
+    cwd,
+    maxBuffer: 16 * 1024 * 1024,
   });
-  const round = deriveReviewRound({
-    headSha: snapshot.pr.headSha,
-    lastNarratedSha: story.narratedSha,
-    comments: snapshot.comments,
-    reviews: snapshot.reviews,
-    commits: snapshot.commits,
-    prAuthor: snapshot.pr.author,
-    resolutionByCommentId: snapshot.resolutionByCommentId,
-  });
-
-  return sanitizeTerminalText(
-    formatPlainReview({
-      snapshot,
-      review,
-      story,
-      recap,
-      traces,
-      threads,
-      round,
-      localState: { findingTriage: {}, reviewedChapterKeys: [], stagedDrafts: [] },
-      color: false,
-      truecolor: false,
-      ascii: false,
-      accentId: 'dadcore',
-      section,
-    }),
-  );
+  return stdout.trimEnd();
 }
 
 /**
  * Pi coding agent extension entrypoint for `dad`.
- * Registers `/dad`, `/review`, `/story`, `/recap`, and the `dad_review` tool.
+ * Delegates review/story/recap execution to the compiled native Blood `dad` binary.
  */
 export function registerDadExtension(pi: PiExtensionAPI): void {
   const register = (name: string, description: string, section: 'all' | ActiveTab): void => {
     pi.registerCommand(name, {
       description,
       async handler(args, ctx) {
-        ctx.ui?.setStatus?.('dad', `${dadFaceInline('reading', false)} dad reviewing...`);
+        ctx.ui?.setStatus?.('dad', '(°~°) dad reviewing...');
         try {
-          const text = await runPiReviewCommand(args, section, ctx);
+          const text = await runDadBinary(args, section, ctx);
           ctx.ui?.notify(text, 'info');
         } catch (err) {
           ctx.ui?.notify(`dad: ${err instanceof Error ? err.message : String(err)}`, 'error');
@@ -213,7 +131,7 @@ export function registerDadExtension(pi: PiExtensionAPI): void {
     name: 'dad_review',
     label: 'dad PR review',
     description:
-      'Run host-free dad code review (verified findings, martini-glass story chapters, and PR recap) on the current git branch, a GitHub PR ref, or the offline demo fixture.',
+      'Run native Blood dad code review (verified findings, martini-glass story chapters, and PR recap) on the current git branch, a GitHub PR ref, or the offline demo fixture.',
     parameters: {
       type: 'object',
       properties: {
@@ -239,7 +157,7 @@ export function registerDadExtension(pi: PiExtensionAPI): void {
           ? params['section']
           : 'all';
       const args = [target, params['noAi'] ? '--no-ai' : ''].filter(Boolean).join(' ');
-      const text = await runPiReviewCommand(args, section, ctx ?? {});
+      const text = await runDadBinary(args, section, ctx ?? {});
       return { content: [{ type: 'text', text }] };
     },
   });

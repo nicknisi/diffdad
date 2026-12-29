@@ -8,8 +8,16 @@
       "exclude-paths": ["packages/site"],
       "extra-files": [
         {
+          "type": "generic",
+          "path": "blood/package.blood"
+        },
+        {
+          "type": "generic",
+          "path": "blood/cli.blood"
+        },
+        {
           "type": "json",
-          "path": "packages/cli/package.json",
+          "path": "packages/tui/package.json",
           "jsonpath": "$.version"
         }
       ]

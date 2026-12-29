@@ -24,54 +24,61 @@ trap '
   fi
 ' EXIT
 
-# Accept only a trusted executable or Node with one absolute script, never bun or package managers.
+# Accept only a trusted executable, never package managers.
 resolve_override() {
-  local executable script
+  local executable extra
   [[ "$COMMAND" != *$'\n'* && "$COMMAND" != *$'\r'* ]] || return 1
-  read -r executable script <<< "$COMMAND"
+  read -r executable extra <<< "$COMMAND"
   case "$executable" in
-    node|dad) executable=$(type -P "$executable") || return 1 ;;
+    dad) executable=$(type -P "$executable") || return 1 ;;
   esac
-  [[ "$executable" = /* && -f "$executable" && -x "$executable" ]] || return 1
-  launcher=("$executable")
+  [[ "$executable" = /* && -f "$executable" && -x "$executable" && -z "$extra" ]] || return 1
   case "${executable##*/}" in
     npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack|bun|bunx) return 1 ;;
-    node)
-      [[ "$script" = /* && "$script" != *[[:space:]]* && -f "$script" ]] || return 1
-      launcher+=("$script")
-      ;;
-    *) [ -z "$script" ] || return 1 ;;
   esac
+  launcher=("$executable")
 }
 
-# Never ask npm to resolve a package inside the untrusted PR checkout.
+# Resolve a compiled native Blood dad binary without trusting the PR checkout.
 resolve_command() {
   if [ -n "${COMMAND:-}" ]; then
     if ! resolve_override; then
-      echo 'Unsafe or missing command. Leave it empty, use a trusted absolute executable, or use node /absolute/path/to/dist/bin.js (no bun, package managers, or extra arguments).' >&2
+      echo 'Unsafe or missing command. Leave it empty or pass a trusted absolute path to the compiled dad executable.' >&2
       exit 2
     fi
     return
   fi
 
-  local action_dir candidate node_bin
+  local action_dir candidate
   action_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-  for candidate in "$action_dir/dist/bin.js" "$action_dir/packages/tui/dist/bin.js"; do
-    if [ -f "$candidate" ]; then
-      node_bin="$(type -P node)" || { echo 'Missing node executable on PATH.' >&2; exit 2; }
-      launcher=("$node_bin" "$candidate")
+  for candidate in "$action_dir/../../blood/dad" "$action_dir/blood/dad" "$action_dir/dad"; do
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      launcher=("$candidate")
       return
     fi
   done
 
-  local pkg_spec="${DAD_ACTION_PACKAGE:-@diffdad/tui@latest}"
+  if candidate="$(type -P dad 2>/dev/null)" && [ -x "$candidate" ]; then
+    launcher=("$candidate")
+    return
+  fi
+
+  local os arch artifact url
+  os="$(uname -s)"
+  arch="$(uname -m)"
+  case "$os:$arch" in
+    Darwin:arm64) artifact='dad-darwin-arm64.tar.gz' ;;
+    Darwin:x86_64) artifact='dad-darwin-x86_64.tar.gz' ;;
+    Linux:x86_64) artifact='dad-linux-x86_64.tar.gz' ;;
+    Linux:aarch64|Linux:arm64) artifact='dad-linux-aarch64.tar.gz' ;;
+    *) echo "No prebuilt dad binary for $os/$arch" >&2; exit 2 ;;
+  esac
+
   install_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/dad-action.XXXXXXXX") || exit 2
-  (
-    cd "$install_dir" && env -i PATH="$PATH" HOME="$PWD" npm install --prefix "$PWD" \
-      --ignore-scripts --no-audit --no-fund --no-package-lock "$pkg_spec"
-  ) || exit 2
-  launcher=("$install_dir/node_modules/.bin/dad")
-  [ -x "${launcher[0]}" ] || { echo 'Missing installed dad executable.' >&2; exit 2; }
+  url="https://github.com/nicknisi/diffdad/releases/latest/download/$artifact"
+  curl -fsSL "$url" | tar -xz -C "$install_dir" || exit 2
+  launcher=("$install_dir/dad")
+  [ -x "${launcher[0]}" ] || { echo 'Missing downloaded dad executable.' >&2; exit 2; }
 }
 
 resolve_base() {

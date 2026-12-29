@@ -32,7 +32,7 @@ function runTarget(
   } = {},
 ) {
   const { cmd, argv } = targetCommand(args);
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(opts.env ?? {}) };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...opts.env };
   for (const [k, v] of Object.entries(opts.env ?? {})) {
     if (v === undefined) delete env[k];
   }
@@ -52,8 +52,11 @@ function runTarget(
   };
 }
 
-function runTsRef(args: readonly string[], opts: { readonly cwd?: string; readonly env?: Record<string, string | undefined> } = {}) {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...(opts.env ?? {}) };
+function runTsRef(
+  args: readonly string[],
+  opts: { readonly cwd?: string; readonly env?: Record<string, string | undefined> } = {},
+) {
+  const env: NodeJS.ProcessEnv = { ...process.env, ...opts.env };
   const res = spawnSync(process.execPath, [TS_BIN, ...args], {
     cwd: opts.cwd ?? REPO_ROOT,
     env,
@@ -97,7 +100,9 @@ function createSampleGitRepo(): { readonly dir: string; readonly cleanup: () => 
   writeFileSync(join(dir, 'AGENTS.md'), '# Repo Rules\n- Always validate inputs before DB writes.\n');
   writeFileSync(
     join(dir, '.greptile', 'config.json'),
-    JSON.stringify({ rules: [{ id: 'no-raw-sql', rule: 'Avoid string interpolation in SQL queries.', scope: ['src/**'] }] }),
+    JSON.stringify({
+      rules: [{ id: 'no-raw-sql', rule: 'Avoid string interpolation in SQL queries.', scope: ['src/**'] }],
+    }),
   );
   writeFileSync(
     join(dir, 'src', 'auth.ts'),
@@ -210,7 +215,20 @@ describe('A1: CLI basics, help, version, logo, config, doctor, and flag validati
   it('prints help with core commands and exits 0', () => {
     const res = runTarget(['--help']);
     assert.equal(res.status, 0, res.stderr);
-    for (const token of ['dad', 'local', 'demo', 'threads', 'post inline', 'mcp', 'config', 'doctor', 'logo', '--plain', '--json', '--comment']) {
+    for (const token of [
+      'dad',
+      'local',
+      'demo',
+      'threads',
+      'post inline',
+      'mcp',
+      'config',
+      'doctor',
+      'logo',
+      '--plain',
+      '--json',
+      '--comment',
+    ]) {
       assert.ok(res.stdout.includes(token), `expected --help to mention "${token}"`);
     }
   });
@@ -420,7 +438,12 @@ describe('A4: dad mcp stdio JSON-RPC contract and write-gate confinement', () =>
           },
           { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
           { jsonrpc: '2.0', id: 3, method: 'resources/list', params: {} },
-          { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'dad_review', arguments: { target: 'demo' } } },
+          {
+            jsonrpc: '2.0',
+            id: 4,
+            method: 'tools/call',
+            params: { name: 'dad_review', arguments: { target: 'demo' } },
+          },
           { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'dad_story', arguments: { target: 'demo' } } },
           {
             jsonrpc: '2.0',
@@ -437,14 +460,24 @@ describe('A4: dad mcp stdio JSON-RPC contract and write-gate confinement', () =>
               },
             },
           },
-          { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'dad_open_drafts', arguments: { pr: 'local' } } },
+          {
+            jsonrpc: '2.0',
+            id: 7,
+            method: 'tools/call',
+            params: { name: 'dad_open_drafts', arguments: { pr: 'local' } },
+          },
           {
             jsonrpc: '2.0',
             id: 8,
             method: 'tools/call',
             params: {
               name: 'dad_post_comment',
-              arguments: { pr: 'workos/authkit-node#412', path: 'src/sessions/refresh.ts', line: 26, body: 'Should be blocked' },
+              arguments: {
+                pr: 'workos/authkit-node#412',
+                path: 'src/sessions/refresh.ts',
+                line: 26,
+                body: 'Should be blocked',
+              },
             },
           },
         ],
@@ -458,15 +491,33 @@ describe('A4: dad mcp stdio JSON-RPC contract and write-gate confinement', () =>
       assert.equal(init.protocolVersion, '2025-03-26');
       assert.equal(init.serverInfo.name, 'dad');
 
-      const toolNames = ((byId.get(2)?.result as any).tools as any[]).map((t) => t.name);
-      for (const name of ['dad_review', 'dad_story', 'dad_recap', 'dad_dashboard', 'dad_pr_state', 'dad_triage', 'dad_threads', 'dad_open_drafts', 'dad_reply_draft']) {
+      const toolsResult = byId.get(2)?.result as { tools: { name: string }[] } | undefined;
+      assert.ok(toolsResult, 'expected tools/list result');
+      const toolNames = toolsResult.tools.map((t) => t.name);
+      for (const name of [
+        'dad_review',
+        'dad_story',
+        'dad_recap',
+        'dad_dashboard',
+        'dad_pr_state',
+        'dad_triage',
+        'dad_threads',
+        'dad_open_drafts',
+        'dad_reply_draft',
+      ]) {
         assert.ok(toolNames.includes(name), `missing MCP read/local tool ${name}`);
       }
       for (const writeName of ['dad_post_comment', 'dad_submit_review', 'dad_resolve_thread']) {
-        assert.equal(toolNames.includes(writeName), false, `write tool ${writeName} must be hidden without --allow-github-writes`);
+        assert.equal(
+          toolNames.includes(writeName),
+          false,
+          `write tool ${writeName} must be hidden without --allow-github-writes`,
+        );
       }
 
-      const resources = ((byId.get(3)?.result as any).resources as any[]).map((r) => r.uri);
+      const resResult = byId.get(3)?.result as { resources: { uri: string }[] } | undefined;
+      assert.ok(resResult, 'expected resources/list result');
+      const resources = resResult.resources.map((r) => r.uri);
       assert.deepEqual(resources, ['dad://config', 'dad://state', 'dad://doctor']);
 
       const reviewCall = byId.get(4)?.result as any;
@@ -499,7 +550,9 @@ describe('A4: dad mcp stdio JSON-RPC contract and write-gate confinement', () =>
         env,
       );
       assert.equal(withWrites.status, 0, withWrites.stderr);
-      const writeTools = ((withWrites.responses[0]?.result as any).tools as any[]).map((t) => t.name);
+      const writeToolsRes = withWrites.responses[0]?.result as { tools: { name: string }[] } | undefined;
+      assert.ok(writeToolsRes, 'expected tools/list result with writes');
+      const writeTools = writeToolsRes.tools.map((t) => t.name);
       assert.equal(writeTools.length, 12);
       for (const writeName of ['dad_post_comment', 'dad_submit_review', 'dad_resolve_thread']) {
         assert.ok(writeTools.includes(writeName), `expected ${writeName} with --allow-github-writes`);
@@ -546,19 +599,22 @@ process.stdout.write(reply + '\\n');
       );
       chmodSync(fakePi, 0o755);
 
-      const res = runTarget(['local', '--base', 'main', '--backend', 'pi', '--quick', '--no-tools', '--no-cache', '--plain', '--no-color'], {
-        cwd: repo.dir,
-        env: {
-          HOME: xdg,
-          PATH: `${binDir}:${process.env.PATH ?? ''}`,
-          GH_TOKEN: 'ghp_secret_1',
-          GITHUB_TOKEN: 'ghp_secret_2',
-          DIFFDAD_GITHUB_TOKEN: 'ghp_secret_3',
-          XDG_CONFIG_HOME: join(xdg, 'config'),
-          XDG_STATE_HOME: join(xdg, 'state'),
-          XDG_CACHE_HOME: join(xdg, 'cache'),
+      const res = runTarget(
+        ['local', '--base', 'main', '--backend', 'pi', '--quick', '--no-tools', '--no-cache', '--plain', '--no-color'],
+        {
+          cwd: repo.dir,
+          env: {
+            HOME: xdg,
+            PATH: `${binDir}:${process.env.PATH ?? ''}`,
+            GH_TOKEN: 'ghp_secret_1',
+            GITHUB_TOKEN: 'ghp_secret_2',
+            DIFFDAD_GITHUB_TOKEN: 'ghp_secret_3',
+            XDG_CONFIG_HOME: join(xdg, 'config'),
+            XDG_STATE_HOME: join(xdg, 'state'),
+            XDG_CACHE_HOME: join(xdg, 'cache'),
+          },
         },
-      });
+      );
       assert.equal(res.status, 0, res.stderr);
       assert.ok(existsSync(logPath), 'fake pi executable was never invoked');
       const captured = JSON.parse(readFileSync(logPath, 'utf8')) as {
@@ -569,7 +625,10 @@ process.stdout.write(reply + '\\n');
       assert.equal(captured.leakedTokens.GITHUB_TOKEN, null, 'GITHUB_TOKEN leaked to model subprocess');
       assert.equal(captured.leakedTokens.DIFFDAD_GITHUB_TOKEN, null, 'DIFFDAD_GITHUB_TOKEN leaked to model subprocess');
       for (const flag of ['--no-session', '--no-extensions', '--no-skills', '--no-mcp', '--no-tools']) {
-        assert.ok(captured.argv.includes(flag), `expected isolation flag ${flag} in pi argv: ${captured.argv.join(' ')}`);
+        assert.ok(
+          captured.argv.includes(flag),
+          `expected isolation flag ${flag} in pi argv: ${captured.argv.join(' ')}`,
+        );
       }
     } finally {
       repo.cleanup();
@@ -638,7 +697,11 @@ sys.exit(proc.returncode if proc.returncode is not None else 1)
       encoding: 'utf8',
       timeout: 20_000,
     });
-    assert.equal(res.status, 0, `PTY TUI exited with ${res.status}: stdout=${res.stdout.slice(-300)} stderr=${res.stderr}`);
+    assert.equal(
+      res.status,
+      0,
+      `PTY TUI exited with ${res.status}: stdout=${res.stdout.slice(-300)} stderr=${res.stderr}`,
+    );
     assert.ok(
       res.stdout.includes('Findings') || res.stdout.includes('refresh') || res.stdout.includes('authkit-node'),
       'expected rendered workbench frame output in PTY',
