@@ -1,0 +1,472 @@
+namespace dad.round
+
+// Review-round derivation: inline thread grouping, the round state machine, and the
+// live conflict notice used while composing a reply.
+//
+// Ported from packages/tui/src/review-round.ts. Timestamp comparisons go through
+// std.time.parse_rfc3339 (the equivalent of `Date.parse`) instead of raw string order so
+// offsets parse correctly; unparseable timestamps compare equal, mirroring `NaN` handling.
+
+// --- Timestamp helpers ---
+
+priv fn parse_ts(s: str) -> Option<std.time.Timestamp> {
+    let t = s.trim_view()
+    if t.len() == 0 {
+        return .None
+    }
+    let res = try std.time.parse_rfc3339(t)
+    if res is .Ok(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+priv fn ts_after(a: std.time.Timestamp, b: std.time.Timestamp) -> bool {
+    match a.cmp(b) {
+        .Greater => true
+        .Less => false
+        .Equal => false
+    }
+}
+
+/// Ordering of two ISO timestamps, `Equal` when either side is missing or unparseable.
+priv fn compare_ts(a: str, b: str) -> std.Ordering {
+    let ta = parse_ts(a)
+    let tb = parse_ts(b)
+    if ta is .None {
+        return .Equal
+    }
+    if tb is .None {
+        return .Equal
+    }
+    let .Some(x) = ta else { return .Equal }
+    let .Some(y) = tb else { return .Equal }
+    x.cmp(y)
+}
+
+/// Descending-by-creation comparator used to pick the newest incoming comment.
+priv fn compare_ts_desc(a: dad.PrComment, b: dad.PrComment) -> std.Ordering {
+    compare_ts(b.created_at, a.created_at)
+}
+
+/// The later of two optional timestamps.
+priv fn max_ts(cur: Option<std.time.Timestamp>, next: Option<std.time.Timestamp>) -> Option<std.time.Timestamp> {
+    if next is .None {
+        return cur
+    }
+    if cur is .None {
+        return next
+    }
+    let .Some(a) = cur else { return next }
+    let .Some(b) = next else { return cur }
+    if ts_after(b, a) { .Some(b) } else { .Some(a) }
+}
+
+/// True when both timestamps exist and `a` is strictly later than `b`.
+priv fn ts_strictly_after(a: Option<std.time.Timestamp>, b: Option<std.time.Timestamp>) -> bool {
+    if a is .None {
+        return false
+    }
+    let .Some(x) = a else { return false }
+    if b is .None {
+        return false
+    }
+    let .Some(y) = b else { return false }
+    ts_after(x, y)
+}
+
+/// The `submitted_at` of a review when it has one.
+priv fn review_submitted_at(r: Option<dad.PrReview>) -> Option<str> {
+    let .Some(rev) = r else { return .None }
+    if rev.submitted_at.len() == 0 {
+        return .None
+    }
+    .Some(rev.submitted_at.clone())
+}
+
+// --- Comment threading ---
+
+priv fn comment_index_map(comments: Vec<dad.PrComment>) -> Map<i64, u64> {
+    let m: Map<i64, u64> = Map.new()
+    let i: u64 = 0
+    for c in comments {
+        m.insert(c.id, i)
+        i = i + 1
+    }
+    m
+}
+
+/// Walk `in_reply_to_id` links up to the thread root, guarding against cycles.
+priv fn root_comment_index(comments: Vec<dad.PrComment>, by_id: Map<i64, u64>, start: u64) -> u64 {
+    let cur = start
+    let seen: Vec<i64> = []
+    let .Some(first) = comments.get_view(start) else { return start }
+    let cur_id = first.id
+    let cur_parent = first.in_reply_to_id.clone()
+    loop {
+        let parent = match cur_parent {
+            .Some(p) => p
+            .None => break
+        }
+        if seen.contains(cur_id) {
+            break
+        }
+        seen.push(cur_id)
+        let next = by_id.get_cloned(parent)
+        if next is .None {
+            break
+        }
+        let .Some(ni) = next else { break }
+        cur = ni
+        let .Some(nc) = comments.get_view(ni) else { break }
+        cur_id = nc.id
+        cur_parent = nc.in_reply_to_id.clone()
+    }
+    cur
+}
+
+/// Group inline PR comments into root threads, applying GraphQL thread resolution first
+/// and falling back to the author-last-word heuristic when absent.
+pub fn build_inline_threads(
+    comments: Vec<dad.PrComment>,
+    pr_author: str,
+    resolution_by_comment_id: Map<str, dad.ThreadResolution>,
+    head_sha: str,
+    last_narrated_sha: str,
+    commits: Vec<dad.PrCommit>,
+) -> Vec<dad.InlineThread> {
+    let by_id = comment_index_map(comments)
+
+    // Group members by root comment id, remembering first-encounter order of the roots.
+    let groups: Map<i64, Vec<dad.PrComment>> = Map.new()
+    let order: Vec<i64> = []
+    let i: u64 = 0
+    while i < comments.len() {
+        let ri = root_comment_index(comments, by_id, i)
+        let .Some(root) = comments.get_view(ri) else {
+            i = i + 1
+            continue
+        }
+        if root.path is .None {
+            i = i + 1
+            continue
+        }
+        let .Some(member) = comments.get_view(i) else {
+            i = i + 1
+            continue
+        }
+        groups.push_entry(root.id, member.to_owned())
+        if !order.contains(root.id) {
+            order.push(root.id)
+        }
+        i = i + 1
+    }
+
+    let newest_push: Option<std.time.Timestamp> = max_push_time(commits)
+    let head_moved = last_narrated_sha.len() > 0 && last_narrated_sha != head_sha
+
+    let threads: Vec<dad.InlineThread> = []
+    for root_id in order {
+        let members: Vec<dad.PrComment> = match groups.get_cloned(root_id) {
+            .Some(m) => m
+            .None => []
+        }
+        if members.len() == 0 {
+            continue
+        }
+        let sorted = members
+        sorted.sort_by(|a, b| compare_ts(a.created_at, b.created_at))
+        let .Some(root) = sorted.get_view(0) else { continue }
+        let .Some(last) = sorted.get_view(sorted.len() - 1) else { continue }
+
+        let has_graphql = false
+        let graphql_resolved = false
+        let node_id: Option<str> = .None
+        let k: u64 = 0
+        while k < sorted.len() {
+            let .Some(c) = sorted.get_view(k) else {
+                k = k + 1
+                continue
+            }
+            let key = "${c.id}"
+            let mapped = resolution_by_comment_id.lookup(key)
+            if mapped is .Some(_) {
+                let .Some(r) = mapped else {
+                    k = k + 1
+                    continue
+                }
+                has_graphql = true
+                if r.is_resolved {
+                    graphql_resolved = true
+                }
+                if node_id is .None && r.thread_node_id.len() > 0 {
+                    node_id = .Some(r.thread_node_id.clone())
+                }
+            }
+            k = k + 1
+        }
+
+        let is_resolved = if has_graphql {
+            graphql_resolved
+        } else {
+            last.author == pr_author
+        }
+        let carried_over = head_moved && !is_resolved && carried_by_time(newest_push, parse_ts(root.created_at))
+
+        threads.push(dad.InlineThread {
+            root_id: root.id
+            thread_node_id: node_id
+            path: root.path.clone() ?? ""
+            line: root.line
+            side: root.side.clone() ?? "RIGHT"
+            comments: sorted
+            is_resolved: is_resolved
+            resolved_by: if has_graphql { "graphql" } else { "heuristic" }
+            carried_over: carried_over
+        })
+    }
+
+    threads.sort_by(|a, b| thread_order(a, b))
+    threads
+}
+
+/// A thread carries over when its root predates the newest push; without commit timestamps
+/// every unresolved thread is treated as predating the push that triggered regeneration.
+priv fn carried_by_time(
+    newest_push: Option<std.time.Timestamp>,
+    root_time: Option<std.time.Timestamp>,
+) -> bool {
+    if newest_push is .None {
+        return true
+    }
+    let .Some(push) = newest_push else { return false }
+    let .Some(root) = root_time else { return false }
+    ts_after(push, root)
+}
+
+priv fn max_push_time(commits: Vec<dad.PrCommit>) -> Option<std.time.Timestamp> {
+    let newest: Option<std.time.Timestamp> = .None
+    for c in commits {
+        newest = max_ts(newest, parse_ts(c.date))
+    }
+    newest
+}
+
+/// Sort threads by path, then new-side line, then root id, as the TUI renders them.
+priv fn thread_order(a: dad.InlineThread, b: dad.InlineThread) -> std.Ordering {
+    match std.text.cmp(a.path, b.path) {
+        .Less => .Less
+        .Greater => .Greater
+        .Equal => {
+            let la = a.line ?? 0
+            let lb = b.line ?? 0
+            if la < lb {
+                .Less
+            } else if la > lb {
+                .Greater
+            } else if a.root_id < b.root_id {
+                .Less
+            } else if a.root_id > b.root_id {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+}
+
+// --- Round state ---
+
+/// Latest submitted review (highest `submitted_at`; ties resolved in list order).
+priv fn pick_latest(reviews: Vec<dad.PrReview>) -> Option<dad.PrReview> {
+    let chosen: Option<dad.PrReview> = .None
+    let chosen_ts: Option<std.time.Timestamp> = .None
+    for r in reviews {
+        let ts = parse_ts(r.submitted_at)
+        if ts is .None {
+            continue
+        }
+        let replace = if chosen_ts is .None {
+            true
+        } else {
+            let .Some(next) = ts else { continue }
+            let .Some(prev) = chosen_ts else { continue }
+            match next.cmp(prev) {
+                .Less => false
+                .Equal => true
+                .Greater => true
+            }
+        }
+        if replace {
+            chosen = .Some(r.clone())
+            chosen_ts = ts
+        }
+    }
+    chosen
+}
+
+/// Pure review-round derivation. `PENDING` and `DISMISSED` reviews carry no decision and are
+/// ignored. Precedence: `draft` > `ready-for-re-review` > `changes-requested` > `approved` >
+/// `awaiting-review` — a fresh push is the most time-sensitive signal and wins even when
+/// changes were requested, because the diff the reviewer saw is now stale.
+///
+/// The TUI's `updated-since-review` is reported here as `ready-for-re-review` (the name in
+/// dad.ReviewRound) and a lone approval is surfaced as `approved` instead of falling through to
+/// `awaiting-review`, matching the documented state set.
+pub fn derive_review_round(
+    head_sha: str,
+    last_narrated_sha: str,
+    comments: Vec<dad.PrComment>,
+    reviews: Vec<dad.PrReview>,
+    commits: Vec<dad.PrCommit>,
+    pr_author: str,
+    resolution_by_comment_id: Map<str, dad.ThreadResolution>,
+    is_draft: bool,
+) -> dad.ReviewRound {
+    let threads = build_inline_threads(
+        comments,
+        pr_author,
+        resolution_by_comment_id,
+        head_sha,
+        last_narrated_sha,
+        commits,
+    )
+
+    let unresolved_threads: u64 = 0
+    let carried_over_threads: u64 = 0
+    for t in threads {
+        if !t.is_resolved {
+            unresolved_threads = unresolved_threads + 1
+        }
+        if t.carried_over {
+            carried_over_threads = carried_over_threads + 1
+        }
+    }
+
+    let submitted: Vec<dad.PrReview> = []
+    for r in reviews {
+        if r.state == "PENDING" || r.state == "DISMISSED" {
+            continue
+        }
+        if r.submitted_at.len() == 0 {
+            continue
+        }
+        submitted.push(r.clone())
+    }
+
+    let newest_review: Option<std.time.Timestamp> = .None
+    let latest_changes_requested: Option<std.time.Timestamp> = .None
+    let latest_approved: Option<std.time.Timestamp> = .None
+    for r in submitted {
+        let ts = parse_ts(r.submitted_at)
+        newest_review = max_ts(newest_review, ts)
+        if r.state == "CHANGES_REQUESTED" {
+            latest_changes_requested = max_ts(latest_changes_requested, ts)
+        }
+        if r.state == "APPROVED" {
+            latest_approved = max_ts(latest_approved, ts)
+        }
+    }
+
+    let changes_requested = if latest_changes_requested is .None {
+        false
+    } else if latest_approved is .None {
+        true
+    } else {
+        ts_strictly_after(latest_changes_requested, latest_approved)
+    }
+
+    let newest_push = max_push_time(commits)
+    let pushed_since_review = ts_strictly_after(newest_push, newest_review)
+    let renarrating = last_narrated_sha.len() > 0 && last_narrated_sha != head_sha && newest_review is .Some(_)
+    let updated_since_review = pushed_since_review || renarrating
+
+    let state = if is_draft {
+        "draft"
+    } else if updated_since_review {
+        "ready-for-re-review"
+    } else if changes_requested {
+        "changes-requested"
+    } else if latest_approved is .Some(_) {
+        "approved"
+    } else {
+        "awaiting-review"
+    }
+
+    let last_review_submitted_at = review_submitted_at(pick_latest(submitted))
+
+    dad.ReviewRound {
+        state: state
+        unresolved_threads: unresolved_threads
+        carried_over_threads: carried_over_threads
+        last_review_submitted_at: last_review_submitted_at
+    }
+}
+
+// --- Live conflict detection ---
+
+priv fn find_thread_index(threads: Vec<dad.InlineThread>, root_id: i64) -> Option<u64> {
+    let i: u64 = 0
+    for t in threads {
+        if t.root_id == root_id {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Detect whether a sync brought a new comment onto the thread the reviewer is replying to.
+/// Returns a ready-to-show notice for the newest such comment, or `.None` when the thread is
+/// quiet — in which case the in-progress reply draft stays untouched.
+pub fn detect_reply_conflict(
+    before: Vec<dad.InlineThread>,
+    after: Vec<dad.InlineThread>,
+    thread_root_id: i64,
+) -> Option<str> {
+    let target_idx = find_thread_index(after, thread_root_id)
+    let .Some(ti) = target_idx else { return .None }
+    let .Some(thread) = after.get_view(ti) else { return .None }
+
+    // Comment ids this thread already carried before the sync.
+    let prev_ids: Set<i64> = Set.new()
+    let b: u64 = 0
+    while b < before.len() {
+        let .Some(prev) = before.get_view(b) else {
+            b = b + 1
+            continue
+        }
+        if prev.root_id == thread_root_id {
+            let m: u64 = 0
+            while m < prev.comments.len() {
+                let .Some(pc) = prev.comments.get_view(m) else {
+                    m = m + 1
+                    continue
+                }
+                prev_ids.insert(pc.id)
+                m = m + 1
+            }
+        }
+        b = b + 1
+    }
+
+    let incoming: Vec<dad.PrComment> = []
+    let k: u64 = 0
+    while k < thread.comments.len() {
+        let .Some(c) = thread.comments.get_view(k) else {
+            k = k + 1
+            continue
+        }
+        if !prev_ids.contains(c.id) {
+            incoming.push(c.to_owned())
+        }
+        k = k + 1
+    }
+    if incoming.len() == 0 {
+        return .None
+    }
+
+    incoming.sort_by(|a, b| compare_ts_desc(a, b))
+    let .Some(newest) = incoming.get_view(0) else { return .None }
+    .Some("@${newest.author} replied on this thread: ${newest.body}")
+}

@@ -1,0 +1,294 @@
+namespace dad.brand
+
+// --- Palette types ----------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+pub struct AccentPalette {
+    pub id: str
+    pub name: str
+    pub primary: Rgb
+    pub secondary: Rgb
+    pub muted: Rgb
+    pub ansi16_fg: str
+}
+
+// --- Small helpers ----------------------------------------------------------
+
+/// ASCII ESC (U+001B) as an owned string so escape sequences can be composed safely.
+pub fn esc() -> str {
+    std.text.from_scalar(27)
+}
+
+pub fn tagline() -> str {
+    "Measure twice, merge once."
+}
+
+pub fn spaces(n: u64) -> str {
+    std.text.repeat(" ", n)
+}
+
+priv fn scale(channel: u8, pct: u64) -> u8 {
+    ((channel.to_u64() * pct) / 100).to_u8()
+}
+
+/// Pads `s` on the right with spaces until it is `width` codepoints wide.
+pub fn pad_end(s: str, width: u64) -> str {
+    let cols = dad.sanitize.visible_width(s)
+    if cols >= width {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(s.len() + (width - cols))
+    out.push(s)
+    out.push(spaces(width - cols))
+    out
+}
+
+// --- Accent palettes --------------------------------------------------------
+
+priv fn palette(id: str, name: str, r: u8, g: u8, b: u8, ansi16_fg: str) -> AccentPalette {
+    AccentPalette {
+        id: id.clone()
+        name: name.clone()
+        primary: Rgb { r: r, g: g, b: b }
+        secondary: Rgb { r: scale(r, 60), g: scale(g, 60), b: scale(b, 60) }
+        muted: Rgb { r: scale(r, 24), g: scale(g, 24), b: scale(b, 24) }
+        ansi16_fg: ansi16_fg.clone()
+    }
+}
+
+pub fn all_accents() -> Vec<AccentPalette> {
+    [
+        palette("dadcore", "Dadcore", 255, 122, 69, "33"),
+        palette("paprika", "Paprika", 242, 114, 62, "33"),
+        palette("classic", "Iris", 118, 120, 237, "35"),
+        palette("tomato", "Tomato", 224, 94, 75, "31"),
+        palette("forest", "Forest", 82, 168, 120, "32"),
+        palette("plum", "Plum", 164, 122, 206, "35"),
+        palette("sky", "Sky", 92, 164, 220, "36"),
+    ]
+}
+
+pub fn valid_accent_ids() -> Vec<str> {
+    ["dadcore", "paprika", "classic", "tomato", "forest", "plum", "sky"]
+}
+
+pub fn is_valid_accent(id: str) -> bool {
+    for candidate in valid_accent_ids() {
+        if candidate == id {
+            return true
+        }
+    }
+    false
+}
+
+pub fn get_accent_palette(id: str) -> AccentPalette {
+    let all = all_accents()
+    for i in 0..all.len() {
+        let entry = all[i].clone()
+        if entry.id == id {
+            return entry
+        }
+    }
+    all[0].clone()
+}
+
+pub fn next_accent_id(current: str) -> str {
+    let ids = valid_accent_ids()
+    let n = ids.len()
+    for i in 0..n {
+        if ids[i].clone() == current {
+            return ids[(i + 1) % n].clone()
+        }
+    }
+    ids[0].clone()
+}
+
+// --- Moods & faces ----------------------------------------------------------
+
+/// Single-line dad kaomoji for headers, footers, and compact layouts.
+pub fn dad_face_inline(mood: str, ascii: bool) -> str {
+    dad_face_inline_tick(mood, ascii, 0)
+}
+
+/// Single-line dad kaomoji where the animation frame is chosen by `tick`.
+pub fn dad_face_inline_tick(mood: str, ascii: bool, tick: u64) -> str {
+    if ascii {
+        if mood == "wink" {
+            return "(o~^)"
+        }
+        if mood == "blocker" {
+            return "(!~!)"
+        }
+        if mood == "reading" {
+            if tick % 2 == 0 {
+                return "(o~o)"
+            }
+            return "(°~°)"
+        }
+        if mood == "syncing" {
+            if tick % 2 == 0 {
+                return "(O~O)"
+            }
+            return "(o~o)"
+        }
+        if mood == "error" {
+            return "(x_x)"
+        }
+        return "(o~o)"
+    }
+    if mood == "wink" {
+        return "(◎≈^)"
+    }
+    if mood == "blocker" {
+        return "(ಠ≈ಠ)"
+    }
+    if mood == "reading" {
+        if tick % 3 == 0 {
+            return "(◔≈◔)"
+        }
+        if tick % 3 == 1 {
+            return "(◑≈◑)"
+        }
+        return "(◐≈◐)"
+    }
+    if mood == "syncing" {
+        if tick % 2 == 0 {
+            return "(◉≈◉)"
+        }
+        return "(◎≈◎)"
+    }
+    if mood == "error" {
+        return "(×_×)"
+    }
+    return "(◎≈◎)"
+}
+
+/// Three-line DadMark portrait used for `--no-color`, `--ascii`, and short terminals.
+pub fn dad_portrait(mood: str, ascii: bool) -> Vec<str> {
+    if ascii {
+        if mood == "wink" {
+            return ["  .---.  ", " (-o-^-) *", "  \\=u=/  "]
+        }
+        if mood == "blocker" {
+            return ["  .---.  ", " (-!-!-) ", "  \\=^=/  "]
+        }
+        if mood == "reading" {
+            return ["  .---.  ", " (-o-o-) ", "  \\=~=/  "]
+        }
+        if mood == "syncing" {
+            return ["  .---.  ", " (-O-O-) ", "  \\=^=/  "]
+        }
+        if mood == "error" {
+            return ["  .---.  ", " (-x-x-) ", "  \\---/  "]
+        }
+        return ["  .---.  ", " (-o-o-) ", "  \\=^=/  "]
+    }
+    if mood == "wink" {
+        return ["  ╭───╮  ", " ─(◎─^)─ *", "  ╰═u═╯  "]
+    }
+    if mood == "blocker" {
+        return ["  ╭───╮  ", " ─(ಠ─ಠ)─ ", "  ╰═^═╯  "]
+    }
+    if mood == "reading" {
+        return ["  ╭───╮  ", " ─(◔─◔)─ ", "  ╰═~═╯  "]
+    }
+    if mood == "syncing" {
+        return ["  ╭───╮  ", " ─(◉─◉)─ ", "  ╰═^═╯  "]
+    }
+    if mood == "error" {
+        return ["  ╭───╮  ", " ─(×─×)─ ", "  ╰───╯  "]
+    }
+    return ["  ╭───╮  ", " ─(◎─◎)─ ", "  ╰═^═╯  "]
+}
+
+/// Resolve the dad mood from review/sync state. Celebration wins, then loading,
+/// then hard errors, then blockers, then a perfect score.
+pub fn dad_mood_for(score: u64, has_blockers: bool, loading: bool, has_error: bool, approved: bool) -> str {
+    if approved {
+        return "wink"
+    }
+    if loading {
+        return "reading"
+    }
+    if has_error {
+        return "error"
+    }
+    if has_blockers {
+        return "blocker"
+    }
+    if score >= 5 {
+        return "wink"
+    }
+    "calm"
+}
+
+// --- Styling ----------------------------------------------------------------
+
+/// SGR prefix for a foreground color, respecting `--no-color` and `--ansi16`.
+/// Returns an empty string when color is disabled, so it composes with `style_wrap`.
+pub fn fg_rgb(rgb: Rgb, color: bool, truecolor: bool, ansi16_fallback: str) -> str {
+    if !color {
+        return ""
+    }
+    let e = esc()
+    if truecolor {
+        return "${e}[38;2;${rgb.r};${rgb.g};${rgb.b}m"
+    }
+    if ansi16_fallback.len() == 0 {
+        return ""
+    }
+    "${e}[${ansi16_fallback}m"
+}
+
+/// Wrap `text` in a precomputed SGR prefix plus a reset (identity when `color` is false).
+pub fn style_wrap(text: str, prefix: str, color: bool) -> str {
+    if !color || prefix.len() == 0 {
+        return text.clone()
+    }
+    let out = std.text.with_capacity(text.len() + prefix.len() + 4)
+    out.push(prefix)
+    out.push(text)
+    out.push(esc())
+    out.push("[0m")
+    out
+}
+
+pub fn bold(text: str, color: bool) -> str {
+    if !color {
+        return text.clone()
+    }
+    let e = esc()
+    "${e}[1m${text}${e}[0m"
+}
+
+pub fn dim(text: str, color: bool) -> str {
+    if !color {
+        return text.clone()
+    }
+    let e = esc()
+    "${e}[2m${text}${e}[0m"
+}
+
+pub fn accent_fg(text: str, accent: AccentPalette, color: bool, truecolor: bool) -> str {
+    if !color {
+        return text.clone()
+    }
+    style_wrap(text, fg_rgb(accent.primary, color, truecolor, accent.ansi16_fg), color)
+}
+
+pub fn accent_bold(text: str, accent: AccentPalette, color: bool, truecolor: bool) -> str {
+    if !color {
+        return text.clone()
+    }
+    let e = esc()
+    if truecolor {
+        return "${e}[1;38;2;${accent.primary.r};${accent.primary.g};${accent.primary.b}m${text}${e}[0m"
+    }
+    "${e}[1;${accent.ansi16_fg}m${text}${e}[0m"
+}

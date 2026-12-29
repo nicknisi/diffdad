@@ -1,0 +1,472 @@
+namespace dad.config
+
+// Port of packages/tui/src/config.ts: JSONC config loading, dashboard section building,
+// and the text summary printed by `dad config`.
+
+pub struct LoadedConfig {
+    pub config: dad.DadConfig
+    pub path: str
+    pub exists: bool
+}
+
+pub fn starter_config_text() -> str {
+    "{\n  // Warm dad accent: dadcore, classic, paprika, tomato, forest, plum, sky\n  \"accent\": \"dadcore\",\n  // Model backend: auto, pi, claude, codex, anthropic, openai\n  \"backend\": \"auto\",\n  // Background GitHub poll cadence in seconds while viewing a PR (0 disables)\n  \"pollSeconds\": 30,\n  // Keep built-in Needs Review, Assigned, and This Repo tabs alongside custom sections\n  \"includeDefaults\": true,\n  // Custom dashboard tabs using standard GitHub PR search qualifiers.\n  // \"is:pr is:open\" is added automatically unless you specify is:closed or is:merged.\n  \"sections\": [\n    {\n      \"title\": \"My PRs\",\n      \"query\": \"author:@me\"\n    }\n    // Example team/org filters:\n    // { \"title\": \"Org Ready\", \"query\": \"org:workos -author:@me draft:false\" },\n    // { \"title\": \"Recently Merged\", \"query\": \"author:@me is:merged\" }\n  ]\n}\n"
+}
+
+fn empty_config() -> dad.DadConfig {
+    dad.DadConfig {
+        accent: .None
+        backend: .None
+        model: .None
+        thinking: .None
+        poll_seconds: .None
+        include_default_sections: .None
+        sections: .None
+    }
+}
+
+fn is_valid_accent(v: str) -> bool {
+    v == "dadcore" || v == "paprika" || v == "classic" || v == "tomato" || v == "forest" || v == "plum" || v == "sky"
+}
+
+fn is_valid_backend(v: str) -> bool {
+    v == "auto" || v == "pi" || v == "claude" || v == "codex" || v == "anthropic" || v == "openai"
+}
+
+/// Strips `//` line comments and `/* ... */` block comments from JSONC while keeping string
+/// literals (including `https://...` URLs) completely intact.
+pub fn strip_json_comments(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let bytes: [u8] = raw
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let ch = bytes[i]
+        let next_b: u8 = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 }
+        if in_string {
+            out.push_byte(ch)
+            if escaped {
+                escaped = false
+            } else if ch == '\\' {
+                escaped = true
+            } else if ch == '"' {
+                in_string = false
+            }
+            i = i + 1
+            continue
+        }
+        if ch == '"' {
+            in_string = true
+            out.push_byte(ch)
+            i = i + 1
+            continue
+        }
+        if ch == '/' && next_b == '/' {
+            i = i + 2
+            while i < bytes.len() && bytes[i] != '\n' {
+                i = i + 1
+            }
+            continue
+        }
+        if ch == '/' && next_b == '*' {
+            i = i + 2
+            while i < bytes.len() {
+                if bytes[i] == '*' && i + 1 < bytes.len() && bytes[i + 1] == '/' {
+                    break
+                }
+                if bytes[i] == '\n' {
+                    out.push_byte('\n')
+                }
+                i = i + 1
+            }
+            i = i + 2
+            continue
+        }
+        out.push_byte(ch)
+        i = i + 1
+    }
+    out.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+fn slugify(s: str) -> str {
+    let low = std.text.ascii_lower_str(s)
+    let out = ""
+    let bytes: [u8] = low
+    let last_dash = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        let keep = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if keep {
+            out.push_byte(b)
+            last_dash = false
+        } else if !last_dash && out.len() > 0 {
+            out.push_byte('-')
+            last_dash = true
+        }
+        i = i + 1
+    }
+    while out.len() > 0 && out.ends_with("-") {
+        out = out[..out.len() - 1].clone()
+    }
+    out
+}
+
+fn section_id_from_title(idx: u64, title: str) -> str {
+    let slug = slugify(title)
+    if slug.len() == 0 {
+        return "custom-${idx}"
+    }
+    "custom-${idx}-${slug}"
+}
+
+fn parse_section_list(cursor: std.json.Cursor) -> Option<Vec<dad.DashboardSection>> {
+    let primary = cursor.opt_field("sections") catch { std.json.Bad { .. } => .None }
+    let found: Option<std.json.Cursor> = match primary {
+        .Some(a) => .Some(a)
+        .None => cursor.opt_field("filters") catch { std.json.Bad { .. } => .None }
+    }
+    let .Some(arr) = found else { return .None }
+    let out: Vec<dad.DashboardSection> = []
+    let idx: u64 = 0
+    let it = arr
+    loop {
+        let elem = it.next_elem() catch { std.json.Bad { .. } => break }
+        if elem is .Some(e) {
+            let title_o = e.opt_str("title") catch { std.json.Bad { .. } => .None }
+            let query_o = e.opt_str("query") catch { std.json.Bad { .. } => .None }
+            if title_o is .Some(t) {
+                if query_o is .Some(q) {
+                    let t2 = t.trim()
+                    let q2 = q.trim()
+                    if t2.len() > 0 && q2.len() > 0 {
+                        let id_o = e.opt_str("id") catch { std.json.Bad { .. } => .None }
+                        let id = match id_o {
+                            .Some(x) => x
+                            .None => section_id_from_title(idx, t2)
+                        }
+                        out.push(dad.DashboardSection { id, title: t2.clone(), query: q2.clone() })
+                        idx = idx + 1
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    if out.len() == 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Parses JSONC config text, ignoring unknown keys and dropping invalid values instead of failing.
+pub fn parse_config_text(raw: str) -> dad.DadConfig {
+    let cleaned = strip_json_comments(raw).trim()
+    if cleaned.len() == 0 {
+        return empty_config()
+    }
+    let bytes: [u8] = cleaned
+    let cursor = std.json.Cursor.new(bytes)
+
+    let accent_o = cursor.opt_str("accent") catch { std.json.Bad { .. } => .None }
+    let accent: Option<str> = match accent_o {
+        .Some(v) => {
+            let low = std.text.ascii_lower_str(v.trim())
+            if is_valid_accent(low) { .Some(low) } else { .None }
+        }
+        .None => .None
+    }
+
+    let backend_o = cursor.opt_str("backend") catch { std.json.Bad { .. } => .None }
+    let backend: Option<str> = match backend_o {
+        .Some(v) => {
+            let low = std.text.ascii_lower_str(v.trim())
+            if is_valid_backend(low) { .Some(low) } else { .None }
+        }
+        .None => .None
+    }
+
+    let model_o = cursor.opt_str("model") catch { std.json.Bad { .. } => .None }
+    let model: Option<str> = match model_o {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        }
+        .None => .None
+    }
+    let thinking_o = cursor.opt_str("thinking") catch { std.json.Bad { .. } => .None }
+    let thinking: Option<str> = match thinking_o {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        }
+        .None => .None
+    }
+    let poll_seconds = cursor.opt_u64("pollSeconds") catch { std.json.Bad { .. } => .None }
+    let include_defaults = cursor.opt_bool("includeDefaults") catch { std.json.Bad { .. } => .None }
+    let sections = parse_section_list(cursor)
+
+    dad.DadConfig {
+        accent: accent
+        backend: backend
+        model: model
+        thinking: thinking
+        poll_seconds: poll_seconds
+        include_default_sections: include_defaults
+        sections: sections
+    }
+}
+
+/// Resolves `$XDG_CONFIG_HOME/dad/config.json` (default `~/.config/dad/config.json`).
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    dad.proc.xdg_config_path()
+}
+
+pub fn load_config() -> LoadedConfig needs { std.sys.Env, std.sys.Fs } {
+    let path = dad.proc.xdg_config_path()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return LoadedConfig { config: empty_config(), path: path.clone(), exists: false }
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return LoadedConfig { config: empty_config(), path: path.clone(), exists: false }
+        std.Malformed { .. } => return LoadedConfig { config: empty_config(), path: path.clone(), exists: false }
+    }
+    LoadedConfig { config: parse_config_text(raw), path: path.clone(), exists: true }
+}
+
+/// Ensures `~/.config/dad/config.json` exists (writing the starter file when missing) and
+/// returns the config path.
+pub fn ensure_starter_config() -> str needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
+    let path = dad.proc.xdg_config_path()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if exists {
+        return path
+    }
+    dad.proc.write_atomic_str(path, starter_config_text())?
+    path
+}
+
+fn token_present(lower: str, token: str) -> bool {
+    for t in lower.split_whitespace() {
+        if t == token {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds `is:pr`, `is:open`, and `archived:false` qualifiers unless already present.
+pub fn normalize_search_query(raw_query: str, exclude_archived: bool) -> str {
+    let trimmed = raw_query.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let parts: Vec<str> = []
+    let has_pr = token_present(lower, "is:pr") || token_present(lower, "type:pr")
+    if !has_pr {
+        parts.push("is:pr")
+    }
+    let has_state = token_present(lower, "is:open")
+        || token_present(lower, "is:closed")
+        || token_present(lower, "is:merged")
+        || token_present(lower, "state:open")
+        || token_present(lower, "state:closed")
+    if !has_state {
+        parts.push("is:open")
+    }
+    if exclude_archived {
+        let has_archived = token_present(lower, "archived:true") || token_present(lower, "archived:false")
+        if !has_archived {
+            parts.push("archived:false")
+        }
+    }
+    if trimmed.len() > 0 {
+        parts.push(trimmed.clone())
+    }
+    std.text.join(parts, " ")
+}
+
+fn needs_review_section() -> dad.DashboardSection {
+    dad.DashboardSection {
+        id: "default-needs-review"
+        title: "Needs Review"
+        query: normalize_search_query("review-requested:@me -author:@me", true)
+    }
+}
+
+pub fn default_dashboard_sections(repo: Option<dad.RepoSlug>) -> Vec<dad.DashboardSection> {
+    let out: Vec<dad.DashboardSection> = [needs_review_section()]
+    out.push(dad.DashboardSection {
+        id: "default-assigned"
+        title: "Assigned"
+        query: normalize_search_query("assignee:@me", true)
+    })
+    if repo is .Some(r) {
+        out.push(dad.DashboardSection {
+            id: "default-this-repo"
+            title: "This Repo"
+            query: "repo:${r.owner}/${r.repo} is:pr is:open"
+        })
+    }
+    out
+}
+
+fn title_present(sections: Vec<dad.DashboardSection>, title: str) -> bool {
+    let want = std.text.ascii_lower_str(title)
+    for s in sections {
+        if std.text.ascii_lower_str(s.title) == want {
+            return true
+        }
+    }
+    false
+}
+
+pub fn build_dashboard_sections(cfg: dad.DadConfig, repo: Option<dad.RepoSlug>) -> Vec<dad.DashboardSection> {
+    let out: Vec<dad.DashboardSection> = []
+    let custom: Vec<dad.DashboardSection> = match cfg.sections {
+        .Some(v) => v.clone()
+        .None => []
+    }
+    let include_defaults = match cfg.include_default_sections {
+        .Some(v) => v
+        .None => true
+    }
+    if include_defaults {
+        for sec in default_dashboard_sections(repo) {
+            if !title_present(custom, sec.title) {
+                out.push(sec.clone())
+            }
+        }
+    }
+    let idx: u64 = 0
+    for f in custom {
+        if title_present(out, f.title) {
+            continue
+        }
+        out.push(dad.DashboardSection {
+            id: "custom-${idx}-${slugify(f.title)}"
+            title: f.title.clone()
+            query: normalize_search_query(f.query, true)
+        })
+        idx = idx + 1
+    }
+    if out.len() == 0 {
+        out.push(needs_review_section())
+    }
+    out
+}
+
+fn sgr(code: str) -> str {
+    let out = ""
+    out.push_byte(27)
+    out.push("[")
+    out.push(code)
+    out.push("m")
+    out
+}
+
+fn accent_sgr(accent: str, truecolor: bool) -> str {
+    if truecolor {
+        if accent == "paprika" {
+            return sgr("38;2;242;114;62")
+        }
+        if accent == "classic" {
+            return sgr("38;2;118;120;237")
+        }
+        if accent == "tomato" {
+            return sgr("38;2;224;94;75")
+        }
+        if accent == "forest" {
+            return sgr("38;2;82;168;120")
+        }
+        if accent == "plum" {
+            return sgr("38;2;164;122;206")
+        }
+        if accent == "sky" {
+            return sgr("38;2;92;164;220")
+        }
+        return sgr("38;2;255;122;69")
+    }
+    if accent == "classic" || accent == "plum" {
+        return sgr("35")
+    }
+    if accent == "tomato" {
+        return sgr("31")
+    }
+    if accent == "forest" {
+        return sgr("32")
+    }
+    if accent == "sky" {
+        return sgr("36")
+    }
+    sgr("33")
+}
+
+fn pad_u64(n: u64) -> str {
+    "${n}"
+}
+
+/// Renders the `dad config` summary block.
+pub fn format_config_summary(
+    loaded: LoadedConfig,
+    repo: Option<dad.RepoSlug>,
+    color: bool,
+    truecolor: bool,
+    ascii: bool,
+) -> str {
+    let cfg = loaded.config
+    let accent = cfg.accent ?? "dadcore"
+    let backend = cfg.backend ?? "auto"
+    let poll = cfg.poll_seconds ?? 30
+    let include_defaults = match cfg.include_default_sections {
+        .Some(v) => v
+        .None => true
+    }
+    let sections = build_dashboard_sections(cfg, repo)
+
+    let face = if ascii { "(o~o)" } else { "(◎≈◎)" }
+    let head = "${face} dad config"
+    let header = ""
+    if color {
+        header.push(accent_sgr(accent, truecolor))
+        header.push(sgr("1"))
+        header.push(head)
+        header.push(sgr("0"))
+    } else {
+        header.push(head)
+    }
+
+    let out = ""
+    out.push(header)
+    out.push("\n  Path:     ")
+    out.push(loaded.path)
+    if !loaded.exists {
+        out.push(" (not created yet - run `dad config --edit`)")
+    }
+    out.push("\n  Accent:   ")
+    out.push(accent)
+    out.push("  ·  Backend: ")
+    out.push(backend)
+    out.push("  ·  Poll: ")
+    out.push(pad_u64(poll))
+    out.push("s\n  Defaults: ")
+    if include_defaults {
+        out.push("enabled (Needs Review, Assigned, This Repo)")
+    } else {
+        out.push("disabled")
+    }
+    out.push("\n  Dashboard tabs:")
+    let i: u64 = 0
+    for sec in sections {
+        out.push("\n    ")
+        out.push(pad_u64(i + 1))
+        out.push(". ")
+        out.push(sec.title)
+        out.push("  ->  ")
+        out.push(sec.query)
+        i = i + 1
+    }
+    out.push("\n")
+    out
+}

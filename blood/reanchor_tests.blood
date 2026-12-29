@@ -1,0 +1,582 @@
+namespace dad.reanchor
+
+// Unit tests for dad.reanchor and dad.round.
+
+// --- Fixtures ---
+
+priv fn mk_line(kind: str, content: str, new_line: Option<u64>) -> dad.DiffLine {
+    dad.DiffLine {
+        kind: kind.clone()
+        content: content.clone()
+        line_number: dad.DiffLineNumber { old: .None, new: new_line }
+    }
+}
+
+priv fn mk_hunk(new_start: u64, new_count: u64, content_hash: str, lines: Vec<dad.DiffLine>) -> dad.DiffHunk {
+    dad.DiffHunk {
+        header: "@@ -${new_start},${new_count} +${new_start},${new_count} @@"
+        old_start: new_start
+        old_count: new_count
+        new_start: new_start
+        new_count: new_count
+        content_hash: content_hash.clone()
+        lines: lines.clone()
+    }
+}
+
+priv fn mk_file(name: str, hunks: Vec<dad.DiffHunk>) -> dad.DiffFile {
+    dad.DiffFile { file: name.clone(), is_new_file: .None, is_deleted: .None, hunks: hunks.clone() }
+}
+
+priv fn mk_anchor(file: str, new_start: u64, new_lines: u64, content_hash: str) -> dad.HunkAnchor {
+    dad.HunkAnchor { file: file.clone(), new_start: new_start, new_lines: new_lines, content_hash: content_hash.clone() }
+}
+
+priv fn mk_ref(file: str, hunk_index: u64, new_start: u64, new_lines: u64, content_hash: str) -> dad.ChapterHunkRef {
+    dad.ChapterHunkRef {
+        file: file.clone()
+        hunk_index: hunk_index
+        note: .None
+        anchor: mk_anchor(file, new_start, new_lines, content_hash)
+    }
+}
+
+priv fn mk_chapter(id: str, hunks: Vec<dad.ChapterHunkRef>, suppress: Option<bool>) -> dad.StoryChapter {
+    dad.StoryChapter {
+        id: id.clone()
+        key: compute_chapter_key(hunks)
+        title: "Chapter ${id}"
+        brief: "brief"
+        risk: "low"
+        suppress: suppress
+        hunks: hunks.clone()
+    }
+}
+
+priv fn mk_story(chapters: Vec<dad.StoryChapter>) -> dad.StoryDocument {
+    dad.StoryDocument {
+        pr_title: "Test PR"
+        tldr: "tldr"
+        verdict: "caution"
+        chapters: chapters.clone()
+        narrated_sha: "sha-old"
+        dropped_refs: []
+    }
+}
+
+priv fn mk_finding(path: str, line: u64, priority: str, fingerprint: str) -> dad.VerifiedFinding {
+    dad.VerifiedFinding {
+        priority: priority.clone()
+        finding_type: "logic"
+        path: path.clone()
+        line: .Some(line)
+        title: "Finding ${fingerprint}"
+        why: "why"
+        fix: .None
+        lens: "logic"
+        check: .None
+        was: .None
+        fingerprint: fingerprint.clone()
+    }
+}
+
+priv fn mk_comment(
+    id: i64,
+    author: str,
+    body: str,
+    created_at: str,
+    path: Option<str>,
+    line: Option<u64>,
+    reply_to: Option<i64>,
+) -> dad.PrComment {
+    dad.PrComment {
+        id: id
+        author: author.clone()
+        body: body.clone()
+        created_at: created_at.clone()
+        updated_at: created_at.clone()
+        path: path.clone()
+        line: line
+        original_line: .None
+        start_line: .None
+        side: .Some("RIGHT".clone())
+        in_reply_to_id: reply_to
+        commit_id: .None
+    }
+}
+
+priv fn mk_commit(sha: str, date: str) -> dad.PrCommit {
+    dad.PrCommit { sha: sha.clone(), message: "push", author: "author", date: date.clone() }
+}
+
+priv fn mk_review(state: str, submitted_at: str) -> dad.PrReview {
+    dad.PrReview { id: 7, user: "reviewer", state: state.clone(), submitted_at: submitted_at.clone(), body: .None }
+}
+
+priv fn nth_chapter(doc: dad.StoryDocument, i: u64) -> dad.StoryChapter {
+    match doc.chapters.get_cloned(i) {
+        .Some(c) => c
+        .None => dad.StoryChapter {
+            id: ""
+            key: ""
+            title: ""
+            brief: ""
+            risk: ""
+            suppress: .None
+            hunks: []
+        }
+    }
+}
+
+priv fn nth_ref(chapter: dad.StoryChapter, i: u64) -> dad.ChapterHunkRef {
+    match chapter.hunks.get_cloned(i) {
+        .Some(r) => r
+        .None => dad.ChapterHunkRef { file: "", hunk_index: 0, note: .None, anchor: mk_anchor("", 0, 0, "") }
+    }
+}
+
+priv fn nth_dropped(dropped: Vec<dad.DroppedReference>, i: u64) -> dad.DroppedReference {
+    match dropped.get_cloned(i) {
+        .Some(d) => d
+        .None => dad.DroppedReference {
+            chapter_id: ""
+            chapter_title: ""
+            file: ""
+            previous_start: 0
+            content_hash: ""
+        }
+    }
+}
+
+priv fn nth_thread(threads: Vec<dad.InlineThread>, i: u64) -> dad.InlineThread {
+    match threads.get_cloned(i) {
+        .Some(t) => t
+        .None => dad.InlineThread {
+            root_id: 0
+            thread_node_id: .None
+            path: ""
+            line: .None
+            side: ""
+            comments: []
+            is_resolved: false
+            resolved_by: ""
+            carried_over: false
+        }
+    }
+}
+
+// --- Paths & hashes ---
+
+test "normalize_path strips diff prefixes, whitespace and leading slashes" {
+    assert normalize_path("b/src/a.ts") == "src/a.ts"
+    assert normalize_path("a/src/a.ts") == "src/a.ts"
+    assert normalize_path("  src/a.ts  ") == "src/a.ts"
+    assert normalize_path("//abs/x.ts") == "abs/x.ts"
+    assert normalize_path("src/a.ts") == "src/a.ts"
+}
+
+test "hash_hunk_lines prefixes ops and yields 12 hex chars" {
+    let lines: Vec<dad.DiffLine> = [
+        mk_line("add", "a", .Some(1)),
+        mk_line("remove", "b", .None),
+        mk_line("context", "c", .Some(2)),
+    ]
+    assert hash_hunk_lines(lines) == sha12("+a\n-b\n c")
+    assert hash_hunk_lines(lines).len() == 12
+    assert sha12("hello") == "2cf24dba5fb0"
+}
+
+test "compute_chapter_key ignores order but tracks content" {
+    let a = mk_ref("src/a.ts", 0, 10, 2, "hashA")
+    let b = mk_ref("b/src/b.ts", 1, 20, 2, "hashB")
+    let forward = compute_chapter_key([a.clone(), b.clone()])
+    let backward = compute_chapter_key([b, a])
+    assert forward == backward
+    assert forward.len() == 12
+    // A changed content hash changes the key, which is how reviewed marks reset.
+    let edited = compute_chapter_key([mk_ref("src/a.ts", 0, 10, 2, "hashZ")])
+    assert edited != forward
+    // No hunks still yields a stable non-empty key.
+    let empty = compute_chapter_key([])
+    assert empty == sha12("empty-chapter")
+}
+
+// --- Anchor resolution ---
+
+test "resolve_anchor matches exact, moved and range in that order" {
+    let files: Vec<dad.DiffFile> = [mk_file("src/a.ts", [
+        mk_hunk(10, 2, "hashA", [mk_line("add", "a", .Some(10))]),
+        mk_hunk(40, 2, "hashB", [mk_line("add", "b", .Some(40))]),
+    ])]
+
+    let exact = resolve_anchor(mk_anchor("b/src/a.ts", 40, 2, "hashB"), files)
+    if exact is .Some(r) {
+        assert r.strategy == "exact"
+        assert r.hunk_index == 1u64
+        assert r.file == "src/a.ts"
+    } else {
+        assert false
+    }
+
+    // Same content, new location: shifted by a push.
+    let moved = resolve_anchor(mk_anchor("src/a.ts", 400, 2, "hashA"), files)
+    if moved is .Some(r) {
+        assert r.strategy == "moved"
+        assert r.hunk_index == 0u64
+    } else {
+        assert false
+    }
+
+    // Edited in place: the content hash changed but the new-side range still overlaps.
+    let ranged = resolve_anchor(mk_anchor("src/a.ts", 41, 2, "stale"), files)
+    if ranged is .Some(r) {
+        assert r.strategy == "range"
+        assert r.hunk_index == 1u64
+    } else {
+        assert false
+    }
+
+    // Unknown file and non-overlapping range both drop.
+    assert resolve_anchor(mk_anchor("src/other.ts", 10, 2, "hashA"), files) is .None
+    assert resolve_anchor(mk_anchor("src/a.ts", 900, 2, "stale"), files) is .None
+}
+
+test "resolve_anchor hashes lines when the hunk content hash is empty" {
+    let files: Vec<dad.DiffFile> = [mk_file("src/a.ts", [mk_hunk(10, 2, "", [mk_line("add", "x", .Some(10))])])]
+    let expected = sha12("+x")
+    let found = resolve_anchor(mk_anchor("src/a.ts", 10, 2, expected), files)
+    if found is .Some(r) {
+        assert r.strategy == "exact"
+    } else {
+        assert false
+    }
+}
+
+// --- Story re-anchoring ---
+
+test "reanchor_story preserves shifted chapters, rekeys edited ones and records drops" {
+    let old_chapter_one = mk_chapter("1", [mk_ref("b/src/a.ts", 0, 10, 2, "hashA")], .None)
+    let old_chapter_two = mk_chapter("2", [mk_ref("src/a.ts", 1, 60, 1, "hashGone")], .None)
+    let old_key = old_chapter_one.key.clone()
+    let old_story = mk_story([old_chapter_one, old_chapter_two])
+
+    let files: Vec<dad.DiffFile> = [mk_file("src/a.ts", [
+        mk_hunk(30, 2, "hashA", [mk_line("add", "a", .Some(30))]),
+        mk_hunk(40, 2, "hashB", [mk_line("add", "b", .Some(40))]),
+    ])]
+
+    let result = reanchor_story(old_story, files, "sha-new")
+
+    // The untouched chapter keeps its content-derived identity and gains the new location.
+    let chapter_one = nth_chapter(result.story, 0)
+    assert chapter_one.key == old_key
+    assert chapter_one.hunks.len() == 1
+    assert nth_ref(chapter_one, 0).anchor.new_start == 30u64
+    assert nth_ref(chapter_one, 0).anchor.new_lines == 2u64
+    assert nth_ref(chapter_one, 0).file == "src/a.ts"
+
+    // The vanished hunk is reported, not fatal.
+    assert result.dropped.len() == 1
+    let gone = nth_dropped(result.dropped, 0)
+    assert gone.chapter_id == "2"
+    assert gone.chapter_title == "Chapter 2"
+    assert gone.content_hash == "hashGone"
+    assert gone.previous_start == 60u64
+
+    let chapter_two = nth_chapter(result.story, 1)
+    assert chapter_two.id == "2"
+    assert chapter_two.hunks.len() == 0
+
+    // The story advances to the new head and mirrors the drops.
+    assert result.story.narrated_sha == "sha-new"
+    assert result.story.dropped_refs.len() == 1
+    assert result.story.pr_title == "Test PR"
+}
+
+test "reanchor_story rekeys a chapter whose hunk was edited in place" {
+    let story = mk_story([mk_chapter("1", [mk_ref("src/a.ts", 0, 10, 2, "hashA")], .None)])
+    let old_key = nth_chapter(story, 0).key.clone()
+    let files: Vec<dad.DiffFile> = [mk_file("src/a.ts", [mk_hunk(10, 3, "hashEdited", [mk_line("add", "a2", .Some(10))])])]
+
+    let result = reanchor_story(story, files, "sha-new")
+    let chapter = nth_chapter(result.story, 0)
+    assert chapter.key != old_key
+    assert chapter.hunks.len() == 1
+    assert nth_ref(chapter, 0).anchor.content_hash == "hashEdited"
+    assert result.dropped.len() == 0
+}
+
+// --- Uncovered hunks ---
+
+test "compute_uncovered_hunks lists only hunks no chapter references" {
+    let story = mk_story([
+        mk_chapter("1", [mk_ref("src/a.ts", 0, 10, 2, "hashA")], .None),
+        mk_chapter("2", [mk_ref("b/src/a.ts", 2, 50, 1, "hashC")], .None),
+    ])
+    let files: Vec<dad.DiffFile> = [
+        mk_file("src/a.ts", [
+            mk_hunk(10, 2, "hashA", [mk_line("add", "a", .Some(10))]),
+            mk_hunk(30, 2, "hashB", [mk_line("add", "b", .Some(30))]),
+            mk_hunk(50, 1, "hashC", [mk_line("add", "c", .Some(50))]),
+        ]),
+        mk_file("src/b.ts", [mk_hunk(1, 1, "hashD", [mk_line("add", "d", .Some(1))])]),
+    ]
+
+    let uncovered = compute_uncovered_hunks(story, files)
+    assert uncovered.len() == 2
+
+    let first = match uncovered.get_view(0) {
+        .Some(u) => u.to_owned()
+        .None => dad.UncoveredHunk {
+            file: ""
+            hunk_index: 0
+            hunk: mk_hunk(0, 0, "", [])
+        }
+    }
+    assert first.file == "src/a.ts"
+    assert first.hunk_index == 1u64
+    assert first.hunk.content_hash == "hashB"
+
+    let second = match uncovered.get_view(1) {
+        .Some(u) => u.to_owned()
+        .None => dad.UncoveredHunk {
+            file: ""
+            hunk_index: 0
+            hunk: mk_hunk(0, 0, "", [])
+        }
+    }
+    assert second.file == "src/b.ts"
+    assert second.hunk_index == 0u64
+}
+
+// --- Collapse state ---
+
+test "chapter_collapse_state escalates suppressed chapters with open blockers" {
+    let chapter = mk_chapter("1", [mk_ref("src/a.ts", 0, 10, 4, "hashA")], .Some(true))
+    let findings: Vec<dad.VerifiedFinding> = [
+        mk_finding("b/src/a.ts", 11, "P0", "fp-blocker"),
+        mk_finding("src/a.ts", 12, "P2", "fp-style"),
+        mk_finding("src/other.ts", 12, "P0", "fp-elsewhere"),
+    ]
+
+    let escalated = chapter_collapse_state(chapter.clone(), findings, Map.new())
+    assert escalated.escalated
+    assert !escalated.collapsed
+    assert escalated.blocker_count == 1u64
+
+    // Triaging the blocker away lets the mechanical chapter collapse again.
+    let triage: Map<str, str> = Map.new()
+    triage.insert("fp-blocker", "dismissed")
+    let collapsed = chapter_collapse_state(chapter, findings, triage)
+    assert !collapsed.escalated
+    assert collapsed.collapsed
+    assert collapsed.blocker_count == 0u64
+}
+
+test "chapter_collapse_state leaves unsuppressed chapters expanded" {
+    let chapter = mk_chapter("1", [mk_ref("src/a.ts", 0, 10, 4, "hashA")], .None)
+    let findings: Vec<dad.VerifiedFinding> = [mk_finding("src/a.ts", 10, "P1", "fp-1")]
+    let state = chapter_collapse_state(chapter, findings, Map.new())
+    assert !state.collapsed
+    assert !state.escalated
+    assert state.blocker_count == 1u64
+}
+
+// --- Inline threads ---
+
+test "build_inline_threads groups replies, skips PR-level comments and sorts by path" {
+    let root = mk_comment(1, "reviewer", "root", "2024-01-01T10:00:00Z", .Some("src/a.ts"), .Some(10), .None)
+    let reply = mk_comment(2, "author", "fixed", "2024-01-01T11:00:00Z", .Some("src/a.ts"), .Some(10), .Some(1))
+    let later = mk_comment(3, "reviewer", "second", "2024-01-01T09:00:00Z", .Some("src/b.ts"), .Some(2), .None)
+    let pr_level = mk_comment(4, "reviewer", "pr level", "2024-01-01T09:30:00Z", .None, .None, .None)
+
+    let threads = dad.round.build_inline_threads(
+        [root, reply, later, pr_level],
+        "author",
+        Map.new(),
+        "sha-head",
+        "sha-head",
+        [],
+    )
+
+    assert threads.len() == 2
+
+    // src/a.ts: the author had the last word, so the heuristic marks it resolved.
+    let first = nth_thread(threads, 0)
+    assert first.root_id == 1
+    assert first.path == "src/a.ts"
+    assert first.side == "RIGHT"
+    assert first.comments.len() == 2
+    assert first.is_resolved
+    assert first.resolved_by == "heuristic"
+    assert !first.carried_over
+
+    let second = nth_thread(threads, 1)
+    assert second.root_id == 3
+    assert second.path == "src/b.ts"
+    assert !second.is_resolved
+}
+
+test "build_inline_threads prefers GraphQL resolution and flags carried-over threads" {
+    let root = mk_comment(1, "reviewer", "root", "2024-01-01T10:00:00Z", .Some("src/a.ts"), .Some(10), .None)
+    let resolution: Map<str, dad.ThreadResolution> = Map.new()
+    resolution.insert("1", dad.ThreadResolution { thread_node_id: "NODE-1", is_resolved: false })
+
+    let threads = dad.round.build_inline_threads(
+        [root],
+        "author",
+        resolution,
+        "sha-head",
+        "sha-old",
+        [mk_commit("s1", "2024-01-02T00:00:00Z")],
+    )
+
+    assert threads.len() == 1
+    let thread = nth_thread(threads, 0)
+    assert thread.resolved_by == "graphql"
+    assert !thread.is_resolved
+    assert thread.carried_over
+    if thread.thread_node_id is .Some(node) {
+        assert node == "NODE-1"
+    } else {
+        assert false
+    }
+}
+
+// --- Review round ---
+
+test "derive_review_round follows the D1 precedence ladder" {
+    let root = mk_comment(1, "reviewer", "root", "2024-01-01T10:00:00Z", .Some("src/a.ts"), .Some(10), .None)
+    let comments: Vec<dad.PrComment> = [root]
+    let changes: Vec<dad.PrReview> = [mk_review("CHANGES_REQUESTED", "2024-01-01T12:00:00Z")]
+    let pushes: Vec<dad.PrCommit> = [mk_commit("s2", "2024-01-02T00:00:00Z")]
+
+    // No reviews at all: awaiting review, with the open thread counted.
+    let fresh = dad.round.derive_review_round(
+        "sha-head",
+        "sha-head",
+        comments,
+        [],
+        [],
+        "author",
+        Map.new(),
+        false,
+    )
+    assert fresh.state == "awaiting-review"
+    assert fresh.unresolved_threads == 1u64
+    assert fresh.carried_over_threads == 0u64
+
+    // Changes requested and nothing newer: the requested change is the blocker.
+    let blocked = dad.round.derive_review_round(
+        "sha-head",
+        "sha-head",
+        comments,
+        changes,
+        [],
+        "author",
+        Map.new(),
+        false,
+    )
+    assert blocked.state == "changes-requested"
+    if blocked.last_review_submitted_at is .Some(at) {
+        assert at == "2024-01-01T12:00:00Z"
+    } else {
+        assert false
+    }
+
+    // A push after the review outranks the requested changes: the diff the reviewer saw is stale.
+    let stale = dad.round.derive_review_round(
+        "sha-head",
+        "sha-head",
+        comments,
+        changes,
+        pushes,
+        "author",
+        Map.new(),
+        false,
+    )
+    assert stale.state == "ready-for-re-review"
+
+    // An approved review with no newer push is approved.
+    let approved = dad.round.derive_review_round(
+        "sha-head",
+        "sha-head",
+        comments,
+        [mk_review("APPROVED", "2024-01-01T12:00:00Z")],
+        [],
+        "author",
+        Map.new(),
+        false,
+    )
+    assert approved.state == "approved"
+
+    // Drafts short-circuit every other signal.
+    let draft = dad.round.derive_review_round(
+        "sha-head",
+        "sha-head",
+        comments,
+        changes,
+        pushes,
+        "author",
+        Map.new(),
+        true,
+    )
+    assert draft.state == "draft"
+}
+
+test "derive_review_round ignores pending and dismissed reviews and counts carryovers" {
+    let root = mk_comment(1, "reviewer", "root", "2024-01-01T10:00:00Z", .Some("src/a.ts"), .Some(10), .None)
+    let round = dad.round.derive_review_round(
+        "sha-head",
+        "sha-old",
+        [root],
+        [mk_review("PENDING", ""), mk_review("DISMISSED", "2024-01-01T12:00:00Z")],
+        [mk_commit("s2", "2024-01-02T00:00:00Z")],
+        "author",
+        Map.new(),
+        false,
+    )
+    // No submitted decision, so the round stays awaiting review, but the unresolved
+    // thread predates the newest push and therefore carries over.
+    assert round.state == "awaiting-review"
+    assert round.unresolved_threads == 1u64
+    assert round.carried_over_threads == 1u64
+}
+
+// --- Reply conflicts ---
+
+test "detect_reply_conflict reports the newest comment that arrived on the thread" {
+    let root = mk_comment(1, "reviewer", "root", "2024-01-01T10:00:00Z", .Some("src/a.ts"), .Some(10), .None)
+    let before = dad.round.build_inline_threads(
+        [root.clone()],
+        "author",
+        Map.new(),
+        "sha-head",
+        "sha-head",
+        [],
+    )
+
+    let older = mk_comment(2, "reviewer", "still broken", "2024-01-01T11:00:00Z", .Some("src/a.ts"), .Some(10), .Some(1))
+    let newest = mk_comment(3, "reviewer", "please look again", "2024-01-01T13:00:00Z", .Some("src/a.ts"), .Some(10), .Some(1))
+    let after = dad.round.build_inline_threads(
+        [root, older, newest],
+        "author",
+        Map.new(),
+        "sha-head",
+        "sha-head",
+        [],
+    )
+
+    let notice = dad.round.detect_reply_conflict(before, after, 1)
+    if notice is .Some(text) {
+        assert text.contains("@reviewer")
+        assert text.contains("please look again")
+    } else {
+        assert false
+    }
+
+    // A thread nobody touched stays quiet, so the draft reply survives.
+    assert dad.round.detect_reply_conflict(after, after, 1) is .None
+    // Unknown thread ids never conflict.
+    assert dad.round.detect_reply_conflict(after, after, 99) is .None
+}

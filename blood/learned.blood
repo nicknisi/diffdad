@@ -1,0 +1,301 @@
+namespace dad.learned
+
+// Dismissal priors and XML-safe prompt formatting, ported from
+// packages/tui/src/review-engine/learned.ts.
+
+const MAX_TITLE_BYTES: u64 = 140
+const ELLIPSIS: str = "..."
+const MAX_SUMMARY_LINES: u64 = 8
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Escape XML text delimiters (`&`, `<`, `>`).
+pub fn escape_xml(text: str) -> str {
+    let amp = text.replace("&", "&amp;")
+    let lt = amp.replace("<", "&lt;")
+    lt.replace(">", "&gt;")
+}
+
+priv fn collapse_whitespace(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = raw
+    let emitted = false
+    let pending_space = false
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_space_byte(b) {
+            if emitted {
+                pending_space = true
+            }
+            continue
+        }
+        if pending_space {
+            out.push_byte(' ')
+            pending_space = false
+        }
+        out.push_byte(b)
+        emitted = true
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn first_sentence(text: str) -> str {
+    let bytes: [u8] = text
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '.' || b == '!' || b == '?' {
+            let at_end = i + 1 >= bytes.len()
+            if at_end || is_space_byte(bytes[i + 1]) {
+                return text[..i + 1].clone()
+            }
+        }
+    }
+    text.clone()
+}
+
+/// Cut `text` to at most `limit` bytes without splitting a UTF-8 codepoint.
+priv fn truncate_bytes(text: str, limit: u64) -> str {
+    let end = std.num.min(limit, text.len())
+    while end > 0 && end < text.len() && (text.byte(end) & 192) == 128 {
+        end = end - 1
+    }
+    text[..end].clone()
+}
+
+/// Collapse whitespace, keep the first sentence, and cap the result at 140 bytes with an
+/// ellipsis. Empty titles become `(untitled)`.
+pub fn normalize_dismissal_title(title: str) -> str {
+    let collapsed = collapse_whitespace(title)
+    if collapsed.len() == 0 {
+        return "(untitled)"
+    }
+    let sentence = first_sentence(collapsed.clone())
+    if sentence.len() <= MAX_TITLE_BYTES {
+        return sentence
+    }
+    let keep = MAX_TITLE_BYTES - ELLIPSIS.len()
+    let head = std.text.trim_end(truncate_bytes(sentence.clone(), keep))
+    "${head}${ELLIPSIS}"
+}
+
+/// Create a normalized dismissal record suitable for local persistence and future review priors.
+pub fn create_dismissal_record(finding: dad.VerifiedFinding, timestamp: str) -> dad.DismissalRecord {
+    dad.DismissalRecord {
+        fingerprint: finding.fingerprint.clone()
+        priority: finding.priority.clone()
+        finding_type: finding.finding_type.clone()
+        path: finding.path.clone()
+        title: normalize_dismissal_title(finding.title.clone())
+        dismissed_at: timestamp.clone()
+    }
+}
+
+priv struct ExtStat {
+    ext: str
+    count: u64
+}
+
+priv struct GistStat {
+    text: str
+    count: u64
+    newest_at: str
+}
+
+priv struct DismissalGroup {
+    finding_type: str
+    priority: str
+    count: u64
+    newest_at: str
+    extensions: Vec<ExtStat>
+    gists: Vec<GistStat>
+}
+
+/// Lower-cased extension including the dot (`''` when there is none).
+priv fn file_extension(path: str) -> str {
+    let bytes: [u8] = path
+    let dot: i64 = -1
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '/' {
+            dot = -1
+        } else if b == '.' {
+            dot = i.to_i64()
+        }
+    }
+    if dot < 0 {
+        return ""
+    }
+    let at = dot.to_u64()
+    if at + 1 >= bytes.len() {
+        return ""
+    }
+    std.text.ascii_lower_str(path[at..].clone())
+}
+
+priv fn bump_ext(extensions: Vec<ExtStat>, ext: str) -> Vec<ExtStat> {
+    let out: Vec<ExtStat> = []
+    let found = false
+    for entry in extensions {
+        if entry.ext == ext {
+            out.push(ExtStat { ext: entry.ext.clone(), count: entry.count + 1 })
+            found = true
+        } else {
+            out.push(ExtStat { ext: entry.ext.clone(), count: entry.count })
+        }
+    }
+    if !found {
+        out.push(ExtStat { ext: ext.clone(), count: 1 })
+    }
+    out
+}
+
+priv fn bump_gist(gists: Vec<GistStat>, gist: str, at: str) -> Vec<GistStat> {
+    let out: Vec<GistStat> = []
+    let found = false
+    for entry in gists {
+        if entry.text == gist {
+            let newest = if std.text.cmp(at.clone(), entry.newest_at.clone()) is .Greater {
+                at.clone()
+            } else {
+                entry.newest_at.clone()
+            }
+            out.push(GistStat { text: entry.text.clone(), count: entry.count + 1, newest_at: newest })
+            found = true
+        } else {
+            out.push(GistStat { text: entry.text.clone(), count: entry.count, newest_at: entry.newest_at.clone() })
+        }
+    }
+    if !found {
+        out.push(GistStat { text: gist.clone(), count: 1, newest_at: at.clone() })
+    }
+    out
+}
+
+priv fn build_group(records: Vec<dad.DismissalRecord>, key: str) -> DismissalGroup {
+    let group = DismissalGroup {
+        finding_type: ""
+        priority: ""
+        count: 0
+        newest_at: ""
+        extensions: []
+        gists: []
+    }
+    for record in records {
+        let record_key = "${record.finding_type}:${record.priority}"
+        if record_key != key {
+            continue
+        }
+        if group.count == 0 {
+            group.finding_type = record.finding_type.clone()
+            group.priority = record.priority.clone()
+            group.newest_at = record.dismissed_at.clone()
+        } else if std.text.cmp(record.dismissed_at.clone(), group.newest_at.clone()) is .Greater {
+            group.newest_at = record.dismissed_at.clone()
+        }
+        group.count = group.count + 1
+        let ext = file_extension(record.path.clone())
+        if ext.len() > 0 {
+            group.extensions = bump_ext(group.extensions.clone(), ext)
+        }
+        let gist = normalize_dismissal_title(record.title.clone())
+        group.gists = bump_gist(group.gists.clone(), gist, record.dismissed_at.clone())
+    }
+    group
+}
+
+/// Comparator for `sort_by` (ascending semantics): most-dismissed first, newest first on a
+/// tie, then type and priority ascending.
+priv fn group_order(a: DismissalGroup, b: DismissalGroup) -> std.Ordering {
+    if a.count > b.count {
+        return .Less
+    }
+    if a.count < b.count {
+        return .Greater
+    }
+    let by_date = std.text.cmp(a.newest_at.clone(), b.newest_at.clone())
+    if by_date is .Greater {
+        return .Less
+    }
+    if by_date is .Less {
+        return .Greater
+    }
+    let by_type = std.text.cmp(a.finding_type.clone(), b.finding_type.clone())
+    if by_type is .Less {
+        return .Less
+    }
+    if by_type is .Greater {
+        return .Greater
+    }
+    std.text.cmp(a.priority.clone(), b.priority.clone())
+}
+
+/// Comparator for gists: most-repeated first, newest first on a tie, then text ascending.
+priv fn gist_order(a: GistStat, b: GistStat) -> std.Ordering {
+    if a.count > b.count {
+        return .Less
+    }
+    if a.count < b.count {
+        return .Greater
+    }
+    let by_date = std.text.cmp(a.newest_at.clone(), b.newest_at.clone())
+    if by_date is .Greater {
+        return .Less
+    }
+    if by_date is .Less {
+        return .Greater
+    }
+    std.text.cmp(a.text.clone(), b.text.clone())
+}
+
+/// Summarize dismissed findings grouped by `(type, priority)`, sorted most-dismissed first
+/// (newest first on tie), capped at eight lines. Lines are newline-joined.
+pub fn summarize_dismissals(records: Vec<dad.DismissalRecord>) -> str {
+    if records.len() == 0 {
+        return ""
+    }
+    let keys: Vec<str> = []
+    let seen_keys: Set<str> = Set.new()
+    for record in records {
+        let key = "${record.finding_type}:${record.priority}"
+        if seen_keys.insert(key.clone()) {
+            keys.push(key)
+        }
+    }
+    let groups: Vec<DismissalGroup> = []
+    for key in keys {
+        groups.push(build_group(records, key.clone()))
+    }
+    groups.sort_by(|a, b| -> std.Ordering { group_order(a, b) })
+
+    let lines: Vec<str> = []
+    for group in groups {
+        if lines.len() >= MAX_SUMMARY_LINES {
+            break
+        }
+        let total = group.count
+        let ext_suffix = ""
+        for entry in group.extensions.clone() {
+            if entry.count * 2 > total {
+                ext_suffix = " in ${entry.ext} files"
+                break
+            }
+        }
+        let gists = group.gists.clone()
+        gists.sort_by(|a, b| -> std.Ordering { gist_order(a, b) })
+        let top: Vec<str> = []
+        for gist in gists {
+            if top.len() >= 3 {
+                break
+            }
+            if gist.count > 1 {
+                top.push("${gist.text} (${gist.count}x)")
+            } else {
+                top.push(gist.text.clone())
+            }
+        }
+        lines.push("- ${total}x ${group.priority} ${group.finding_type}${ext_suffix}: ${std.text.join(top, "; ")}")
+    }
+    std.text.join(lines, "\n")
+}

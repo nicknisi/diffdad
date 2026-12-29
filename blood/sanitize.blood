@@ -1,0 +1,234 @@
+namespace dad.sanitize
+
+// --- Byte helpers -----------------------------------------------------------
+
+priv fn is_csi_param(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == ';' || b == '?'
+}
+
+priv fn is_csi_intermediate(b: u8) -> bool {
+    b >= 0x20 && b <= 0x2f
+}
+
+priv fn is_csi_final(b: u8) -> bool {
+    b >= 0x40 && b <= 0x7e
+}
+
+/// True when `b` is the lead byte of a 2-byte UTF-8 encoded C1 control (U+0080..U+009F).
+priv fn is_c1_lead(b: u8) -> bool {
+    b == 0xC2
+}
+
+priv fn is_c1_trail(b: u8) -> bool {
+    b >= 0x80 && b <= 0x9f
+}
+
+/// Byte length of the UTF-8 encoded codepoint whose lead byte is `b`.
+priv fn utf8_seq_len(b: u8) -> u64 {
+    if b < 0x80 {
+        1
+    } else if b < 0xC0 {
+        1
+    } else if b < 0xE0 {
+        2
+    } else if b < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Byte length of the ANSI escape sequence starting at byte `i`, or 0 when none matches.
+pub fn ansi_sequence_len(s: str, i: u64) -> u64 {
+    let n = s.len()
+    if i + 1 >= n {
+        return 0
+    }
+    let b = s.byte(i + 1)
+    if b == '[' {
+        let k = i + 2
+        while k < n && is_csi_param(s.byte(k)) {
+            k = k + 1
+        }
+        let p = k
+        while p < n && is_csi_intermediate(s.byte(p)) {
+            p = p + 1
+        }
+        if p < n && is_csi_final(s.byte(p)) {
+            return p + 1 - i
+        }
+        return 0
+    }
+    if b == ']' {
+        let k = i + 2
+        while k < n {
+            let c = s.byte(k)
+            if c == 0x07 {
+                return k + 1 - i
+            }
+            if c == 0x1b && k + 1 < n && s.byte(k + 1) == '\\' {
+                return k + 2 - i
+            }
+            k = k + 1
+        }
+        return 0
+    }
+    if (b >= '@' && b <= 'Z') || b == '\\' || (b >= 0x5d && b <= 0x5f) {
+        return 2
+    }
+    0
+}
+
+// --- ANSI stripping ---------------------------------------------------------
+
+/// Strip every ANSI escape sequence (CSI, OSC, and 2-byte ESC sequences) from `input`.
+pub fn strip_ansi(input: str) -> str {
+    let n = input.len()
+    let out = std.text.with_capacity(n)
+    let i = 0
+    while i < n {
+        let b = input.byte(i)
+        if b == 0x1b {
+            let skip = ansi_sequence_len(input, i)
+            if skip > 0 {
+                i = i + skip
+            } else {
+                out.push_byte(0x1b)
+                i = i + 1
+            }
+        } else {
+            let len = utf8_seq_len(b)
+            let end = if i + len <= n { i + len } else { n }
+            out.push(input[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+/// Visible column width of a (possibly ANSI-styled) string, counting codepoints.
+pub fn visible_width(styled: str) -> u64 {
+    let plain = strip_ansi(styled)
+    let bytes: [u8] = plain
+    let count: u64 = 0
+    let i = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if (b & 0xC0) != 0x80 {
+            count = count + 1
+        }
+        i = i + 1
+    }
+    count
+}
+
+// --- Sanitizers -------------------------------------------------------------
+
+/// Strip ANSI sequences and non-newline control characters from untrusted text.
+pub fn sanitize_terminal_text(input: str) -> str {
+    let lf = input.replace("\r\n", "\n").replace("\r", "\n")
+    let s = strip_ansi(lf)
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80 {
+            if b == '\n' {
+                out.push_byte(b)
+                i = i + 1
+            } else if b == '\t' {
+                out.push("  ")
+                i = i + 1
+            } else if b <= 0x1f || b == 0x7f {
+                i = i + 1
+            } else {
+                out.push_byte(b)
+                i = i + 1
+            }
+        } else if is_c1_lead(b) && i + 1 < n && is_c1_trail(s.byte(i + 1)) {
+            i = i + 2
+        } else {
+            let len = utf8_seq_len(b)
+            let end = if i + len <= n { i + len } else { n }
+            out.push(s[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+/// Appends a single space unless the buffer already ends with one.
+priv fn push_single_space(mut out: str) {
+    let last_space = out.len() > 0 && out.byte(out.len() - 1) == ' '
+    if !last_space {
+        out.push(" ")
+    }
+}
+
+/// Collapse untrusted text to a single safe terminal line with zero escapes or control chars.
+pub fn sanitize_one_line(input: str) -> str {
+    let s = strip_ansi(input)
+    let n = s.len()
+    let out = std.text.with_capacity(n)
+    let i = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 0x80 {
+            if b == '\r' || b == '\n' {
+                push_single_space(mut out)
+                i = i + 1
+                while i < n {
+                    let c = s.byte(i)
+                    if c == '\r' || c == '\n' {
+                        i = i + 1
+                    } else {
+                        break
+                    }
+                }
+            } else if b == '\t' || b == ' ' {
+                push_single_space(mut out)
+                i = i + 1
+            } else if b <= 0x1f || b == 0x7f {
+                i = i + 1
+            } else {
+                out.push_byte(b)
+                i = i + 1
+            }
+        } else if is_c1_lead(b) && i + 1 < n && is_c1_trail(s.byte(i + 1)) {
+            i = i + 2
+        } else {
+            let len = utf8_seq_len(b)
+            let end = if i + len <= n { i + len } else { n }
+            out.push(s[i..end])
+            i = end
+        }
+    }
+    out.trim()
+}
+
+/// Truncate sanitized plain text to at most `max_cols` visible columns using an ellipsis.
+pub fn truncate_plain(input: str, max_cols: u64) -> str {
+    if max_cols == 0 {
+        return ""
+    }
+    let clean = sanitize_terminal_text(input)
+    if visible_width(clean) <= max_cols {
+        return clean
+    }
+    let limit = max_cols - 1
+    let n = clean.len()
+    let out = std.text.with_capacity(n)
+    let i = 0
+    let count: u64 = 0
+    while i < n && count < limit {
+        let b = clean.byte(i)
+        let len = utf8_seq_len(b)
+        let end = if i + len <= n { i + len } else { n }
+        out.push(clean[i..end])
+        i = end
+        count = count + 1
+    }
+    out.push("…")
+    out
+}

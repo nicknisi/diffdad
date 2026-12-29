@@ -1,0 +1,1204 @@
+namespace dad.impact
+
+// Repo-wide impact signals: unchanged callers of the changed files, observable-value
+// readers, and SQL migration hazards. A clean-room port of packages/tui/src/repo-impact.ts
+// and the signal half of packages/tui/src/review-engine/impact.ts.
+
+const MAX_SNIPPET_CHARS: u64 = 200
+const MAX_PROMPT_CHARS: u64 = 6_000
+const MAX_SYMBOLS: u64 = 40
+const MAX_CALLERS: u64 = 200
+const MAX_SECTION_ENTRIES: u64 = 15
+
+// --- Public types ---
+
+pub struct CallerHit {
+    pub symbol: str
+    pub file: str
+    pub line: u64
+    pub snippet: str
+}
+
+pub struct SqlMigrationIssue {
+    pub kind: str
+    pub path: str
+    pub detail: str
+}
+
+pub struct RepoImpactReport {
+    pub callers: Vec<CallerHit>
+    pub sql_issues: Vec<SqlMigrationIssue>
+    pub prompt_block: str
+}
+
+// --- Byte helpers ---
+
+priv fn is_lower_byte(c: u8) -> bool {
+    c >= 'a' && c <= 'z'
+}
+
+priv fn is_upper_byte(c: u8) -> bool {
+    c >= 'A' && c <= 'Z'
+}
+
+priv fn is_digit_byte(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn is_alpha_byte(c: u8) -> bool {
+    is_lower_byte(c) || is_upper_byte(c)
+}
+
+priv fn is_alnum_byte(c: u8) -> bool {
+    is_alpha_byte(c) || is_digit_byte(c)
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    is_alnum_byte(c) || c == '_' || c == '$'
+}
+
+priv fn lower_byte(c: u8) -> u8 {
+    if is_upper_byte(c) { c + 32 } else { c }
+}
+
+priv fn is_space_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r'
+}
+
+priv fn is_stamp_sep(c: u8) -> bool {
+    c == '_' || c == '.' || c == '-' || c == ' '
+}
+
+// --- Path helpers ---
+
+/// `./src/a.ts` -> `src/a.ts`; `a/db/x.sql` / `b/db/x.sql` -> `db/x.sql`; `\` -> `/`.
+pub fn normalize_path(raw: str) -> str {
+    let s = raw.replace("\\", "/").trim()
+    if s.starts_with("./") {
+        return s[2..].clone()
+    }
+    if s.starts_with("a/") || s.starts_with("b/") {
+        return s[2..].clone()
+    }
+    s
+}
+
+priv fn dir_of(path: str) -> str {
+    let idx = path.rfind("/") catch { NotFound => return "" }
+    path[..idx].clone()
+}
+
+priv fn file_name_of(path: str) -> str {
+    let idx = path.rfind("/") catch { NotFound => return path.clone() }
+    path[idx + 1..].clone()
+}
+
+priv fn extension_of(path: str) -> str {
+    let base = file_name_of(path)
+    let dot = base.rfind(".") catch { NotFound => return "" }
+    if dot == 0 {
+        return ""
+    }
+    std.text.ascii_lower_str(base[dot + 1..].clone())
+}
+
+/// Whether a directory segment (not the final file name) equals `name`.
+priv fn has_dir_segment(path: str, name: str) -> bool {
+    let segments = path.split("/")
+    let n = segments.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if segments.get_view(i) is .Some(seg) {
+            if seg == name {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+// --- Path classification (port of the impact.ts regexes) ---
+
+/// `src/authSession/OAuth2.ts` -> src, auth, session, oauth2, ts
+priv fn words(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.text.with_capacity(24)
+    let b: [u8] = path
+    let i: u64 = 0
+    let prev: u8 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 && is_alnum_byte(c) {
+            if is_upper_byte(c) && cur.len() > 0 && (is_lower_byte(prev) || is_digit_byte(prev)) {
+                out.push(cur.clone())
+                cur.clear()
+            }
+            let lowered = lower_byte(c)
+            if lowered < 128 {
+                cur.push_byte(lowered)
+            }
+        } else if cur.len() > 0 {
+            out.push(cur.clone())
+            cur.clear()
+        }
+        prev = c
+        i += 1
+    }
+    if cur.len() > 0 {
+        out.push(cur.clone())
+    }
+    out
+}
+
+priv fn is_sensitive_word(w: str) -> bool {
+    if w == "auth" || w == "authn" || w == "authz" || w == "sso" || w == "saml" {
+        return true
+    }
+    if w == "oidc" || w == "jwt" || w == "login" || w == "rbac" || w == "acl" {
+        return true
+    }
+    if w == "billing" || w == "stripe" || w == "pii" || w == "crypto" {
+        return true
+    }
+    if w.starts_with("oauth") || w.starts_with("authenticat") || w.starts_with("authoriz") {
+        return true
+    }
+    if w.starts_with("encrypt") || w.starts_with("decrypt") {
+        return true
+    }
+    if w == "password" || w == "passwords" || w == "passwd" {
+        return true
+    }
+    if w == "secret" || w == "secrets" {
+        return true
+    }
+    if w == "credential" || w == "credentials" {
+        return true
+    }
+    if w == "permission" || w == "permissions" {
+        return true
+    }
+    if w == "payment" || w == "payments" || w == "payout" || w == "payouts" {
+        return true
+    }
+    if w == "invoice" || w == "invoices" {
+        return true
+    }
+    false
+}
+
+priv fn is_manifest_path(path: str) -> bool {
+    let base = file_name_of(path)
+    if base.starts_with("requirements") && base.ends_with(".txt") {
+        return true
+    }
+    if base == "package.json" || base == "package-lock.json" || base == "pnpm-lock.yaml" {
+        return true
+    }
+    if base == "pnpm-workspace.yaml" || base == "yarn.lock" || base == "bun.lock" || base == "bun.lockb" {
+        return true
+    }
+    if base == "go.mod" || base == "go.sum" || base == "Cargo.toml" || base == "Cargo.lock" {
+        return true
+    }
+    if base == "pyproject.toml" || base == "poetry.lock" || base == "uv.lock" {
+        return true
+    }
+    if base == "Gemfile" || base == "Gemfile.lock" || base == "pom.xml" {
+        return true
+    }
+    if base == "build.gradle" || base == "build.gradle.kts" {
+        return true
+    }
+    base == "composer.json" || base == "composer.lock"
+}
+
+priv fn is_infra_path(path: str) -> bool {
+    if path.starts_with(".github/workflows/") || path.contains("/.github/workflows/") {
+        return true
+    }
+    if path.starts_with(".circleci/") || path.contains("/.circleci/") {
+        return true
+    }
+    if has_dir_segment(path, "k8s") || has_dir_segment(path, "kubernetes") {
+        return true
+    }
+    if has_dir_segment(path, "helm") || has_dir_segment(path, "terraform") {
+        return true
+    }
+    let base = file_name_of(path)
+    if base.starts_with("Dockerfile") {
+        return true
+    }
+    if base.starts_with("docker-compose") && (base.ends_with(".yml") || base.ends_with(".yaml")) {
+        return true
+    }
+    if base == "action.yml" || base == "action.yaml" {
+        return true
+    }
+    let ext = extension_of(path)
+    ext == "tf" || ext == "tfvars"
+}
+
+priv fn is_schema_path(path: str) -> bool {
+    let ext = extension_of(path)
+    if ext == "proto" || ext == "graphql" || ext == "gql" {
+        return true
+    }
+    let base = std.text.ascii_lower_str(file_name_of(path))
+    if base.starts_with("openapi") || base.starts_with("swagger") {
+        return base.ends_with(".json") || base.ends_with(".yaml") || base.ends_with(".yml")
+    }
+    false
+}
+
+priv fn is_test_path(path: str) -> bool {
+    let segments = path.split("/")
+    let n = segments.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if segments.get_view(i) is .Some(seg) {
+            if seg == "test" || seg == "tests" || seg == "__tests__" {
+                return true
+            }
+            if seg == "spec" || seg == "specs" || seg == "e2e" {
+                return true
+            }
+        }
+        i += 1
+    }
+    let base = std.text.ascii_lower_str(file_name_of(path))
+    if base.starts_with("test_") && base.ends_with(".py") {
+        return true
+    }
+    if base.contains(".test.") || base.contains(".spec.") {
+        return true
+    }
+    base.contains("-test.") || base.contains("_test.") || base.contains("-spec.") || base.contains("_spec.")
+}
+
+priv fn is_code_path(path: str) -> bool {
+    let ext = extension_of(path)
+    if ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts" {
+        return true
+    }
+    if ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" {
+        return true
+    }
+    if ext == "py" || ext == "go" || ext == "rs" || ext == "rb" {
+        return true
+    }
+    if ext == "java" || ext == "kt" || ext == "kts" || ext == "swift" {
+        return true
+    }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "hpp" {
+        return true
+    }
+    if ext == "cs" || ext == "php" || ext == "scala" || ext == "sh" || ext == "lua" {
+        return true
+    }
+    if ext == "ex" || ext == "exs" || ext == "dart" || ext == "vue" || ext == "svelte" {
+        return true
+    }
+    ext == "sql"
+}
+
+priv fn some_paths(paths: Vec<str>) -> str {
+    if paths.len() == 0 {
+        return ""
+    }
+    let first = paths.get_cloned(0) ?? ""
+    if paths.len() > 1 {
+        return "${first} and ${paths.len() - 1} more"
+    }
+    first
+}
+
+pub fn band_of(level: u64) -> str {
+    if level >= 4 {
+        return "high"
+    }
+    if level == 3 {
+        return "medium"
+    }
+    "low"
+}
+
+/// A removed line that opened an exported declaration: something outside this file may use it.
+priv fn is_export_decl(line: str) -> bool {
+    let t = line.trim()
+    if t.starts_with("export ") || t.starts_with("pub ") || t.starts_with("public ") {
+        return true
+    }
+    t.starts_with("export default ") || t.starts_with("pub fn ") || t.starts_with("pub struct ")
+}
+
+// --- Impact signals (port of impactOf) ---
+
+/// How much is at stake if this change is wrong, from the diff alone: 1 plus the points
+/// of each signal, capped at 5. It is a floor: nothing in the change's own text lowers it.
+pub fn compute_impact_signals(files: Vec<dad.DiffFile>, raw_diff: str) -> dad.ImpactSummary {
+    let reasons: Vec<dad.ImpactSignal> = []
+    let level: u64 = 1
+    let sensitive: Vec<str> = []
+    let one_way: Vec<str> = []
+    let plumbing: Vec<str> = []
+    let surface: Vec<str> = []
+    let code_files: u64 = 0
+    let test_files: u64 = 0
+
+    for f in files {
+        let p = normalize_path(f.file)
+        let ws = words(p)
+        let sensitive_hit = false
+        for w in ws {
+            if is_sensitive_word(w) {
+                sensitive_hit = true
+            }
+        }
+        if sensitive_hit && !sensitive.contains(p) {
+            sensitive.push(p.clone())
+        }
+
+        let ext = extension_of(p)
+        let one_way_hit = ext == "sql" || ext == "prisma"
+        if !one_way_hit {
+            let ws2 = words(p)
+            for w in ws2 {
+                if w == "migration" || w == "migrations" || w == "migrate" {
+                    one_way_hit = true
+                }
+            }
+        }
+        if one_way_hit && !one_way.contains(p) {
+            one_way.push(p.clone())
+        }
+
+        if (is_manifest_path(p) || is_infra_path(p)) && !plumbing.contains(p) {
+            plumbing.push(p.clone())
+        }
+
+        let export_gone = false
+        for hunk in f.hunks {
+            for line in hunk.lines {
+                if line.kind == "remove" && is_export_decl(line.content) {
+                    export_gone = true
+                }
+            }
+        }
+        if (is_schema_path(p) || export_gone) && !surface.contains(p) {
+            surface.push(p.clone())
+        }
+
+        if is_test_path(p) {
+            test_files += 1
+        } else if is_code_path(p) {
+            code_files += 1
+        }
+    }
+
+    if sensitive.len() > 0 {
+        level += 2
+        reasons.push(dad.ImpactSignal {
+            signal: "sensitive-area"
+            detail: some_paths(sensitive)
+            from: "signals"
+        })
+    }
+
+    if one_way.len() > 0 {
+        level += 2
+        reasons.push(dad.ImpactSignal {
+            signal: "one-way-change"
+            detail: some_paths(one_way)
+            from: "signals"
+        })
+    }
+
+    if plumbing.len() > 0 {
+        level += 1
+        reasons.push(dad.ImpactSignal {
+            signal: "dependencies-or-infra"
+            detail: some_paths(plumbing)
+            from: "signals"
+        })
+    }
+
+    let surface_removed = false
+    if surface.len() == 0 && raw_diff.len() > 0 {
+        for line in raw_diff.lines() {
+            let t = line.trim()
+            if t.starts_with("-") && !t.starts_with("---") && is_export_decl(t[1..].clone()) {
+                surface_removed = true
+            }
+        }
+    }
+    if surface.len() > 0 || surface_removed {
+        level += 1
+        let detail = if surface.len() > 0 {
+            "${some_paths(surface)}: an exported declaration or an API schema changed"
+        } else {
+            "an exported declaration was removed"
+        }
+        reasons.push(dad.ImpactSignal { signal: "public-surface", detail: detail, from: "signals" })
+    }
+
+    if code_files > 0 && test_files == 0 {
+        level += 1
+        let noun = if code_files == 1 { "file" } else { "files" }
+        reasons.push(dad.ImpactSignal {
+            signal: "no-test-change"
+            detail: "${code_files} source ${noun} changed, no test file"
+            from: "signals"
+        })
+    }
+
+    let capped = std.num.min(level, 5)
+    dad.ImpactSummary { level: capped, band: band_of(capped), by: "signals", reasons: reasons }
+}
+
+// --- Changed symbol extraction ---
+
+/// Whether `b[at..at + len(w)]` spells `w` and is not followed by an identifier byte.
+priv fn word_at(b: [u8], at: u64, w: str) -> bool {
+    let wb: [u8] = w
+    if at + wb.len() > b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < wb.len() {
+        if b[at + i] != wb[i] {
+            return false
+        }
+        i += 1
+    }
+    if at + wb.len() < b.len() {
+        let c = b[at + wb.len()]
+        if is_ident_byte(c) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn skip_spaces(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_space_byte(b[i]) {
+        i += 1
+    }
+    i
+}
+
+priv fn read_ident(b: [u8], from: u64) -> Option<str> {
+    let pos = skip_spaces(b, from)
+    if pos >= b.len() {
+        return .None
+    }
+    if !is_alpha_byte(b[pos]) && b[pos] != '_' && b[pos] != '"' {
+        return .None
+    }
+    let out = std.text.with_capacity(24)
+    let i = pos
+    while i < b.len() {
+        let c = b[i]
+        if is_ident_byte(c) {
+            if c < 128 {
+                out.push_byte(c)
+            }
+            i += 1
+        } else if c == '"' {
+            // quoted SQL identifier: keep the inside, skip the quotes
+            i += 1
+        } else {
+            break
+        }
+    }
+    if out.len() == 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// The identifier a declaration line introduces, if the line opens one.
+pub fn symbol_from_line(line: str) -> Option<str> {
+    let t = line.trim()
+    if t.len() == 0 {
+        return .None
+    }
+    if t.starts_with("//") || t.starts_with("#") || t.starts_with("--") || t.starts_with("*") {
+        return .None
+    }
+    let b: [u8] = t
+    let exported = false
+    let pos: u64 = 0
+    let scanning = true
+    while scanning {
+        scanning = false
+        if word_at(b, pos, "export") {
+            exported = true
+            pos = skip_spaces(b, pos + 6)
+            scanning = true
+        } else if word_at(b, pos, "pub") {
+            exported = true
+            pos = skip_spaces(b, pos + 3)
+            scanning = true
+        } else if word_at(b, pos, "public") {
+            exported = true
+            pos = skip_spaces(b, pos + 6)
+            scanning = true
+        } else if word_at(b, pos, "declare") {
+            pos = skip_spaces(b, pos + 7)
+            scanning = true
+        } else if word_at(b, pos, "async") {
+            pos = skip_spaces(b, pos + 5)
+            scanning = true
+        } else if word_at(b, pos, "static") {
+            pos = skip_spaces(b, pos + 6)
+            scanning = true
+        } else if word_at(b, pos, "default") {
+            pos = skip_spaces(b, pos + 7)
+            scanning = true
+        } else if word_at(b, pos, "abstract") {
+            pos = skip_spaces(b, pos + 8)
+            scanning = true
+        } else if word_at(b, pos, "final") {
+            pos = skip_spaces(b, pos + 5)
+            scanning = true
+        }
+    }
+
+    let lower = std.text.ascii_lower_str(t)
+    if lower.starts_with("create ") {
+        return sql_definition_name(lower)
+    }
+
+    let after: Option<u64> = .None
+    let plain: Vec<str> = [
+        "function",
+        "def",
+        "class",
+        "interface",
+        "struct",
+        "enum",
+        "trait",
+        "impl",
+        "namespace",
+        "module",
+        "fn",
+        "func",
+        "fun",
+        "sub",
+        "proc",
+    ]
+    for kw in plain {
+        if word_at(b, pos, kw) {
+            after = .Some(pos + kw.len())
+            break
+        }
+    }
+    let data: Vec<str> = ["const", "let", "var", "type"]
+    if after is .None && exported {
+        for kw in data {
+            if word_at(b, pos, kw) {
+                after = .Some(pos + kw.len())
+                break
+            }
+        }
+    }
+
+    let .Some(start) = after else { return .None }
+    read_ident(b, start)
+}
+
+priv fn sql_definition_name(lower: str) -> Option<str> {
+    let kwargs: Vec<str> = ["function", "view", "procedure", "trigger"]
+    for kw in kwargs {
+        let idx = lower.find(kw) catch { NotFound => continue }
+        let b: [u8] = lower
+        let start = skip_spaces(b, idx + kw.len())
+        let from = if std.text.matches_at(lower, start, "if not exists ") {
+            skip_spaces(b, start + 14)
+        } else {
+            start
+        }
+        let first = read_ident(b, from) ?? ""
+        if first.len() == 0 {
+            continue
+        }
+        // A qualified name keeps its last segment.
+        let end = from + first.len()
+        if end < b.len() && b[end] == '.' {
+            if read_ident(b, end + 1) is .Some(next) {
+                return .Some(next)
+            }
+        }
+        return .Some(first)
+    }
+    .None
+}
+
+/// Declaration names touched by the diff, sorted, deduplicated.
+pub fn extract_changed_symbols(files: Vec<dad.DiffFile>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in files {
+        for hunk in f.hunks {
+            for line in hunk.lines {
+                if line.kind != "add" && line.kind != "remove" {
+                    continue
+                }
+                if symbol_from_line(line.content) is .Some(sym) {
+                    if !out.contains(sym) {
+                        out.push(sym)
+                    }
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+// --- SQL migration stamps and hazards ---
+
+@derive(Copy)
+priv enum StampKind {
+    Date
+    Seq
+}
+
+priv struct Stamp {
+    kind: StampKind
+    normalized: str
+    width: u64
+    raw: str
+}
+
+priv struct Peer {
+    path: str
+    stamp: Stamp
+}
+
+priv fn digits_at(b: [u8], at: u64, count: u64) -> bool {
+    if at + count > b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < count {
+        if !is_digit_byte(b[at + i]) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn digits_str(b: [u8], at: u64, count: u64) -> str {
+    let out = std.text.with_capacity(count + 1)
+    let i: u64 = 0
+    while i < count {
+        let c = b[at + i]
+        if c < 128 {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn digit_count(b: [u8], at: u64) -> u64 {
+    let i = at
+    while i < b.len() && is_digit_byte(b[i]) {
+        i += 1
+    }
+    i - at
+}
+
+priv fn pad_stamp(s: str, want: u64) -> str {
+    if s.len() >= want {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(want)
+    out.push(s)
+    let i = s.len()
+    while i < want {
+        out.push_byte('0')
+        i += 1
+    }
+    out
+}
+
+priv fn time_digits(b: [u8], from: u64) -> Option<(str, u64)> {
+    if !digits_at(b, from, 2) {
+        return .None
+    }
+    let out = digits_str(b, from, 2)
+    let after_sep = from + 2
+    let p = if after_sep < b.len() && (b[after_sep] == '-' || b[after_sep] == ':') { after_sep + 1 } else { after_sep }
+    if !digits_at(b, p, 2) {
+        return .None
+    }
+    out.push(digits_str(b, p, 2))
+    let after_next = p + 2
+    let q = if after_next < b.len() && (b[after_next] == '-' || b[after_next] == ':') { after_next + 1 } else { after_next }
+    if !digits_at(b, q, 2) {
+        return .None
+    }
+    out.push(digits_str(b, q, 2))
+    .Some((out, q + 2))
+}
+
+/// `20260301_init.sql` -> stamp `20260301`; `2026-03-01_x.sql` -> `2026-03-01`;
+/// `0002_users.sql` -> sequence stamp `0002`.
+priv fn parse_stamp(path: str) -> Option<Stamp> {
+    let base_orig = file_name_of(path)
+    let base = std.text.ascii_lower_str(base_orig)
+    if !base.ends_with(".sql") {
+        return .None
+    }
+    let b: [u8] = base
+    let n = b.len()
+
+    // 1) ISO date, optionally with a time component.
+    if n >= 10 && digits_at(b, 0, 4) && b[4] == '-' && digits_at(b, 5, 2) && b[7] == '-' && digits_at(b, 8, 2) {
+        let out = std.text.with_capacity(16)
+        let i: u64 = 0
+        while i < 10 {
+            let c = b[i]
+            if c != '-' && c < 128 {
+                out.push_byte(c)
+            }
+            i += 1
+        }
+        let date_end: u64 = 10
+        let pos = if date_end < n && (b[date_end] == '_' || b[date_end] == 'T' || b[date_end] == '-') {
+            if time_digits(b, date_end + 1) is .Some(pair) {
+                out.push(pair.0)
+                pair.1
+            } else {
+                date_end
+            }
+        } else {
+            date_end
+        }
+        if pos < n && !is_stamp_sep(b[pos]) {
+            return .None
+        }
+        let width = out.len()
+        return .Some(Stamp {
+            kind: .Date
+            normalized: pad_stamp(out, 14)
+            width: width
+            raw: base[..pos].clone()
+        })
+    }
+
+    let count = digit_count(b, 0)
+    let bounded = count == n || (count < n && is_stamp_sep(b[count]))
+
+    // 2) 8-14 digit date prefix.
+    if count >= 8 && count <= 14 && bounded {
+        let digits = digits_str(b, 0, count)
+        return .Some(Stamp {
+            kind: .Date
+            normalized: pad_stamp(digits, 14)
+            width: count
+            raw: digits
+        })
+    }
+
+    // 3) Monotonic 4-7 digit sequence prefix.
+    if count >= 4 && count <= 7 && bounded {
+        let digits = digits_str(b, 0, count)
+        return .Some(Stamp {
+            kind: .Seq
+            normalized: digits.clone()
+            width: count
+            raw: digits
+        })
+    }
+
+    .None
+}
+
+/// New `.sql` files whose date/sequence prefix sorts before the newest existing migration in
+/// the same directory, or that reuse a stamp another migration already owns.
+pub fn detect_sql_migration_issues(
+    files: Vec<dad.DiffFile>,
+    existing_migrations: Vec<str>,
+) -> Vec<SqlMigrationIssue> {
+    let existing: Vec<str> = []
+    for m in existing_migrations {
+        let norm = normalize_path(m)
+        if extension_of(norm) == "sql" && !existing.contains(norm) {
+            existing.push(norm)
+        }
+    }
+
+    let candidates: Vec<str> = []
+    for f in files {
+        if f.is_deleted is .Some(true) {
+            continue
+        }
+        let p = normalize_path(f.file)
+        if extension_of(p) != "sql" {
+            continue
+        }
+        if existing.contains(p) || candidates.contains(p) {
+            continue
+        }
+        candidates.push(p)
+    }
+    candidates.sort()
+
+    let issues: Vec<SqlMigrationIssue> = []
+    let claimed: Map<str, str> = Map.new()
+
+    for path in candidates {
+        let dir = dir_of(path)
+        let peers: Vec<Peer> = []
+        for m in existing {
+            if dir_of(m) != dir {
+                continue
+            }
+            if parse_stamp(m) is .Some(st) {
+                peers.push(Peer { path: m.clone(), stamp: st })
+            }
+        }
+
+        let stamp_opt = parse_stamp(path)
+        if stamp_opt is .None {
+            if peers.len() > 0 {
+                issues.push(SqlMigrationIssue {
+                    kind: "missing-migration-stamp"
+                    path: path.clone()
+                    detail: "no date or sequence prefix while ${peers.len()} sibling migration(s) use one"
+                })
+            }
+            continue
+        }
+        let .Some(stamp) = stamp_opt else { continue }
+
+        // A stamp reused by an earlier new file in the same directory.
+        let claim_key = "${dir}|${stamp.normalized}"
+        let prior_owner = claimed.get_cloned(claim_key) ?? ""
+        claimed.insert(move claim_key, move path.clone())
+
+        if prior_owner.len() > 0 {
+            issues.push(SqlMigrationIssue {
+                kind: "duplicate-migration-stamp"
+                path: path.clone()
+                detail: "stamp ${stamp.raw} is also used by ${prior_owner}"
+            })
+            continue
+        }
+
+        if peers.len() == 0 {
+            continue
+        }
+
+        let all_same_width = true
+        if stamp.kind is .Seq {
+            let k: u64 = 0
+            while k < peers.len() {
+                if peers.get_view(k) is .Some(q) {
+                    if !(q.stamp.kind is .Seq) || q.stamp.width != stamp.width {
+                        all_same_width = false
+                    }
+                }
+                k += 1
+            }
+        }
+
+        let newest_path = ""
+        let newest_norm = ""
+        let newest_raw = ""
+        let have_newest = false
+        let duplicate_of = ""
+        let i: u64 = 0
+        while i < peers.len() {
+            if peers.get_cloned(i) is .Some(p) {
+                if std.text.cmp(p.stamp.normalized, stamp.normalized) is .Equal {
+                    duplicate_of = p.path.clone()
+                }
+                let usable = if stamp.kind is .Date {
+                    p.stamp.kind is .Date
+                } else {
+                    all_same_width
+                }
+                if usable {
+                    if !have_newest || std.text.cmp(p.stamp.normalized, newest_norm) is .Greater {
+                        newest_path = p.path.clone()
+                        newest_norm = p.stamp.normalized.clone()
+                        newest_raw = p.stamp.raw.clone()
+                        have_newest = true
+                    }
+                }
+            }
+            i += 1
+        }
+
+        if duplicate_of.len() > 0 {
+            issues.push(SqlMigrationIssue {
+                kind: "duplicate-migration-stamp"
+                path: path.clone()
+                detail: "stamp ${stamp.raw} is already used by ${duplicate_of}"
+            })
+        }
+
+        if have_newest && std.text.cmp(stamp.normalized, newest_norm) is .Less {
+            issues.push(SqlMigrationIssue {
+                kind: "backdated-migration"
+                path: path.clone()
+                detail: "stamp ${stamp.raw} sorts before newest existing ${newest_path} (${newest_raw})"
+            })
+        }
+    }
+
+    issues
+}
+
+// --- Repo-wide caller search ---
+
+/// The text a diff leaves behind: added lines in place, with context lines kept.
+priv fn added_text(file: dad.DiffFile) -> str {
+    let out = std.text.with_capacity(256)
+    for hunk in file.hunks {
+        for line in hunk.lines {
+            if line.kind == "add" || line.kind == "context" {
+                out.push(line.content)
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+/// Canonical names of the functions and views a SQL text creates.
+priv fn sql_definitions_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let lower = std.text.ascii_lower_str(line.trim())
+        if lower.starts_with("create ") {
+            if sql_definition_name(lower) is .Some(name) {
+                if name.len() >= 3 && !out.contains(name) {
+                    out.push(name)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn skipped_dir_name(name: str) -> bool {
+    if name == "node_modules" || name == "dist" || name == "build" || name == "coverage" {
+        return true
+    }
+    if name == "vendor" || name == "third_party" || name == "__generated__" || name == "__snapshots__" {
+        return true
+    }
+    if name == ".next" || name == ".svelte-kit" || name == ".git" {
+        return true
+    }
+    false
+}
+
+priv fn has_skipped_dir(path: str) -> bool {
+    let segments = path.split("/")
+    let n = segments.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if segments.get_view(i) is .Some(seg) {
+            if skipped_dir_name(seg) {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn exit_ok(status: std.sys.Exit) -> bool {
+    if status is .Code(code) { code == 0 } else { false }
+}
+
+priv fn git_status(args: Vec<str>, cwd: str) -> std.sys.Output needs { std.sys.Process } fails { dad.DadError } {
+    dad.proc.run_cmd_status("git", args, cwd, .None, 10_000_000_000)?
+}
+
+priv fn snippet_of(text: str) -> str {
+    if text.len() <= MAX_SNIPPET_CHARS {
+        return text.clone()
+    }
+    let cut = std.text.floor_char_boundary(text, MAX_SNIPPET_CHARS - 3)
+    "${text[..cut].clone()}..."
+}
+
+/// Untouched tracked files that mention a symbol the diff introduced or removed.
+pub fn analyze_repo_impact(cwd: str, files: Vec<dad.DiffFile>) -> RepoImpactReport needs { std.sys.Process, std.sys.Fs } {
+    let changed: Vec<str> = []
+    for f in files {
+        let p = normalize_path(f.file)
+        if !changed.contains(p) {
+            changed.push(p)
+        }
+    }
+
+    // Migrations already tracked on this branch.
+    let existing: Vec<str> = []
+    let ls = (try git_status(["ls-files"], cwd)).ok()
+    if ls is .Some(out) {
+        if exit_ok(out.status) {
+            for line in out.stdout.lines() {
+                let t = line.trim()
+                if t.len() > 0 && extension_of(t) == "sql" {
+                    existing.push(t.clone())
+                }
+            }
+        }
+    }
+
+    let sql_issues = detect_sql_migration_issues(files, existing)
+
+    // Restated SQL definitions: a changed migration re-creating a function or view that
+    // another tracked migration already owns.
+    for f in files {
+        if f.is_deleted is .Some(true) {
+            continue
+        }
+        let p = normalize_path(f.file)
+        if extension_of(p) != "sql" {
+            continue
+        }
+        let text_opt = (try std.sys.Fs.read_text(std.path.join(cwd, p))).ok()
+        let text = if text_opt is .Some(t) { t } else { added_text(f) }
+        let read_defs = sql_definitions_in(text)
+        let defs = if read_defs.len() > 0 { read_defs } else { sql_definitions_in(added_text(f)) }
+        for name in defs {
+            let args: Vec<str> = ["-c", "core.quotePath=false", "grep", "-l", "-I", "-i", "-F", "-e"]
+            args.push(name.clone())
+            args.push("--")
+            args.push("*.sql")
+            let found = (try git_status(args, cwd)).ok()
+            let .Some(out) = found else { continue }
+            if !exit_ok(out.status) {
+                continue
+            }
+            for hit in out.stdout.lines() {
+                let other = hit.trim()
+                if other.len() > 0 && other != p {
+                    sql_issues.push(SqlMigrationIssue {
+                        kind: "restated-sql-definition"
+                        path: p.clone()
+                        detail: "definition ${name} is also created in ${other}"
+                    })
+                }
+            }
+        }
+    }
+
+    // Symbol-by-symbol fixed-string search across tracked files.
+    let symbols = extract_changed_symbols(files)
+    let callers: Vec<CallerHit> = []
+    let seen: Vec<str> = []
+    let git_available = true
+    let si: u64 = 0
+    while si < symbols.len() && si < MAX_SYMBOLS && callers.len() < MAX_CALLERS && git_available {
+        let sym = symbols.get_cloned(si) ?? ""
+        si += 1
+        if sym.len() < 2 {
+            continue
+        }
+        let args: Vec<str> = ["-c", "core.quotePath=false", "grep", "-n", "-I", "--no-color", "-F", "-w", "-e"]
+        args.push(sym.clone())
+        args.push("--")
+        let res = (try git_status(args, cwd)).ok()
+        let .Some(out) = res else {
+            git_available = false
+            continue
+        }
+        if !exit_ok(out.status) && out.stdout.len() == 0 {
+            // git grep exits 1 for "no match"; a broken repo has nothing to scan either.
+            continue
+        }
+        for raw in out.stdout.lines() {
+            let c1 = raw.find(":") catch { NotFound => continue }
+            if c1 == 0 {
+                continue
+            }
+            let c2 = raw.find_from(":", c1 + 1) catch { NotFound => continue }
+            if c2 <= c1 + 1 {
+                continue
+            }
+            let path = raw[..c1].clone()
+            let line_no = std.num.parse_u64(raw[c1 + 1..c2].clone()) ?? 0
+            if line_no == 0 {
+                continue
+            }
+            if changed.contains(path) || has_skipped_dir(path) {
+                continue
+            }
+            let key = "${path}:${line_no}:${sym}"
+            if seen.contains(key) {
+                continue
+            }
+            seen.push(key)
+            callers.push(CallerHit {
+                symbol: sym.clone()
+                file: path
+                line: line_no
+                snippet: snippet_of(raw[c2 + 1..].trim())
+            })
+            if callers.len() >= MAX_CALLERS {
+                break
+            }
+        }
+    }
+
+    let prompt_block = build_prompt_block(callers, sql_issues)
+    RepoImpactReport { callers: callers, sql_issues: sql_issues, prompt_block: prompt_block }
+}
+
+/// A tight, high-signal plain-text summary capped around 6,000 characters.
+pub fn build_prompt_block(callers: Vec<CallerHit>, issues: Vec<SqlMigrationIssue>) -> str {
+    let out = std.text.with_capacity(1024)
+
+    if callers.len() > 0 {
+        out.push("Repo-wide unchanged callers:\n")
+        let shown = std.num.min(callers.len(), MAX_SECTION_ENTRIES)
+        let i: u64 = 0
+        while i < shown {
+            if callers.get_view(i) is .Some(h) {
+                out.push("- ${h.file}:${h.line} [${h.symbol}] ${h.snippet}\n")
+            }
+            i += 1
+        }
+        if callers.len() > shown {
+            out.push("(and ${callers.len() - shown} more)\n")
+        }
+    }
+
+    if issues.len() > 0 {
+        if out.len() > 0 {
+            out.push("\n")
+        }
+        out.push("SQL migration issues:\n")
+        let shown = std.num.min(issues.len(), MAX_SECTION_ENTRIES)
+        let i: u64 = 0
+        while i < shown {
+            if issues.get_view(i) is .Some(it) {
+                out.push("- [${it.kind}] ${it.path}: ${it.detail}\n")
+            }
+            i += 1
+        }
+        if issues.len() > shown {
+            out.push("(and ${issues.len() - shown} more)\n")
+        }
+    }
+
+    if out.len() <= MAX_PROMPT_CHARS {
+        return out
+    }
+    let cut = std.text.floor_char_boundary(out, MAX_PROMPT_CHARS - 16)
+    "${out[..cut].clone()}\n... (truncated)"
+}

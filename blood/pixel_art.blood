@@ -1,0 +1,638 @@
+namespace dad.art
+
+// Hand-crafted DadMark pixel-art sprites rendered with Unicode half-blocks (`▀`/`▄`),
+// modeled on the `nicknisi-header` Pi startup screen technique (2 vertical pixels per cell).
+//
+// Palette tokens:
+//   `.` transparent (terminal background shows through)
+//   `A` active dad accent badge circle (live-tinted when cycling accents with `t`)
+//   `I` deep navy ink (#15233F: hair, glasses frames, pupils, handlebar mustache, chin)
+//   `S` warm skin (#FFF6E6)
+//   `B` rosy cheek blush (#FFC2A0)
+//   `W` crisp white round glasses lenses (#FFFFFF)
+//   `G` approval sparkle gold (#FDE047)
+//   `R` error alert red (#F87171)
+
+// --- Sprites ----------------------------------------------------------------
+
+priv fn hero_calm() -> Vec<str> {
+    [
+        "......AAAAAAAAAA......",
+        "....AAAAAAAAAAAAAA....",
+        "...AAAIIIIIIIIIIAAA...",
+        "..AAIIIIIIIIIIIIIIAA..",
+        ".AAIIIIISSSSSSIIIIIAA.",
+        ".AAIIISSSSSSSSSSIIIAA.",
+        "AAIIISIIISSSSIIISIIIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        "AAIIIWWWWIIIIWWWWIIIAA",
+        "AAISIWIIWISSIWIIWISIAA",
+        "AAISIWWWWISSIWWWWISIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        ".AAISBBSSSSSSSSBBSIAA.",
+        ".AAISSIIIIIIIIIISSIAA.",
+        ".AAIIIIIIIIIIIIIIIIAA.",
+        "..AAIIIIISSSSIIIIIAA..",
+        "...AAASSSSIISSSSAAA...",
+        "....AAAAIIIIIIAAAA....",
+        "......AAAAAAAAAA......",
+        "......................",
+    ]
+}
+
+priv fn hero_wink() -> Vec<str> {
+    [
+        "......AAAAAAAAAA...G..",
+        "....AAAAAAAAAAAAAA..G.",
+        "...AAAIIIIIIIIIIAAAG..",
+        "..AAIIIIIIIIIIIIIIAA..",
+        ".AAIIIIISSSSSSIIIIIAA.",
+        ".AAIIISSSSSSSSSSIIIAA.",
+        "AAIIISIIISSSSIIISIIIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        "AAIIIWWWWIIIIWWWWIIIAA",
+        "AAISIWIIWISSIWIIWISIAA",
+        "AAISIWWWWISSIIWWIISIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        ".AAISBBSSSSSSSSBBSIAA.",
+        ".AAISSIIIIIIIIIISSIAA.",
+        ".AAIIIIIIIIIIIIIIIIAA.",
+        "..AAIIIIISSSSIIIIIAA..",
+        "...AAASSSSIISSSSAAA...",
+        "....AAAAIIIIIIAAAA....",
+        "......AAAAAAAAAA......",
+        "......................",
+    ]
+}
+
+priv fn hero_blocker() -> Vec<str> {
+    [
+        "......AAAAAAAAAA......",
+        "....AAAAAAAAAAAAAA....",
+        "...AAAIIIIIIIIIIAAA...",
+        "..AAIIIIIIIIIIIIIIAA..",
+        ".AAIIIIISSSSSSIIIIIAA.",
+        ".AAIIISIISSSSIISIIIAA.",
+        "AAIIISSSIISSIISSSIIIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        "AAIIIWWWWIIIIWWWWIIIAA",
+        "AAISIWIIWISSIWIIWISIAA",
+        "AAISIWWWWISSIWWWWISIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        ".AAISBBSSSSSSSSBBSIAA.",
+        ".AAISSIIIIIIIIIISSIAA.",
+        ".AAIIIIIIIIIIIIIIIIAA.",
+        "..AAIIIIISSSSIIIIIAA..",
+        "...AAASSSSIISSSSAAA...",
+        "....AAAAIIIIIIAAAA....",
+        "......AAAAAAAAAA......",
+        "......................",
+    ]
+}
+
+priv fn hero_reading_right() -> Vec<str> {
+    [
+        "......AAAAAAAAAA......",
+        "....AAAAAAAAAAAAAA....",
+        "...AAAIIIIIIIIIIAAA...",
+        "..AAIIIIIIIIIIIIIIAA..",
+        ".AAIIIIISSSSSSIIIIIAA.",
+        ".AAIIISSSSSSSSSSIIIAA.",
+        "AAIIISIIISSSSIIISIIIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        "AAIIIWWWWIIIIWWWWIIIAA",
+        "AAISIWWIIISSIWWIIISIAA",
+        "AAISIWWWWISSIWWWWISIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        ".AAISBBSSSSSSSSBBSIAA.",
+        ".AAISSIIIIIIIIIISSIAA.",
+        ".AAIIIIIIIIIIIIIIIIAA.",
+        "..AAIIIIISSSSIIIIIAA..",
+        "...AAASSSSIISSSSAAA...",
+        "....AAAAIIIIIIAAAA....",
+        "......AAAAAAAAAA......",
+        "......................",
+    ]
+}
+
+priv fn hero_reading_left() -> Vec<str> {
+    [
+        "......AAAAAAAAAA......",
+        "....AAAAAAAAAAAAAA....",
+        "...AAAIIIIIIIIIIAAA...",
+        "..AAIIIIIIIIIIIIIIAA..",
+        ".AAIIIIISSSSSSIIIIIAA.",
+        ".AAIIISSSSSSSSSSIIIAA.",
+        "AAIIISIIISSSSIIISIIIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        "AAIIIWWWWIIIIWWWWIIIAA",
+        "AAISIIIWWISSIIIWWISIAA",
+        "AAISIWWWWISSIWWWWISIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        ".AAISBBSSSSSSSSBBSIAA.",
+        ".AAISSIIIIIIIIIISSIAA.",
+        ".AAIIIIIIIIIIIIIIIIAA.",
+        "..AAIIIIISSSSIIIIIAA..",
+        "...AAASSSSIISSSSAAA...",
+        "....AAAAIIIIIIAAAA....",
+        "......AAAAAAAAAA......",
+        "......................",
+    ]
+}
+
+priv fn hero_error() -> Vec<str> {
+    [
+        "......AAAAAAAAAA......",
+        "....AAAAAAAAAAAAAA....",
+        "...AAAIIIIIIIIIIAAA...",
+        "..AAIIIIIIIIIIIIIIAA..",
+        ".AAIIIIISSSSSSIIIIIAA.",
+        ".AAIIISSSSSSSSSSIIIAA.",
+        "AAIIISSSSSSSSSSSSIIIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        "AAIIIRWWRIIIIRWWRIIIAA",
+        "AAISIWRRWISSIWRRWISIAA",
+        "AAISIRWWRISSIRWWRISIAA",
+        "AAIISIIIIISSIIIIISIIAA",
+        ".AAISSSSSSSSSSSSSSIAA.",
+        ".AAISSIIIIIIIIIISSIAA.",
+        ".AAIIIIIIIIIIIIIIIIAA.",
+        "..AAIIIIISSSSIIIIIAA..",
+        "...AAASSSSIISSSSAAA...",
+        "....AAAAIIIIIIAAAA....",
+        "......AAAAAAAAAA......",
+        "......................",
+    ]
+}
+
+priv fn mini_calm() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AAIIIIIIIIIIAA.",
+        ".AIISSSSSSSSIIA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIWWWIIIIWWWIAA",
+        "AAIWIWISSIWIWIAA",
+        "AAIWWWISSIWWWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".AISBSSSSSSBSIA.",
+        ".AAIIIIIIIIIIAA.",
+        "..AAISSIISSIAA..",
+        "...AAIIIIIIAA...",
+        ".....AAAAAA.....",
+    ]
+}
+
+priv fn mini_wink() -> Vec<str> {
+    [
+        "....AAAAAAAA..G.",
+        "..AAIIIIIIIIAA..",
+        ".AAIIIIIIIIIIAA.",
+        ".AIISSSSSSSSIIA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIWWWIIIIWWWIAA",
+        "AAIWIWISSIIIIIAA",
+        "AAIWWWISSIWWWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".AISBSSSSSSBSIA.",
+        ".AAIIIIIIIIIIAA.",
+        "..AAISSIISSIAA..",
+        "...AAIIIIIIAA...",
+        ".....AAAAAA.....",
+    ]
+}
+
+priv fn mini_blocker() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AAIIIIIIIIIIAA.",
+        ".AIISISSSISIIIA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIWWWIIIIWWWIAA",
+        "AAIWIWISSIWIWIAA",
+        "AAIWWWISSIWWWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".AISBSSSSSSBSIA.",
+        ".AAIIIIIIIIIIAA.",
+        "..AAISSIISSIAA..",
+        "...AAIIIIIIAA...",
+        ".....AAAAAA.....",
+    ]
+}
+
+priv fn mini_reading() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AAIIIIIIIIIIAA.",
+        ".AIISSSSSSSSIIA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIWWWIIIIWWWIAA",
+        "AAIWWIISSIWWIIAA",
+        "AAIWWWISSIWWWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".AISBSSSSSSBSIA.",
+        ".AAIIIIIIIIIIAA.",
+        "..AAISSIISSIAA..",
+        "...AAIIIIIIAA...",
+        ".....AAAAAA.....",
+    ]
+}
+
+priv fn mini_error() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AAIIIIIIIIIIAA.",
+        ".AIISSSSSSSSIIA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIRWRIIIIRWRIAA",
+        "AAIWRWISSIWRWIAA",
+        "AAIRWRISSIRWRIAA",
+        ".AIIIIISSIIIIIA.",
+        ".AISSSSSSSSSSIA.",
+        ".AAIIIIIIIIIIAA.",
+        "..AAISSIISSIAA..",
+        "...AAIIIIIIAA...",
+        ".....AAAAAA.....",
+    ]
+}
+
+priv fn header_calm() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AASSSSSSSSSSAA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIWWWIIIIWWWIAA",
+        "AAIWIWISSIWIWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".ASBSSSSSSSSBSA.",
+        ".ASSSSIIIISSSSA.",
+        ".ASSIIIIIIIISSA.",
+        "..AASSSSSSSSAA..",
+        "....AAAAAAAA....",
+    ]
+}
+
+priv fn header_wink() -> Vec<str> {
+    [
+        "....AAAAAAAA..G.",
+        "..AAIIIIIIIIAA..",
+        ".AASSSSSSSSSSAA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIWWWIIIIWIWIAA",
+        "AAIWIWISSIWWWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".ASBSSSSSSSSBSA.",
+        ".ASSSSIIIISSSSA.",
+        ".ASSIIIIIIIISSA.",
+        "..AASSSSSSSSAA..",
+        "....AAAAAAAA....",
+    ]
+}
+
+priv fn header_blocker() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AASSSSSSSSSSAA.",
+        ".AIIISSSSSSIIIA.",
+        "AAIWWIIIIIIWWIAA",
+        "AAIWIWISSIWIWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".ASBSSSSSSSSBSA.",
+        ".ASSSSIIIISSSSA.",
+        ".ASSIIIIIIIISSA.",
+        "..AASSSSSSSSAA..",
+        "....AAAAAAAA....",
+    ]
+}
+
+priv fn header_reading() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AASSSSSSSSSSAA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIWWWIIIIWWWIAA",
+        "AAIWWIISSIWWIIAA",
+        ".AIIIIISSIIIIIA.",
+        ".ASBSSSSSSSSBSA.",
+        ".ASSSSIIIISSSSA.",
+        ".ASSIIIIIIIISSA.",
+        "..AASSSSSSSSAA..",
+        "....AAAAAAAA....",
+    ]
+}
+
+priv fn header_error() -> Vec<str> {
+    [
+        "....AAAAAAAA....",
+        "..AAIIIIIIIIAA..",
+        ".AASSSSSSSSSSAA.",
+        ".AIIIIISSIIIIIA.",
+        "AAIRWRIIIIRWRIAA",
+        "AAIWRWISSIWRWIAA",
+        ".AIIIIISSIIIIIA.",
+        ".ASSSSSSSSSSSSA.",
+        ".ASSSSIIIISSSSA.",
+        ".ASSIIIIIIIISSA.",
+        "..AASSSSSSSSAA..",
+        "....AAAAAAAA....",
+    ]
+}
+
+// --- Sprite selection -------------------------------------------------------
+
+/// Sprite columns and pixel rows for a named size.
+pub fn sprite_dimensions(size: str) -> (u64, u64) {
+    if size == "hero" {
+        return (22, 10)
+    }
+    if size == "mini" {
+        return (16, 7)
+    }
+    (16, 6)
+}
+
+/// Grid rows for `size`/`mood` at animation tick 0.
+pub fn sprite_for(size: str, mood: str) -> Vec<str> {
+    if size == "hero" {
+        if mood == "wink" {
+            return hero_wink()
+        }
+        if mood == "blocker" {
+            return hero_blocker()
+        }
+        if mood == "error" {
+            return hero_error()
+        }
+        if mood == "reading" || mood == "syncing" {
+            return hero_reading_left()
+        }
+        return hero_calm()
+    }
+    if size == "header" {
+        if mood == "wink" {
+            return header_wink()
+        }
+        if mood == "blocker" {
+            return header_blocker()
+        }
+        if mood == "error" {
+            return header_error()
+        }
+        if mood == "reading" || mood == "syncing" {
+            return header_reading()
+        }
+        return header_calm()
+    }
+    if mood == "wink" {
+        return mini_wink()
+    }
+    if mood == "blocker" {
+        return mini_blocker()
+    }
+    if mood == "error" {
+        return mini_error()
+    }
+    if mood == "reading" || mood == "syncing" {
+        return mini_reading()
+    }
+    mini_calm()
+}
+
+// --- Cell rendering ---------------------------------------------------------
+
+priv fn token_rgb(t: u8, accent: dad.brand.AccentPalette) -> dad.brand.Rgb {
+    if t == 'A' {
+        return accent.primary
+    }
+    if t == 'I' {
+        return dad.brand.Rgb { r: 21, g: 35, b: 63 }
+    }
+    if t == 'S' {
+        return dad.brand.Rgb { r: 255, g: 246, b: 230 }
+    }
+    if t == 'B' {
+        return dad.brand.Rgb { r: 255, g: 194, b: 160 }
+    }
+    if t == 'W' {
+        return dad.brand.Rgb { r: 255, g: 255, b: 255 }
+    }
+    if t == 'G' {
+        return dad.brand.Rgb { r: 253, g: 224, b: 71 }
+    }
+    dad.brand.Rgb { r: 248, g: 113, b: 113 }
+}
+
+priv fn accent_ansi16_bg(fg_code: str) -> str {
+    let num = std.num.parse_u64(fg_code) ?? 0
+    "${num + 10}"
+}
+
+priv fn token_ansi16(t: u8, accent: dad.brand.AccentPalette) -> (str, str) {
+    if t == 'A' {
+        return (accent.ansi16_fg.clone(), accent_ansi16_bg(accent.ansi16_fg))
+    }
+    if t == 'I' {
+        return ("30", "40")
+    }
+    if t == 'S' {
+        return ("97", "107")
+    }
+    if t == 'B' {
+        return ("91", "101")
+    }
+    if t == 'W' {
+        return ("97", "107")
+    }
+    if t == 'G' {
+        return ("93", "103")
+    }
+    ("31", "41")
+}
+
+priv fn render_cell(top: u8, bottom: u8, truecolor: bool, accent: dad.brand.AccentPalette) -> str {
+    if top == '.' && bottom == '.' {
+        return " "
+    }
+    let e = dad.brand.esc()
+    if truecolor {
+        if top != '.' && bottom != '.' {
+            let up = token_rgb(top, accent)
+            let down = token_rgb(bottom, accent)
+            return "${e}[38;2;${up.r};${up.g};${up.b};48;2;${down.r};${down.g};${down.b}m▀${e}[0m"
+        }
+        if top != '.' {
+            let up = token_rgb(top, accent)
+            return "${e}[38;2;${up.r};${up.g};${up.b}m▀${e}[0m"
+        }
+        let down = token_rgb(bottom, accent)
+        return "${e}[38;2;${down.r};${down.g};${down.b}m▄${e}[0m"
+    }
+    if top != '.' && bottom != '.' {
+        let up = token_ansi16(top, accent)
+        let down = token_ansi16(bottom, accent)
+        return "${e}[${up.0};${down.1}m▀${e}[0m"
+    }
+    if top != '.' {
+        let up = token_ansi16(top, accent)
+        return "${e}[${up.0}m▀${e}[0m"
+    }
+    let down = token_ansi16(bottom, accent)
+    "${e}[${down.0}m▄${e}[0m"
+}
+
+/// Render the pixel-art DadMark for `mood`/`size`, falling back to the 3-line
+/// portrait when color is disabled or `--ascii` is requested.
+pub fn render_pixel_art(
+    mood: str,
+    size: str,
+    color: bool,
+    truecolor: bool,
+    ascii: bool,
+    accent: dad.brand.AccentPalette,
+) -> Vec<str> {
+    if !color || ascii {
+        return dad.brand.dad_portrait(mood, ascii)
+    }
+    let grid = sprite_for(size, mood)
+    if grid.len() % 2 == 1 {
+        let width = grid[0].len()
+        grid.push(std.text.repeat(".", width))
+    }
+    let lines: Vec<str> = []
+    let y = 0
+    while y < grid.len() {
+        let top = grid[y].clone()
+        let bottom = grid[y + 1].clone()
+        let width = top.len()
+        let line = std.text.with_capacity(width * 24)
+        let x = 0
+        while x < width {
+            let tc = top.byte(x)
+            let bc = if x < bottom.len() { bottom.byte(x) } else { '.' }
+            line.push(render_cell(tc, bc, truecolor, accent))
+            x = x + 1
+        }
+        lines.push(line)
+        y = y + 2
+    }
+    lines
+}
+
+// --- Logo layout ------------------------------------------------------------
+
+/// Render the full `dad logo` screen: hero portraits, compact headers, reactive
+/// icons, and the accent roster. Emits zero ANSI escapes when `color` is false.
+pub fn render_dad_logo(accent_id: str, color: bool, truecolor: bool, ascii: bool) -> str {
+    let accent = dad.brand.get_accent_palette(accent_id)
+    let use_pixel = color && !ascii
+    let col_w: u64 = if use_pixel { 22 } else { 10 }
+    let moods: Vec<str> = ["calm", "wink", "blocker", "reading"]
+    let labels: Vec<str> = ["calm", "approved (wink)", "diff-appointed", "reading"]
+
+    let out = std.text.with_capacity(16384)
+    out.push(dad.brand.accent_bold("dad", accent, color, truecolor))
+    out.push("  ")
+    let subtitle = "${dad.brand.tagline()} (${accent.name})"
+    out.push(dad.brand.dim(subtitle, color))
+    out.push("\n\n")
+
+    let rendered: Vec<Vec<str>> = []
+    for i in 0..moods.len() {
+        let body = render_pixel_art(moods[i].clone(), "hero", color, truecolor, ascii, accent)
+        rendered.push(body)
+    }
+    let rows: u64 = 0
+    for i in 0..rendered.len() {
+        let n = rendered[i].len()
+        if n > rows {
+            rows = n
+        }
+    }
+    let y = 0
+    while y < rows {
+        for i in 0..rendered.len() {
+            if i > 0 {
+                out.push("   ")
+            }
+            let body = rendered[i].clone()
+            if y < body.len() {
+                out.push(body[y].clone())
+            } else {
+                out.push(dad.brand.spaces(col_w))
+            }
+        }
+        out.push("\n")
+        y = y + 1
+    }
+    for i in 0..labels.len() {
+        if i > 0 {
+            out.push("   ")
+        }
+        out.push(dad.brand.pad_end(labels[i].clone(), col_w))
+    }
+    out.push("\n")
+
+    if use_pixel {
+        let headers: Vec<Vec<str>> = []
+        for i in 0..moods.len() {
+            let body = render_pixel_art(moods[i].clone(), "header", color, truecolor, ascii, accent)
+            headers.push(body)
+        }
+        let header_rows: u64 = 0
+        for i in 0..headers.len() {
+            let n = headers[i].len()
+            if n > header_rows {
+                header_rows = n
+            }
+        }
+        out.push("\n")
+        out.push(dad.brand.bold("Compact header size (16x12 px · 6 rows):", color))
+        out.push("\n")
+        let hy = 0
+        while hy < header_rows {
+            for i in 0..headers.len() {
+                if i > 0 {
+                    out.push("   ")
+                }
+                let body = headers[i].clone()
+                if hy < body.len() {
+                    out.push(body[hy].clone())
+                } else {
+                    out.push(dad.brand.spaces(16))
+                }
+            }
+            out.push("\n")
+            hy = hy + 1
+        }
+        for i in 0..labels.len() {
+            if i > 0 {
+                out.push("   ")
+            }
+            out.push(dad.brand.pad_end(labels[i].clone(), 16))
+        }
+        out.push("\n")
+    }
+
+    let f_calm = dad.brand.dad_face_inline("calm", ascii)
+    let f_reading = dad.brand.dad_face_inline_tick("reading", ascii, 1)
+    let f_blocker = dad.brand.dad_face_inline("blocker", ascii)
+    let f_wink = dad.brand.dad_face_inline("wink", ascii)
+    let f_error = dad.brand.dad_face_inline("error", ascii)
+    out.push("\n")
+    let icons_title = dad.brand.bold("1-line reactive icons:", color)
+    out.push("${icons_title}  calm ${f_calm}  ·  reading ${f_reading}  ·  blocker ${f_blocker}  ·  wink ${f_wink}  ·  error ${f_error}")
+    out.push("\n")
+    out.push(dad.brand.dim(
+        "Accents: dadcore, paprika, classic, tomato, forest, plum, sky (--accent <name>, --ansi16, --ascii, --no-color)",
+        color,
+    ))
+    out.push("\n")
+    out
+}

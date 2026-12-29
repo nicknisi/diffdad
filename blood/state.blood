@@ -1,0 +1,168 @@
+namespace dad.state
+
+// Port of the FileStateStore from packages/tui/src/adapters.ts and the atomic --state
+// read/write helpers from packages/tui/src/ci-publish.ts.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct CoreStateDoc {
+    pub version: u64 = 1
+    pub head: str
+    pub score: u64
+    pub impact: dad.ImpactSummary
+    @std.Json(omit_empty: true)
+    pub effort: Option<dad.EffortSummary> = .None
+    pub findings: Vec<dad.VerifiedFinding>
+    pub sources: Vec<str>
+    pub files_reviewed: u64 = 0
+    pub total_files: u64 = 0
+}
+
+pub fn local_state_path() -> str needs { std.sys.Env } {
+    dad.proc.xdg_state_path()
+}
+
+fn decode_entry(f: std.json.Field) -> Option<(str, dad.LocalReviewState)> {
+    let key = f.key_str() catch { std.json.Bad { .. } => return .None }
+    let st = f.value.decode<dad.LocalReviewState>() catch { std.json.Bad { .. } => return .None }
+    .Some((key, st))
+}
+
+/// Loads the whole `review-state.json` map of PR key -> local review state.
+pub fn load_all_local_states() -> Map<str, dad.LocalReviewState> needs { std.sys.Env, std.sys.Fs } {
+    let out: Map<str, dad.LocalReviewState> = Map.new()
+    let path = dad.proc.xdg_state_path()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return out
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return out
+        std.Malformed { .. } => return out
+    }
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return out
+    }
+    let bytes: [u8] = trimmed
+    let it = std.json.Cursor.new(bytes)
+    loop {
+        let next = it.next_field() catch { std.json.Bad { .. } => break }
+        if next is .Some(f) {
+            let decoded = decode_entry(f)
+            let .Some(pair) = decoded else { continue }
+            let _ = out.put(pair.0, pair.1)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+pub fn load_local_state(pr_key: str) -> dad.LocalReviewState needs { std.sys.Env, std.sys.Fs } {
+    let states = load_all_local_states()
+    let found = states.get_view_str(pr_key)
+    if found is .Some(v) {
+        return v.to_owned()
+    }
+    dad.empty_local_state()
+}
+
+fn indent_block(text: str, prefix: str) -> str {
+    let out = ""
+    let first = true
+    for line in text.split("\n") {
+        if !first {
+            out.push("\n")
+        }
+        first = false
+        out.push(prefix)
+        out.push(line)
+    }
+    out
+}
+
+fn local_states_json(states: Map<str, dad.LocalReviewState>) -> str {
+    let out = std.bytes.Bytes.new()
+    if states.is_empty() {
+        return "{}\n"
+    }
+    out.push_str("{\n")
+    let first = true
+    for k in states.keys_view() {
+        if !first {
+            out.push_str(",\n")
+        }
+        first = false
+        out.push_str("  ")
+        out.push_str(std.json.encode(k.clone()))
+        out.push_str(": ")
+        let entry = match states.get_view_str(k) {
+            .Some(v) => std.json.encode_pretty(v.clone())
+            .None => "{}"
+        }
+        out.push_str(indent_block(entry, "  "))
+    }
+    out.push_str("\n}\n")
+    out.to_str() catch { std.Malformed { .. } => "{}\n" }
+}
+
+/// Persists `state` under `pr_key`, preserving other PR entries in the same file.
+pub fn save_local_state(pr_key: str, state: dad.LocalReviewState) needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
+    let states = load_all_local_states()
+    states.put(pr_key.clone(), state.clone())
+    let text = local_states_json(states)
+    dad.proc.write_atomic_str(dad.proc.xdg_state_path(), text)?
+}
+
+/// Reads a `--state` file written by a previous review run, or `.None` when absent/corrupt.
+pub fn load_core_state(path: str) -> Option<dad.CoreReviewState> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let version = cursor.opt_u64("version") catch { std.json.Bad { .. } => return .None }
+    if version != .Some(1) {
+        return .None
+    }
+    let head = cursor.opt_str("head") catch { std.json.Bad { .. } => return .None }
+    if head is .None {
+        return .None
+    }
+    let findings = cursor.opt_field("findings") catch { std.json.Bad { .. } => return .None }
+    if findings is .None {
+        return .None
+    }
+    let parsed = cursor.decode<dad.CoreReviewState>() catch { std.json.Bad { .. } => return .None }
+    .Some(parsed)
+}
+
+/// Writes a `--state` file atomically (write-temp-then-rename), matching ci-publish parity.
+pub fn save_core_state_atomic(path: str, state: dad.CoreReviewState) needs { std.sys.Fs } fails { dad.DadError } {
+    let doc = CoreStateDoc {
+        version: 1
+        head: state.head.clone()
+        score: state.score
+        impact: state.impact.clone()
+        effort: state.effort.clone()
+        findings: state.findings.clone()
+        sources: state.sources.clone()
+        files_reviewed: state.files_reviewed
+        total_files: state.total_files
+    }
+    let text = std.json.encode_pretty(doc)
+    let out = ""
+    out.push(text)
+    out.push("\n")
+    dad.proc.write_atomic_str(path, out)?
+}

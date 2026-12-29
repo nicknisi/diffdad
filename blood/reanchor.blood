@@ -1,0 +1,360 @@
+namespace dad.reanchor
+
+// Re-anchoring of story hunk references against a new PR head diff, plus the derived
+// state that the chapter list renders from (uncovered hunks, collapse state).
+//
+// Ported from packages/tui/src/reanchor.ts. The hunk/line hashing lives here because the
+// story keys must stay byte-identical to the TypeScript reference: a 12-hex SHA-256 of the
+// hunk's `+`/`-`/` ` prefixed diff lines.
+
+pub struct ResolvedAnchor {
+    pub file: str
+    pub hunk_index: u64
+    pub strategy: str // "exact" | "moved" | "range"
+}
+
+pub struct ReanchorResult {
+    pub story: dad.StoryDocument
+    pub dropped: Vec<dad.DroppedReference>
+}
+
+@derive(Copy, Eq)
+pub struct ChapterCollapseState {
+    pub collapsed: bool
+    pub escalated: bool
+    pub blocker_count: u64
+}
+
+// Full resolution detail: `ResolvedAnchor` is the public shape, but re-anchoring also needs
+// the matched hunk's new-side range and content hash to rebuild the story's anchors.
+priv struct AnchorMatch {
+    file: str
+    hunk_index: u64
+    strategy: str
+    new_start: u64
+    new_lines: u64
+    content_hash: str
+}
+
+// --- Path & hashing helpers ---
+
+/// Strip a leading `a/` or `b/` diff prefix and any leading slashes.
+priv fn normalize_path(p: str) -> str {
+    let t = p.trim()
+    let start: u64 = if t.starts_with("a/") || t.starts_with("b/") { 2 } else { 0 }
+    let i = start
+    while i < t.len() && t.byte(i) == '/' {
+        i = i + 1
+    }
+    t[i..].clone()
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+/// 12 lowercase hex chars of the SHA-256 of `text`.
+priv fn sha12(text: str) -> str {
+    let bytes: [u8] = text
+    let digest = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.with_capacity(16)
+    // 6 bytes -> 12 hex chars, matching the TS `digest('hex').slice(0, 12)`.
+    for i in 0..6 {
+        let b = digest[i]
+        out.push_byte(hex_nibble(b / 16u8))
+        out.push_byte(hex_nibble(b % 16u8))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn line_op(kind: str) -> str {
+    if kind == "add" {
+        "+"
+    } else if kind == "remove" {
+        "-"
+    } else {
+        " "
+    }
+}
+
+/// Deterministic content hash of a hunk's lines, stable when lines shift in the file.
+priv fn hash_hunk_lines(lines: [dad.DiffLine]) -> str {
+    let body = std.text.with_capacity(64)
+    let first = true
+    for line in lines {
+        if !first {
+            body.push("\n")
+        }
+        first = false
+        body.push(line_op(line.kind))
+        body.push(line.content)
+    }
+    sha12(body)
+}
+
+/// The hunk's stored hash, falling back to hashing its lines when the field is empty.
+priv fn hunk_content_hash(hunk: dad.DiffHunk) -> str {
+    if hunk.content_hash.len() > 0 {
+        hunk.content_hash.clone()
+    } else {
+        hash_hunk_lines(hunk.lines)
+    }
+}
+
+/// Stable chapter identity from the sorted set of member-hunk content hashes.
+priv fn compute_chapter_key(hunks: [dad.ChapterHunkRef]) -> str {
+    let tokens: Vec<str> = []
+    for h in hunks {
+        let token = normalize_path(h.file)
+        token.push(":")
+        token.push(h.anchor.content_hash)
+        tokens.push(token)
+    }
+    tokens.sort()
+    let joined = std.text.join(tokens, "\n")
+    if joined.len() == 0 {
+        return sha12("empty-chapter")
+    }
+    sha12(joined)
+}
+
+// --- Anchor resolution ---
+
+priv fn find_file_index(files: Vec<dad.DiffFile>, norm: str) -> Option<u64> {
+    let i: u64 = 0
+    for f in files {
+        if normalize_path(f.file) == norm {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Re-resolve an anchor against an updated diff, scoped to the named file:
+///   1. exact - identical contentHash at the same newStart
+///   2. moved - identical contentHash anywhere in that file (body unchanged, lines shifted)
+///   3. range - overlapping new-side line range (hunk edited near the same location)
+///   4. none  - hunk dropped or moved beyond safe matching
+priv fn resolve_detail(anchor: dad.HunkAnchor, files: Vec<dad.DiffFile>) -> Option<AnchorMatch> {
+    let norm = normalize_path(anchor.file)
+    let target_idx = find_file_index(files, norm)
+    let .Some(fi) = target_idx else { return .None }
+    let .Some(target) = files.get_view(fi) else { return .None }
+
+    let target_hash = anchor.content_hash.clone()
+    let file_name = target.file.clone()
+
+    let i: u64 = 0
+    for h in target.hunks {
+        if hunk_content_hash(h) == target_hash && h.new_start == anchor.new_start {
+            return .Some(AnchorMatch {
+                file: file_name
+                hunk_index: i
+                strategy: "exact"
+                new_start: h.new_start
+                new_lines: h.new_count
+                content_hash: target_hash
+            })
+        }
+        i = i + 1
+    }
+
+    let j: u64 = 0
+    for h in target.hunks {
+        if hunk_content_hash(h) == target_hash {
+            return .Some(AnchorMatch {
+                file: file_name
+                hunk_index: j
+                strategy: "moved"
+                new_start: h.new_start
+                new_lines: h.new_count
+                content_hash: target_hash
+            })
+        }
+        j = j + 1
+    }
+
+    let a_start = anchor.new_start
+    let a_end = a_start + (if anchor.new_lines > 0 { anchor.new_lines - 1 } else { 0 })
+    let k: u64 = 0
+    for h in target.hunks {
+        let h_end = h.new_start + (if h.new_count > 0 { h.new_count - 1 } else { 0 })
+        if h.new_start <= a_end && a_start <= h_end {
+            let next_hash = hunk_content_hash(h)
+            return .Some(AnchorMatch {
+                file: file_name
+                hunk_index: k
+                strategy: "range"
+                new_start: h.new_start
+                new_lines: h.new_count
+                content_hash: next_hash
+            })
+        }
+        k = k + 1
+    }
+
+    .None
+}
+
+pub fn resolve_anchor(anchor: dad.HunkAnchor, files: Vec<dad.DiffFile>) -> Option<ResolvedAnchor> {
+    let detail = resolve_detail(anchor, files)
+    let .Some(d) = detail else { return .None }
+    .Some(ResolvedAnchor { file: d.file, hunk_index: d.hunk_index, strategy: d.strategy })
+}
+
+// --- Story re-anchoring ---
+
+/// Re-anchor every chapter hunk against the new head diff. Chapters keep their identity when
+/// their hunks are untouched or merely shifted; refs that vanished are recorded as dropped.
+pub fn reanchor_story(story: dad.StoryDocument, files: Vec<dad.DiffFile>, head_sha: str) -> ReanchorResult {
+    let dropped: Vec<dad.DroppedReference> = []
+    let chapters: Vec<dad.StoryChapter> = []
+
+    for chapter in story.chapters {
+        let next_hunks: Vec<dad.ChapterHunkRef> = []
+        for r in chapter.hunks {
+            let detail = resolve_detail(r.anchor, files)
+            if detail is .None {
+                dropped.push(dad.DroppedReference {
+                    chapter_id: chapter.id.clone()
+                    chapter_title: chapter.title.clone()
+                    file: r.file.clone()
+                    previous_start: r.anchor.new_start
+                    content_hash: r.anchor.content_hash.clone()
+                })
+                continue
+            }
+            let .Some(d) = detail else { continue }
+            next_hunks.push(dad.ChapterHunkRef {
+                file: d.file.clone()
+                hunk_index: d.hunk_index
+                note: r.note.clone()
+                anchor: dad.HunkAnchor {
+                    file: normalize_path(d.file)
+                    new_start: d.new_start
+                    new_lines: d.new_lines
+                    content_hash: d.content_hash.clone()
+                }
+            })
+        }
+
+        chapters.push(dad.StoryChapter {
+            id: chapter.id.clone()
+            key: compute_chapter_key(next_hunks)
+            title: chapter.title.clone()
+            brief: chapter.brief.clone()
+            risk: chapter.risk.clone()
+            suppress: chapter.suppress.clone()
+            hunks: next_hunks
+        })
+    }
+
+    let next_story = dad.StoryDocument {
+        pr_title: story.pr_title.clone()
+        tldr: story.tldr.clone()
+        verdict: story.verdict.clone()
+        chapters: chapters
+        narrated_sha: head_sha.clone()
+        dropped_refs: dropped.clone()
+    }
+    ReanchorResult { story: next_story, dropped: dropped }
+}
+
+/// Every hunk in `files` that no chapter references, in diff order. These are never silently
+/// dropped: they render in "Not in the story".
+pub fn compute_uncovered_hunks(story: dad.StoryDocument, files: Vec<dad.DiffFile>) -> Vec<dad.UncoveredHunk> {
+    let covered: Set<str> = Set.new()
+    for chapter in story.chapters {
+        for r in chapter.hunks {
+            covered.insert("${normalize_path(r.file)}:${r.hunk_index}")
+        }
+    }
+
+    let uncovered: Vec<dad.UncoveredHunk> = []
+    for f in files {
+        let norm = normalize_path(f.file)
+        let idx: u64 = 0
+        for h in f.hunks {
+            if !covered.contains("${norm}:${idx}") {
+                uncovered.push(dad.UncoveredHunk {
+                    file: f.file.clone()
+                    hunk_index: idx
+                    hunk: h.clone()
+                })
+            }
+            idx = idx + 1
+        }
+    }
+    uncovered
+}
+
+// --- Findings & collapse state ---
+
+/// Whether `line` (new-side) falls within any of the chapter's hunks, with 3 lines of slack.
+priv fn chapter_touches_line(chapter: dad.StoryChapter, norm_path: str, line: u64) -> bool {
+    for r in chapter.hunks {
+        if normalize_path(r.file) != norm_path {
+            continue
+        }
+        let start = r.anchor.new_start
+        let count = r.anchor.new_lines
+        let end = start + (if count > 0 { count - 1 } else { 0 })
+        let lo: u64 = if start > 3 { start - 3 } else { 0 }
+        if line >= lo && line <= end + 3 {
+            return true
+        }
+    }
+    false
+}
+
+/// Verified findings anchored to any hunk inside `chapter`, one per fingerprint.
+priv fn findings_for_chapter(chapter: dad.StoryChapter, findings: Vec<dad.VerifiedFinding>) -> Vec<dad.VerifiedFinding> {
+    let matched: Vec<dad.VerifiedFinding> = []
+    let seen: Vec<str> = []
+    for f in findings {
+        let line = match f.line {
+            .Some(l) => l
+            .None => continue
+        }
+        if seen.contains(f.fingerprint) {
+            continue
+        }
+        if chapter_touches_line(chapter, normalize_path(f.path), line) {
+            seen.push(f.fingerprint.clone())
+            matched.push(f.clone())
+        }
+    }
+    matched
+}
+
+/// Triage status for a finding fingerprint; anything untriaged counts as `open`.
+priv fn triage_status(triage: Map<str, str>, fingerprint: str) -> str {
+    match triage.lookup(fingerprint.clone()) {
+        .Some(s) => s
+        .None => "open"
+    }
+}
+
+/// Suppressed mechanical chapters collapse by default unless escalated by an open P0/P1
+/// blocker finding anchored inside them.
+pub fn chapter_collapse_state(
+    chapter: dad.StoryChapter,
+    findings: Vec<dad.VerifiedFinding>,
+    triage: Map<str, str>,
+) -> ChapterCollapseState {
+    let chapter_findings = findings_for_chapter(chapter, findings)
+    let blockers: u64 = 0
+    for f in chapter_findings {
+        let status = triage_status(triage, f.fingerprint)
+        if status == "open" && (f.priority == "P0" || f.priority == "P1") {
+            blockers = blockers + 1
+        }
+    }
+
+    let suppressed = chapter.suppress ?? false
+    if suppressed && blockers > 0 {
+        return ChapterCollapseState { collapsed: false, escalated: true, blocker_count: blockers }
+    }
+    ChapterCollapseState { collapsed: suppressed, escalated: false, blocker_count: blockers }
+}

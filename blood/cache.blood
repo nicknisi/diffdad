@@ -1,0 +1,89 @@
+namespace dad.cache
+
+// Port of packages/tui/src/cache.ts: content-addressed on-disk cache entries.
+
+const CACHE_SCHEMA_VERSION: str = "v1"
+
+/// Deterministic 20-hex-char fingerprint of `(headSha, metaHash, modelKey, kind)`-style parts.
+pub fn cache_key_hash(parts: Vec<str>) -> str {
+    let joined = std.text.join(parts, "|")
+    let bytes: [u8] = joined
+    let digest = std.crypto.sha256(bytes)
+    let hexed = std.enc.hex_32(digest)
+    hexed[..20].clone()
+}
+
+fn sanitize_segment(value: str) -> str {
+    let out = ""
+    let bytes: [u8] = value
+    let i: u64 = 0
+    while i < bytes.len() && out.len() < 80 {
+        let b = bytes[i]
+        let keep = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if keep {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+        i = i + 1
+    }
+    if out.len() == 0 {
+        return "default"
+    }
+    out
+}
+
+pub fn cache_entry_path(namespace_name: str, key: str) -> str needs { std.sys.Env } {
+    let dir = std.path.join(dad.proc.xdg_cache_dir(), sanitize_segment(namespace_name))
+    let file = "${sanitize_segment(key)}.json"
+    std.path.join(dir, file)
+}
+
+fn cache_entry_json(value: str) -> str {
+    let out = ""
+    out.push("{\n  \"version\": \"")
+    out.push(CACHE_SCHEMA_VERSION)
+    out.push("\",\n  \"value\": ")
+    out.push(std.json.encode(value))
+    out.push("\n}\n")
+    out
+}
+
+/// Reads a cached string value, returning `.None` for missing, corrupt, or version-mismatched entries.
+pub fn cache_get(namespace_name: str, key: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = cache_entry_path(namespace_name, key)
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .None
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let version = cursor.opt_str("version") catch { std.json.Bad { .. } => return .None }
+    let version_ok = match version {
+        .Some(v) => v == CACHE_SCHEMA_VERSION,
+        .None => false
+    }
+    if !version_ok {
+        return .None
+    }
+    cursor.opt_str("value") catch { std.json.Bad { .. } => return .None }
+}
+
+/// Writes a cache entry atomically, creating its namespace directory as needed.
+pub fn cache_put(namespace_name: str, key: str, value: str) needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
+    let path = cache_entry_path(namespace_name, key)
+    dad.proc.write_atomic_str(path, cache_entry_json(value))?
+}

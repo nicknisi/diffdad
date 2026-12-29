@@ -1,0 +1,926 @@
+namespace dad.noise
+
+// Conservative, zero-AST unified-diff noise filter.
+//
+// Strips strictly provable import-reorder hunks and safe whitespace-only
+// reformatting hunks while preserving string literals, indentation-sensitive
+// languages, and the exact `@@ ` headers of every remaining hunk.
+//
+// `noise_files` counts the files that lost at least one hunk, `noise_lines`
+// counts every removed/added line dropped as noise, and
+// `noise_lines_by_file` breaks that line count down per normalized path.
+
+@derive(Copy)
+priv struct RawLineSpan {
+    start: u64
+    end: u64
+}
+
+priv struct RawHunkSpan {
+    line_start: u64
+    line_end: u64
+    removed: Vec<RawLineSpan>
+    added: Vec<RawLineSpan>
+}
+
+@derive(Copy)
+priv struct TokStep {
+    start: u64
+    end: u64
+    next_line: u64
+    next_off: u64
+}
+
+priv fn empty_summary(raw: str) -> dad.NoiseSummary {
+    dad.NoiseSummary {
+        diff: raw.clone()
+        noise_files: 0
+        noise_lines: 0
+        noise_lines_by_file: Map.new()
+    }
+}
+
+// --- path helpers ---
+
+priv fn normalize_path(path: str) -> str {
+    let trimmed = path.trim()
+    let start: u64 = 0
+    if trimmed.len() >= 2 && (trimmed.byte(0) == 'a' || trimmed.byte(0) == 'b') && trimmed.byte(1) == '/' {
+        start = 2
+    }
+    let i = start
+    while i < trimmed.len() && trimmed.byte(i) == '/' {
+        i += 1
+    }
+    if i == 0 {
+        trimmed
+    } else {
+        trimmed[i..].clone()
+    }
+}
+
+priv fn is_mnemonic_prefix(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || c == '1' || c == '2'
+}
+
+priv fn strip_diff_prefix_noise(path: str) -> str {
+    if path.len() >= 2 && is_mnemonic_prefix(path.byte(0)) && path.byte(1) == '/' {
+        normalize_path(path[2..].clone())
+    } else {
+        normalize_path(path)
+    }
+}
+
+priv fn strip_outer_quotes(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    if end >= 2 && s.byte(0) == '"' && s.byte(end - 1) == '"' {
+        start = 1
+        end -= 1
+    }
+    s[start..end].clone()
+}
+
+// Index of `target` in `s`, or `s.len()` when absent.
+priv fn find_byte_from(s: str, from: u64, target: u8) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == target {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+// Second path of a `diff --git a/old b/new` line, or `.None` when absent.
+priv fn git_header_second_path(line: str) -> Option<str> {
+    if !line.starts_with("diff --git ") {
+        return .None
+    }
+    let rest = line[11..].clone()
+    let n = rest.len()
+    if n == 0 {
+        return .None
+    }
+    let pos: u64 = 0
+    if rest.byte(0) == '"' {
+        let close = find_byte_from(rest, 1, '"')
+        if close >= n {
+            return .None
+        }
+        pos = close + 1
+        while pos < n && std.text.is_ascii_space(rest.byte(pos)) {
+            pos += 1
+        }
+    } else {
+        while pos < n && !std.text.is_ascii_space(rest.byte(pos)) {
+            pos += 1
+        }
+        while pos < n && std.text.is_ascii_space(rest.byte(pos)) {
+            pos += 1
+        }
+    }
+    if pos >= n {
+        return .None
+    }
+    if rest.byte(pos) == '"' {
+        let close = find_byte_from(rest, pos + 1, '"')
+        if close >= n {
+            return .None
+        }
+        return .Some(normalize_path(rest[pos + 1..close].clone()))
+    }
+    .Some(normalize_path(rest[pos..].clone()))
+}
+
+priv fn extract_noise_file_path(raw: str, lines: Vec<RawLineSpan>, start: u64, end: u64) -> str {
+    let i = start
+    while i < end {
+        let sp = lines[i]
+        let line = raw[sp.start..sp.end].clone()
+        if line.starts_with("+++ ") {
+            let candidate = strip_outer_quotes(line[4..].trim())
+            if candidate != "/dev/null" {
+                return strip_diff_prefix_noise(candidate)
+            }
+        }
+        if line.starts_with("rename to ") {
+            return normalize_path(line[10..].trim())
+        }
+        i += 1
+    }
+    let j = start
+    while j < end {
+        let sp = lines[j]
+        let line = raw[sp.start..sp.end].clone()
+        if line.starts_with("--- ") {
+            let candidate = strip_outer_quotes(line[4..].trim())
+            if candidate != "/dev/null" {
+                return strip_diff_prefix_noise(candidate)
+            }
+        }
+        j += 1
+    }
+    if start < end {
+        let first = raw[lines[start].start..lines[start].end].clone()
+        let second = git_header_second_path(first)
+        if second is .Some(p) {
+            return p
+        }
+        if first.starts_with("diff --git ") {
+            return normalize_path(first[11..].clone())
+        }
+        return normalize_path(first)
+    }
+    ""
+}
+
+priv fn is_indent_sensitive_path(file_path: str) -> bool {
+    let clean = file_path.replace("\\", "/")
+    let slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < clean.len() {
+        if clean.byte(i) == '/' {
+            slash = .Some(i)
+        }
+        i += 1
+    }
+    let base_raw = match slash {
+        .Some(idx) => clean[idx + 1..].clone()
+        .None => clean.clone()
+    }
+    let base = std.text.ascii_lower_str(base_raw)
+    if base == "makefile" || base == "gnumakefile" || base == "bsdmakefile" || base.starts_with("makefile.") {
+        return true
+    }
+    let n = base.len()
+    let dot_idx: u64 = n
+    let k = n
+    while k > 0 {
+        k -= 1
+        if base.byte(k) == '.' {
+            dot_idx = k
+            break
+        }
+    }
+    if dot_idx == n || dot_idx == 0 {
+        return false
+    }
+    let ext = base[dot_idx..].clone()
+    ext == ".py" || ext == ".pyi" || ext == ".yaml" || ext == ".yml" ||
+        ext == ".mk" || ext == ".haml" || ext == ".pug" || ext == ".sass" ||
+        ext == ".coffee" || ext == ".nim" || ext == ".hs" || ext == ".elm" ||
+        ext == ".md" || ext == ".mdx" || ext == ".txt" || ext == ".rst" || ext == ".tsv"
+}
+
+// --- single-line import recognition ---
+
+priv fn skip_ws(t: str, pos: u64) -> u64 {
+    let i = pos
+    while i < t.len() && std.text.is_ascii_space(t.byte(i)) {
+        i += 1
+    }
+    i
+}
+
+priv fn match_literal(t: str, pos: u64, lit: str) -> Option<u64> {
+    if pos > t.len() || t.len() - pos < lit.len() {
+        return .None
+    }
+    let i: u64 = 0
+    while i < lit.len() {
+        if t.byte(pos + i) != lit.byte(i) {
+            return .None
+        }
+        i += 1
+    }
+    .Some(pos + lit.len())
+}
+
+priv fn has_byte_in(t: str, start: u64, target: u8) -> bool {
+    let i = start
+    while i < t.len() {
+        if t.byte(i) == target {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Matches `\s+from\s+['"][^'"]+['"];?$` starting at `pos`.
+priv fn match_from_quoted_tail(t: str, pos: u64) -> bool {
+    let n = t.len()
+    let p = skip_ws(t, pos)
+    if p == pos {
+        return false
+    }
+    let fr = match_literal(t, p, "from")
+    if fr is .Some(p2) {
+        let p3 = skip_ws(t, p2)
+        if p3 == p2 || p3 >= n {
+            return false
+        }
+        let quote = t.byte(p3)
+        if quote != '\'' && quote != '"' {
+            return false
+        }
+        let close = find_byte_from(t, p3 + 1, quote)
+        if close <= p3 + 1 || close >= n {
+            return false
+        }
+        let after = close + 1
+        return after == n || (after + 1 == n && t.byte(after) == ';')
+    }
+    false
+}
+
+// Matches `\{[^}]+\}` at `pos`; returns the position just past `}`.
+priv fn match_braced(t: str, pos: u64) -> Option<u64> {
+    let n = t.len()
+    if pos >= n || t.byte(pos) != '{' {
+        return .None
+    }
+    let close = find_byte_from(t, pos + 1, '}')
+    if close <= pos + 1 || close >= n {
+        return .None
+    }
+    .Some(close + 1)
+}
+
+priv fn is_single_line_import(t: str) -> bool {
+    let n = t.len()
+    if n == 0 {
+        return false
+    }
+    let last = t.byte(n - 1)
+    if last == '(' || last == '{' || last == ',' || last == '\\' {
+        return false
+    }
+
+    let imp = match_literal(t, 0, "import")
+    if imp is .Some(p1) {
+        let p2 = skip_ws(t, p1)
+        if p2 > p1 {
+            // Reject side-effect imports: ^import\s+['"]
+            if p2 < n && (t.byte(p2) == '\'' || t.byte(p2) == '"') {
+                return false
+            }
+            // ^import\s+[^({]+$
+            if p2 < n && !has_byte_in(t, p2, '(') && !has_byte_in(t, p2, '{') {
+                return true
+            }
+            // ^import\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];?$
+            let braced = match_braced(t, p2)
+            if braced is .Some(after_b) {
+                if match_from_quoted_tail(t, after_b) {
+                    return true
+                }
+            }
+            // ^import\s+type\s+\{[^}]+\}\s+from\s+['"][^'"]+['"];?$
+            let ty = match_literal(t, p2, "type")
+            if ty is .Some(pt) {
+                let pt2 = skip_ws(t, pt)
+                if pt2 > pt {
+                    let type_braced = match_braced(t, pt2)
+                    if type_braced is .Some(after_tb) {
+                        if match_from_quoted_tail(t, after_tb) {
+                            return true
+                        }
+                    }
+                }
+            }
+            // ^import\s+[^,]+,\s*\{[^}]+\}\s+from\s+['"][^'"]+['"];?$
+            let comma = p2
+            while comma < n && t.byte(comma) != ',' {
+                comma += 1
+            }
+            if comma > p2 && comma < n {
+                let after_c = skip_ws(t, comma + 1)
+                let default_braced = match_braced(t, after_c)
+                if default_braced is .Some(after_cb) {
+                    if match_from_quoted_tail(t, after_cb) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    // ^from\s+\S+\s+import\s+[^(\\]+$
+    let from_m = match_literal(t, 0, "from")
+    if from_m is .Some(p1) {
+        let p2 = skip_ws(t, p1)
+        if p2 > p1 {
+            let p3 = p2
+            while p3 < n && !std.text.is_ascii_space(t.byte(p3)) {
+                p3 += 1
+            }
+            if p3 > p2 {
+                let p4 = skip_ws(t, p3)
+                if p4 > p3 {
+                    let imp2 = match_literal(t, p4, "import")
+                    if imp2 is .Some(p5) {
+                        let p6 = skip_ws(t, p5)
+                        if p6 > p5 && p6 < n && !has_byte_in(t, p6, '(') && !has_byte_in(t, p6, '\\') {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    // ^use\s+[^{]+$
+    let use_m = match_literal(t, 0, "use")
+    if use_m is .Some(p1) {
+        let p2 = skip_ws(t, p1)
+        if p2 > p1 && p2 < n && !has_byte_in(t, p2, '{') {
+            return true
+        }
+    }
+
+    // ^using\s+[^{]+$
+    let using_m = match_literal(t, 0, "using")
+    if using_m is .Some(p1) {
+        let p2 = skip_ws(t, p1)
+        if p2 > p1 && p2 < n && !has_byte_in(t, p2, '{') {
+            return true
+        }
+    }
+
+    // ^#\s*include\s+[<"][^>"]+[>"]\s*$
+    if t.byte(0) == '#' {
+        let p1 = skip_ws(t, 1)
+        let inc = match_literal(t, p1, "include")
+        if inc is .Some(p2) {
+            let p3 = skip_ws(t, p2)
+            if p3 > p2 && p3 < n && (t.byte(p3) == '<' || t.byte(p3) == '"') {
+                let close = if t.byte(p3) == '<' {
+                    find_byte_from(t, p3 + 1, '>')
+                } else {
+                    find_byte_from(t, p3 + 1, '"')
+                }
+                if close > p3 + 1 && close < n {
+                    return skip_ws(t, close + 1) == n
+                }
+            }
+        }
+        return false
+    }
+
+    // ^export\s+(?:type\s+)?(?:\*(?:\s+as\s+\S+)?|\{[^}]+\})\s+from\s+['"][^'"]+['"];?$
+    let exp = match_literal(t, 0, "export")
+    if exp is .Some(p1) {
+        let p = skip_ws(t, p1)
+        if p > p1 {
+            let ty = match_literal(t, p, "type")
+            if ty is .Some(pt) {
+                let pt2 = skip_ws(t, pt)
+                if pt2 > pt {
+                    p = pt2
+                }
+            }
+            if p < n && t.byte(p) == '*' {
+                let pa = p + 1
+                let pa_ws = skip_ws(t, pa)
+                if pa_ws > pa {
+                    let as_m = match_literal(t, pa_ws, "as")
+                    if as_m is .Some(pas) {
+                        let pas_ws = skip_ws(t, pas)
+                        if pas_ws > pas && pas_ws < n {
+                            let id_end = pas_ws
+                            while id_end < n && !std.text.is_ascii_space(t.byte(id_end)) {
+                                id_end += 1
+                            }
+                            if id_end > pas_ws && match_from_quoted_tail(t, id_end) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                return match_from_quoted_tail(t, pa)
+            }
+            let exp_braced = match_braced(t, p)
+            if exp_braced is .Some(after_b) {
+                return match_from_quoted_tail(t, after_b)
+            }
+        }
+        return false
+    }
+
+    // ^(?:const|let|var)\s+.+\s*=\s*require\s*\([^)]+\);?$
+    let dp: Option<u64> = .None
+    let decl_const = match_literal(t, 0, "const")
+    if decl_const is .Some(p) {
+        dp = .Some(p)
+    }
+    let decl_let = match_literal(t, 0, "let")
+    if decl_let is .Some(p) {
+        dp = .Some(p)
+    }
+    let decl_var = match_literal(t, 0, "var")
+    if decl_var is .Some(p) {
+        dp = .Some(p)
+    }
+    if dp is .Some(start) {
+        let p2 = skip_ws(t, start)
+        if p2 > start && p2 < n {
+            let eq = p2 + 1
+            while eq < n {
+                if t.byte(eq) == '=' {
+                    let r = skip_ws(t, eq + 1)
+                    let req = match_literal(t, r, "require")
+                    if req is .Some(r2) {
+                        let r3 = skip_ws(t, r2)
+                        if r3 < n && t.byte(r3) == '(' {
+                            let close = find_byte_from(t, r3 + 1, ')')
+                            if close > r3 + 1 && close < n {
+                                let after = close + 1
+                                if after == n || (after + 1 == n && t.byte(after) == ';') {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                eq += 1
+            }
+        }
+    }
+
+    false
+}
+
+// --- hunk analysis ---
+
+priv fn is_import_only_hunk(raw: str, hunk: RawHunkSpan) -> bool {
+    let non_blank: u64 = 0
+    for sp in hunk.removed {
+        let t = raw[sp.start..sp.end].trim()
+        if t.len() == 0 {
+            continue
+        }
+        if !is_single_line_import(t) {
+            return false
+        }
+        non_blank += 1
+    }
+    for sp in hunk.added {
+        let t = raw[sp.start..sp.end].trim()
+        if t.len() == 0 {
+            continue
+        }
+        if !is_single_line_import(t) {
+            return false
+        }
+        non_blank += 1
+    }
+    non_blank > 0
+}
+
+priv fn same_sorted_strings(mut a: Vec<str>, mut b: Vec<str>) -> bool {
+    if a.len() != b.len() || a.len() == 0 {
+        return false
+    }
+    a.sort_by { x, y => std.text.cmp(x, y) }
+    b.sort_by { x, y => std.text.cmp(x, y) }
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_token_word_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '$'
+}
+
+priv fn range_eq(a: str, a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+    if a_end - a_start != b_end - b_start {
+        return false
+    }
+    let i: u64 = 0
+    while i < a_end - a_start {
+        if a.byte(a_start + i) != a.byte(b_start + i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn next_token(raw: str, spans: Vec<RawLineSpan>, line_idx: u64, byte_off: u64) -> Option<TokStep> {
+    let li = line_idx
+    let off = byte_off
+    while li < spans.len() {
+        let sp = spans[li]
+        let p = sp.start + off
+        while p < sp.end && std.text.is_ascii_space(raw.byte(p)) {
+            p += 1
+        }
+        if p >= sp.end {
+            li += 1
+            off = 0
+            continue
+        }
+        let tok_start = p
+        let q = p
+        if is_token_word_byte(raw.byte(q)) {
+            q += 1
+            while q < sp.end && is_token_word_byte(raw.byte(q)) {
+                q += 1
+            }
+        } else {
+            q += 1
+            while q < sp.end && !std.text.is_ascii_space(raw.byte(q)) && !is_token_word_byte(raw.byte(q)) {
+                q += 1
+            }
+        }
+        return .Some(TokStep {
+            start: tok_start
+            end: q
+            next_line: li
+            next_off: q - sp.start
+        })
+    }
+    .None
+}
+
+priv fn same_token_stream(raw: str, a: Vec<RawLineSpan>, b: Vec<RawLineSpan>) -> bool {
+    let la: u64 = 0
+    let oa: u64 = 0
+    let lb: u64 = 0
+    let ob: u64 = 0
+    let count: u64 = 0
+    loop {
+        let ta = next_token(raw, a, la, oa)
+        let tb = next_token(raw, b, lb, ob)
+        if ta is .None {
+            return (tb is .None) && count > 0
+        }
+        if tb is .None {
+            return false
+        }
+        let .Some(sa) = ta else { return false }
+        let .Some(sb) = tb else { return false }
+        if !range_eq(raw, sa.start, sa.end, sb.start, sb.end) {
+            return false
+        }
+        la = sa.next_line
+        oa = sa.next_off
+        lb = sb.next_line
+        ob = sb.next_off
+        count += 1
+    }
+}
+
+priv fn is_js_word_byte(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_'
+}
+
+priv fn ends_with_asi_keyword(line: str) -> bool {
+    let end = line.len()
+    while end > 0 && std.text.is_ascii_space(line.byte(end - 1)) {
+        end -= 1
+    }
+    if end == 0 {
+        return false
+    }
+    let start = end
+    while start > 0 && is_js_word_byte(line.byte(start - 1)) {
+        start -= 1
+    }
+    let word = line[start..end].clone()
+    word == "return" || word == "throw" || word == "break" ||
+        word == "continue" || word == "yield"
+}
+
+priv fn line_disqualifies_ws_noise(line: str, changed_line_count: bool) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if c == '\'' || c == '"' || c == '`' || c == '#' {
+            return true
+        }
+        if i + 1 < n {
+            let nxt = line.byte(i + 1)
+            if (c == '/' && (nxt == '/' || nxt == '*')) || (c == '*' && nxt == '/') {
+                return true
+            }
+        }
+        i += 1
+    }
+    if changed_line_count && ends_with_asi_keyword(line) {
+        return true
+    }
+    false
+}
+
+priv fn is_whitespace_noise_hunk(raw: str, hunk: RawHunkSpan) -> bool {
+    if hunk.removed.len() == 0 || hunk.added.len() == 0 {
+        return false
+    }
+    let changed = hunk.removed.len() != hunk.added.len()
+    for sp in hunk.removed {
+        if line_disqualifies_ws_noise(raw[sp.start..sp.end], changed) {
+            return false
+        }
+    }
+    for sp in hunk.added {
+        if line_disqualifies_ws_noise(raw[sp.start..sp.end], changed) {
+            return false
+        }
+    }
+    same_token_stream(raw, hunk.removed, hunk.added)
+}
+
+priv fn parse_raw_hunk_span(raw: str, lines: Vec<RawLineSpan>, line_start: u64, line_end: u64) -> RawHunkSpan {
+    let removed: Vec<RawLineSpan> = []
+    let added: Vec<RawLineSpan> = []
+    let i = line_start + 1
+    while i < line_end {
+        let sp = lines[i]
+        if sp.start < sp.end {
+            let first = raw.byte(sp.start)
+            if first == '-' {
+                removed.push(RawLineSpan { start: sp.start + 1, end: sp.end })
+            } else if first == '+' {
+                added.push(RawLineSpan { start: sp.start + 1, end: sp.end })
+            }
+        }
+        i += 1
+    }
+    RawHunkSpan {
+        line_start: line_start
+        line_end: line_end
+        removed: removed
+        added: added
+    }
+}
+
+// Returns one flag per hunk: true means the hunk is provable noise.
+priv fn classify_file_hunks(raw: str, path: str, hunks: Vec<RawHunkSpan>) -> Vec<bool> {
+    let is_importer: Vec<bool> = []
+    let import_count: u64 = 0
+    let removed_imports: Vec<str> = []
+    let added_imports: Vec<str> = []
+    let i: u64 = 0
+    while i < hunks.len() {
+        let candidate = is_import_only_hunk(raw, hunks[i])
+        is_importer.push(candidate)
+        if candidate {
+            import_count += 1
+            for sp in hunks[i].removed {
+                let t = raw[sp.start..sp.end].trim()
+                if t.len() > 0 {
+                    removed_imports.push(t)
+                }
+            }
+            for sp in hunks[i].added {
+                let t = raw[sp.start..sp.end].trim()
+                if t.len() > 0 {
+                    added_imports.push(t)
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Rule 1: pure import reorder across every candidate import-only hunk of this file.
+    let reorder = false
+    if import_count > 0 {
+        reorder = same_sorted_strings(mut removed_imports, mut added_imports)
+    }
+
+    // Rule 2: safe whitespace-only reformatting (never for indentation-sensitive files).
+    let indent_sensitive = is_indent_sensitive_path(path)
+
+    let flags: Vec<bool> = []
+    let k: u64 = 0
+    while k < hunks.len() {
+        let noise = if reorder {
+            is_importer[k]
+        } else if !indent_sensitive && !is_importer[k] {
+            is_whitespace_noise_hunk(raw, hunks[k])
+        } else {
+            false
+        }
+        flags.push(noise)
+        k += 1
+    }
+    flags
+}
+
+/// Strip strictly provable import-reorder and safe whitespace-only noise hunks
+/// from a unified git diff.
+pub fn strip_noise_hunks(raw_diff: str) -> dad.NoiseSummary {
+    if raw_diff.trim().len() == 0 {
+        return empty_summary(raw_diff)
+    }
+
+    let raw_len = raw_diff.len()
+    let had_trailing_newline = raw_len > 0 && raw_diff.byte(raw_len - 1) == '\n'
+    let lines: Vec<RawLineSpan> = Vec.with_capacity(raw_len / 32 + 16)
+    let lstart: u64 = 0
+    let i: u64 = 0
+    while i < raw_len {
+        if raw_diff.byte(i) == '\n' {
+            let lend = if i > lstart && raw_diff.byte(i - 1) == '\r' { i - 1 } else { i }
+            lines.push(RawLineSpan { start: lstart, end: lend })
+            lstart = i + 1
+        }
+        i += 1
+    }
+    if !had_trailing_newline {
+        let lend = if raw_len > lstart && raw_diff.byte(raw_len - 1) == '\r' { raw_len - 1 } else { raw_len }
+        lines.push(RawLineSpan { start: lstart, end: lend })
+    }
+
+    // Split into preamble and `diff --git` sections.
+    let preamble_end = lines.len()
+    let section_starts: Vec<u64> = []
+    let j: u64 = 0
+    while j < lines.len() {
+        let sp = lines[j]
+        if raw_diff[sp.start..sp.end].starts_with("diff --git ") {
+            if section_starts.len() == 0 {
+                preamble_end = j
+            }
+            section_starts.push(j)
+        }
+        j += 1
+    }
+
+    if section_starts.len() == 0 {
+        return empty_summary(raw_diff)
+    }
+
+    let out: Vec<str> = Vec.with_capacity(lines.len())
+    let p: u64 = 0
+    while p < preamble_end {
+        let sp = lines[p]
+        out.push(raw_diff[sp.start..sp.end].clone())
+        p += 1
+    }
+
+    let noise_by_file: Map<str, u64> = Map.new()
+    let noise_files: u64 = 0
+    let noise_lines: u64 = 0
+
+    let s_idx: u64 = 0
+    while s_idx < section_starts.len() {
+        let sec_start = section_starts[s_idx]
+        let sec_end = if s_idx + 1 < section_starts.len() {
+            section_starts[s_idx + 1]
+        } else {
+            lines.len()
+        }
+
+        let hdr_end = sec_end
+        let hunk_starts: Vec<u64> = []
+        let h: u64 = sec_start
+        while h < sec_end {
+            let sp = lines[h]
+            if raw_diff[sp.start..sp.end].starts_with("@@ ") {
+                if hunk_starts.len() == 0 {
+                    hdr_end = h
+                }
+                hunk_starts.push(h)
+            }
+            h += 1
+        }
+
+        if hunk_starts.len() == 0 {
+            let m = sec_start
+            while m < sec_end {
+                let sp = lines[m]
+                out.push(raw_diff[sp.start..sp.end].clone())
+                m += 1
+            }
+            s_idx += 1
+            continue
+        }
+
+        let hunks: Vec<RawHunkSpan> = Vec.with_capacity(hunk_starts.len())
+        let hi: u64 = 0
+        while hi < hunk_starts.len() {
+            let hs = hunk_starts[hi]
+            let he = if hi + 1 < hunk_starts.len() {
+                hunk_starts[hi + 1]
+            } else {
+                sec_end
+            }
+            hunks.push(parse_raw_hunk_span(raw_diff, lines, hs, he))
+            hi += 1
+        }
+
+        let path = extract_noise_file_path(raw_diff, lines, sec_start, hdr_end)
+        let flags = classify_file_hunks(raw_diff, path, hunks)
+
+        let kept: Vec<u64> = []
+        let file_hunks: u64 = 0
+        let file_lines: u64 = 0
+        let fi: u64 = 0
+        while fi < hunks.len() {
+            if flags[fi] {
+                file_hunks += 1
+                file_lines += hunks[fi].removed.len() + hunks[fi].added.len()
+            } else {
+                kept.push(fi)
+            }
+            fi += 1
+        }
+
+        if file_hunks > 0 {
+            noise_lines += file_lines
+            noise_files += 1
+            let prev = noise_by_file.lookup(path) ?? 0
+            noise_by_file.insert(path.clone(), prev + file_lines)
+        }
+
+        if kept.len() == 0 {
+            s_idx += 1
+            continue
+        }
+
+        let m = sec_start
+        while m < hdr_end {
+            let sp = lines[m]
+            out.push(raw_diff[sp.start..sp.end].clone())
+            m += 1
+        }
+        let ki: u64 = 0
+        while ki < kept.len() {
+            let hunk = hunks[kept[ki]]
+            let li = hunk.line_start
+            while li < hunk.line_end {
+                let sp = lines[li]
+                out.push(raw_diff[sp.start..sp.end].clone())
+                li += 1
+            }
+            ki += 1
+        }
+
+        s_idx += 1
+    }
+
+    let diff = std.text.join(out, "\n")
+    if out.len() > 0 && had_trailing_newline {
+        diff.push("\n")
+    }
+
+    dad.NoiseSummary {
+        diff: diff
+        noise_files: noise_files
+        noise_lines: noise_lines
+        noise_lines_by_file: noise_by_file
+    }
+}
