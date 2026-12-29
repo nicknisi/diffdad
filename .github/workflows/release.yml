@@ -34,7 +34,7 @@ jobs:
             target: ''
             artifact: dad-darwin-arm64
           - os: macos-latest
-            target: macos-x64
+            target: x86_64-apple-darwin
             artifact: dad-darwin-x86_64
           - os: ubuntu-latest
             target: ''
@@ -50,6 +50,10 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        working-directory: blood
+        run: blood pkg fetch
 
       - name: Compile native Blood binary
         working-directory: blood

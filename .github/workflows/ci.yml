@@ -15,7 +15,11 @@ env:
 
 jobs:
   blood:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -25,6 +29,9 @@ jobs:
         run: |
           curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch Blood packages
+        working-directory: blood
+        run: blood pkg fetch
       - name: Check Blood sources
         working-directory: blood
         run: blood check
@@ -36,7 +43,13 @@ jobs:
         run: blood test
       - name: Build release binary
         working-directory: blood
-        run: blood build dad.main --release -o dad
+        run: |
+          blood build dad.main --release -o dad
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            blood build dad.main --release --target x86_64-apple-darwin -o /tmp/dad-x64
+            file /tmp/dad-x64
+            rm -f /tmp/dad-x64
+          fi
       - name: Run outside-in parity acceptance tests
         run: node --test acceptance/blood-parity.test.ts
       - name: Test Pi extension shim
