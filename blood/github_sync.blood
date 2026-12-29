@@ -1117,6 +1117,144 @@ pub fn fetch_pr_snapshot(
     }
 }
 
+/// Parallel version of `fetch_pr_snapshot` running all independent GitHub endpoints concurrently.
+pub fn fetch_pr_snapshot_parallel(
+    pr: dad.ParsedPrRef,
+    token: str,
+    api_base: str,
+) -> dad.PrSnapshot needs { dad.proc.HttpClient, std.sys.Clock, std.tasks.Tasks } fails { dad.DadError } {
+    let owner = pr.owner.clone()
+    let repo = pr.repo.clone()
+    let number = pr.number
+    let pr_path = "/repos/${owner}/${repo}/pulls/${number}"
+
+    let viewer_login: Option<str> = .None
+    let meta_res_o: Option<Result<dad.proc.HttpResponse, dad.DadError>> = .None
+    let diff_res_o: Option<Result<dad.proc.HttpResponse, dad.DadError>> = .None
+    let comments_res_o: Option<Result<Vec<dad.PrComment>, dad.DadError>> = .None
+    let reviews_res_o: Option<Result<dad.proc.HttpResponse, dad.DadError>> = .None
+    let commits_res_o: Option<Result<dad.proc.HttpResponse, dad.DadError>> = .None
+    let resolution: Map<str, dad.ThreadResolution> = Map.new()
+    let force_pushes: Vec<dad.ForcePushEvent> = []
+
+    let tok1 = token.clone()
+    let api1 = api_base.clone()
+    let url_meta = gh_url(api_base, pr_path)
+    let tok2 = token.clone()
+    let url_diff = gh_url(api_base, pr_path)
+    let tok3 = token.clone()
+    let o4 = owner.clone()
+    let r4 = repo.clone()
+    let tok4 = token.clone()
+    let api4 = api_base.clone()
+    let url_reviews = gh_url(api_base, "/repos/${owner}/${repo}/pulls/${number}/reviews?per_page=100")
+    let tok5 = token.clone()
+    let url_commits = gh_url(api_base, "/repos/${owner}/${repo}/pulls/${number}/commits?per_page=100")
+    let tok6 = token.clone()
+    let o7 = owner.clone()
+    let r7 = repo.clone()
+    let tok7 = token.clone()
+    let api7 = api_base.clone()
+    let o8 = owner.clone()
+    let r8 = repo.clone()
+    let tok8 = token.clone()
+    let api8 = api_base.clone()
+
+    scope {
+        let t_viewer = fork { fetch_viewer_login(tok1, api1) }
+        let t_meta = fork { try gh_ok("GET", url_meta, tok2, JSON_ACCEPT, .None) }
+        let t_diff = fork { try gh_ok("GET", url_diff, tok3, DIFF_ACCEPT, .None) }
+        let t_comments = fork { try fetch_comments(o4, r4, number, tok4, api4) }
+        let t_reviews = fork { try gh_ok("GET", url_reviews, tok5, JSON_ACCEPT, .None) }
+        let t_commits = fork { try gh_ok("GET", url_commits, tok6, JSON_ACCEPT, .None) }
+        let t_res = fork { fetch_thread_resolution(o7, r7, number, tok7, api7) }
+        let t_fp = fork { fetch_force_pushes(o8, r8, number, tok8, api8) }
+
+        viewer_login = std.tasks.Task.join_ok(move t_viewer)
+        meta_res_o = .Some(std.tasks.Task.join_ok(move t_meta))
+        diff_res_o = .Some(std.tasks.Task.join_ok(move t_diff))
+        comments_res_o = .Some(std.tasks.Task.join_ok(move t_comments))
+        reviews_res_o = .Some(std.tasks.Task.join_ok(move t_reviews))
+        commits_res_o = .Some(std.tasks.Task.join_ok(move t_commits))
+        resolution = std.tasks.Task.join_ok(move t_res)
+        force_pushes = std.tasks.Task.join_ok(move t_fp)
+    }
+
+    let .Some(meta_r) = meta_res_o else { fail dad.dad_err("missing PR metadata response") }
+    let meta_res = match meta_r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let metadata = parse_pr_metadata(meta_res.body, owner, repo, number)
+
+    let .Some(diff_r) = diff_res_o else { fail dad.dad_err("missing PR diff response") }
+    let diff_res = match diff_r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let raw_diff = diff_res.body.clone()
+    let files = dad.diff.parse_diff(raw_diff)
+
+    let .Some(comm_r) = comments_res_o else { fail dad.dad_err("missing PR comments response") }
+    let comments = match comm_r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+
+    let .Some(rev_r) = reviews_res_o else { fail dad.dad_err("missing PR reviews response") }
+    let reviews_res = match rev_r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let reviews = parse_reviews(reviews_res.body)
+
+    let .Some(cm_r) = commits_res_o else { fail dad.dad_err("missing PR commits response") }
+    let commits_res = match cm_r {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    let commits = parse_commits(commits_res.body)
+
+    let checks: Vec<dad.CheckRun> = []
+    let linked_issues: Vec<dad.LinkedIssue> = []
+    let o9 = owner.clone()
+    let r9 = repo.clone()
+    let sha9 = metadata.head_sha.clone()
+    let tok9 = token.clone()
+    let api9 = api_base.clone()
+    let m10 = metadata.clone()
+    let tok10 = token.clone()
+    let api10 = api_base.clone()
+    scope {
+        let t_checks = fork { fetch_checks(o9, r9, sha9, tok9, api9) }
+        let t_issues = fork { fetch_linked_issues(m10, tok10, api10) }
+        checks = std.tasks.Task.join_ok(move t_checks)
+        linked_issues = std.tasks.Task.join_ok(move t_issues)
+    }
+
+    let base_ref: Option<str> = if metadata.base.len() > 0 {
+        .Some(metadata.base.clone())
+    } else {
+        .None
+    }
+
+    dad.PrSnapshot {
+        pr: metadata
+        files
+        raw_diff
+        comments
+        reviews
+        commits
+        checks
+        linked_issues
+        force_pushes
+        resolution_by_comment_id: resolution
+        viewer_login
+        base_ref
+        source: "github"
+    }
+}
+
 // --- Dashboard search ---
 
 pub fn search_dashboard_prs(

@@ -614,3 +614,79 @@ priv fn generate_live_story_try<E>(
     let reply = call_model(STORY_SYSTEM, prompt)?
     story_from_reply(snapshot, review, reply)
 }
+
+/// Progress-aware live story generation over the real backend. The session stays read-only
+/// (`tools: []`) and every backend failure or unusable reply falls back to deterministic
+/// chapters so the story card never blocks on the model.
+pub fn generate_live_story_with_progress(
+    snapshot: dad.PrSnapshot,
+    review: dad.ReviewResult,
+    cfg: dad.review.LiveModelConfig,
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+) -> dad.StoryDocument needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    terminal.TermWakeSys,
+} {
+    let f_word = if snapshot.files.len() == 1 { "file" } else { "files" }
+    emit_story_progress(
+        sink,
+        waker,
+        "writing narrative chapters across ${snapshot.files.len()} ${f_word}",
+        "start",
+    )
+    if snapshot.files.len() == 0 {
+        let doc = build_heuristic_story(snapshot, review)
+        let ch_word = if doc.chapters.len() == 1 { "chapter" } else { "chapters" }
+        emit_story_progress(sink, waker, "organized ${doc.chapters.len()} ${ch_word}", "done")
+        return doc
+    }
+
+    let prompt = build_story_prompt(snapshot, review)
+    let request = dad.backends.ModelRequest {
+        backend: cfg.backend.clone()
+        prompt: prompt
+        system: STORY_SYSTEM.clone()
+        cwd: cfg.cwd.clone()
+        model: cfg.model.clone()
+        thinking: cfg.thinking.clone()
+        tools: []
+        max_tool_turns: 4
+        timeout_secs: 300
+    }
+    match (try dad.backends.run_model_session(request)) {
+        .Ok(reply) => {
+            let doc = story_from_reply(snapshot, review, reply.text)
+            let ch_word = if doc.chapters.len() == 1 { "chapter" } else { "chapters" }
+            emit_story_progress(sink, waker, "organized ${doc.chapters.len()} ${ch_word}", "done")
+            doc
+        }
+        .Err(_) => {
+            let doc = build_heuristic_story(snapshot, review)
+            let ch_word = if doc.chapters.len() == 1 { "chapter" } else { "chapters" }
+            emit_story_progress(
+                sink,
+                waker,
+                "story model unavailable; organized ${doc.chapters.len()} deterministic ${ch_word}",
+                "fail",
+            )
+            emit_story_progress(sink, waker, "organized ${doc.chapters.len()} ${ch_word}", "done")
+            doc
+        }
+    }
+}
+
+priv fn emit_story_progress(
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+    label: str,
+    state: str,
+) needs { terminal.TermWakeSys } {
+    let shared = std.sync.Sink.share(sink)
+    dad.progress.emit_progress(shared, waker, "story", label, state)
+    std.sync.Sink.release(move shared)
+}

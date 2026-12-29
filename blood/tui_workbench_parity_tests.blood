@@ -1,0 +1,470 @@
+namespace dad.ui.workbench
+
+// Parity tests for the unified `Reading PR` loading screen and the hero / compact pixel-art
+// DadMark workbench header, plus the interactive GitHub write modals.
+//
+// These mirror the visual contract of `main:packages/tui/src/render.ts`: the centered rounded
+// loading card with a live elapsed timer, the streaming stage checklist, the half-block DadMark,
+// the glowing Comet Rail, and the CONFIDENCE / IMPACT / VERDICT score strip.
+
+priv fn pkey(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn pdraw(mut app: tui.TestApp<WorkbenchMsg>, mut state: WorkbenchState) {
+    let _ = app.draw { mut v => draw_workbench(mut state, mut v) }
+}
+
+priv fn paudit(app: tui.TestApp<WorkbenchMsg>) -> bool {
+    tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0 &&
+        tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).len() == 0
+}
+
+priv fn loading_state() -> WorkbenchState {
+    let s = make_loading_workbench_state(
+        "owner/repo#42",
+        "Add rotating refresh-token sessions",
+        "pi",
+        "findings",
+        "dadcore",
+        true,
+        false,
+        false,
+        false,
+        1_000u64,
+    )
+    s
+}
+
+priv fn demo_bundle() -> dad.fixture.DemoBundle {
+    dad.fixture.build_demo_bundle(false)
+}
+
+priv fn browsing_state() -> WorkbenchState {
+    let bundle = demo_bundle()
+    make_workbench_state(
+        bundle.snapshot,
+        bundle.review,
+        bundle.story,
+        bundle.recap,
+        bundle.traces,
+        dad.empty_local_state(),
+        "findings",
+        "dadcore",
+        true,
+        false,
+        true,
+    )
+}
+
+priv fn settle_stages(mut s: WorkbenchState, now_ms: u64) {
+    s.now_ms = 1_000u64
+    s.load_stages = dad.progress.apply_progress_event(
+        s.load_stages,
+        dad.progress.ProgressEvent { stage: "fetch", label: "fetched owner/repo#42", state: "start" },
+        1_000u64,
+    )
+    s.now_ms = now_ms
+    s.load_stages = dad.progress.apply_progress_event(
+        s.load_stages,
+        dad.progress.ProgressEvent { stage: "fetch", label: "fetched owner/repo#42", state: "done" },
+        now_ms,
+    )
+    s.load_stages = dad.progress.apply_progress_event(
+        s.load_stages,
+        dad.progress.ProgressEvent { stage: "review", label: "reviewing 3 lenses", state: "start" },
+        now_ms,
+    )
+}
+
+test "loading screen renders the centered Reading PR card with live stages" {
+    let state = loading_state()
+    settle_stages(mut state, 2_300u64)
+    assert state.loading
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+
+    assert app.contains("dad")
+    assert app.contains("Reading PR")
+    assert app.contains("Reviewing owner/repo#42")
+    assert app.contains("Add rotating refresh-token sessions")
+    assert app.contains("Engine: pi")
+    // Half-block pixel-art DadMark + glowing Comet Rail glyphs.
+    assert app.contains("▀")
+    assert app.contains("━")
+    assert app.contains("╭")
+    assert app.contains("╰")
+    // Live elapsed timer in the card title bar (2.3s - 1.0s = 1.3s).
+    assert app.contains("1.3s")
+    // Stage checklist: done ✓ with its elapsed time, plus the active spinner stage.
+    assert app.contains("✓")
+    assert app.contains("fetched owner/repo#42")
+    assert app.contains("reviewing 3 lenses")
+    assert app.contains("1.3s")
+
+    // The card is horizontally centered (leading padding, never flush left).
+    let row0 = app.row(6)
+    assert !row0.starts_with("╭")
+
+    assert paudit(app)
+}
+
+test "loading screen shows the empty-pipeline checklist before any progress event" {
+    let state = loading_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert app.contains("preparing pull request and review pipeline...")
+    assert app.contains("t accent (Dadcore)")
+    assert app.contains("q/Esc cancel")
+    assert paudit(app)
+}
+
+test "t cycles the accent palette live on the loading screen" {
+    let state = loading_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert state.accent_id == "dadcore"
+    assert handle_workbench_event(mut state, pkey('t', 0)) == false
+    assert state.accent_id == "paprika"
+    pdraw(mut app, mut state)
+    assert app.contains("t accent (Paprika)")
+    assert paudit(app)
+}
+
+test "LoadFailed shows the Load Failed card, error text, and retry hint" {
+    let state = loading_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    let _ = update_workbench(mut state, .LoadFailed { message: "GitHub API returned 503" },)
+    assert state.loading
+    assert state.load_error is .Some(_)
+    pdraw(mut app, mut state)
+    assert app.contains("Load Failed")
+    assert app.contains("Could not load owner/repo#42")
+    assert app.contains("Press r to retry, or q to go back.")
+    assert app.contains("GitHub API returned 503")
+    assert app.contains("r retry · t accent · q/Esc quit")
+    // The comet rail is replaced by the retry hint on failure.
+    assert !app.contains("Measure twice, merge once...")
+
+    // r clears the error and resets the timer for a retry.
+    assert handle_workbench_event(mut state, pkey('r', 0)) == false
+    assert state.load_error is .None
+    assert state.load_stages.len() == 0
+    assert state.last_command is .Some(.RetryLoad)
+    pdraw(mut app, mut state)
+    assert app.contains("Reading PR")
+    assert paudit(app)
+}
+
+test "q on the loading screen sets back vs quit according to return_to_dashboard" {
+    let dash = make_loading_workbench_state(
+        "owner/repo#42",
+        "",
+        "",
+        "findings",
+        "dadcore",
+        true,
+        false,
+        false,
+        true,
+        0u64,
+    )
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    let mutdash = dash.clone()
+    mutdash.now_ms = 1_000u64
+    pdraw(mut app, mut mutdash)
+    assert app.contains("q/Esc cancel (back to dashboard) · Q quit")
+    assert handle_workbench_event(mut dash, pkey('q', 0)) == true
+    assert dash.exit_reason == "back"
+    assert dash.quit_requested
+
+    let hard = loading_state()
+    assert handle_workbench_event(mut hard, pkey('q', 0)) == true
+    assert hard.exit_reason == "quit"
+
+    let other = loading_state()
+    assert handle_workbench_event(mut other, pkey('Q', 0)) == true
+    assert other.exit_reason == "quit"
+}
+
+test "Loaded transitions from the loading card into the hero pixel-art workbench header" {
+    let state = loading_state()
+    let bundle = demo_bundle()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    let pending_review = dad.ReviewResult {
+        sources: ["pending"]
+        effort: .Some(dad.EffortSummary {
+            minutes: 42u64
+            level: "medium"
+            code_lines: 120u64
+            test_lines: 30u64
+            doc_lines: 4u64
+            generated_lines: 0u64
+            noise_lines: 0u64
+            total_lines: 154u64
+            areas: []
+        })
+        ..bundle.review.clone()
+    }
+    let _ = update_workbench(
+        mut state,
+        .Loaded {
+            snapshot: bundle.snapshot.clone()
+            review: pending_review
+            story: bundle.story.clone()
+            recap: .Some(bundle.recap.clone())
+            traces: bundle.traces.clone()
+            threads: []
+            round: blank_round()
+            local_state: dad.empty_local_state()
+            pr_key: "workos/authkit-node#412"
+            review_pending: true
+        },
+    )
+    assert !state.loading
+    assert state.snapshot.pr.number == 412u64
+    pdraw(mut app, mut state)
+
+    // Hero header: half-block DadMark, slug, sha, score strip with a pending score.
+    assert app.contains("▀")
+    assert app.contains("workos/authkit-node#412")
+    assert app.contains("a1b2c3d")
+    assert app.contains("CONFIDENCE")
+    assert app.contains("IMPACT")
+    assert app.contains("VERDICT")
+    assert app.contains("Score …")
+    assert app.contains("EFFORT")
+    assert app.contains("Findings (4)")
+    assert app.contains("review running in the background")
+    assert !app.contains("Reading PR")
+    assert paudit(app)
+
+    // ReviewSettled swaps the pending pill for a real score and populates findings.
+    let settled = dad.ReviewResult {
+        score: 4u64
+        sources: ["lenses"]
+        ..bundle.review.clone()
+    }
+    let _ = update_workbench(mut state, .ReviewSettled { review: settled })
+    assert !state.review_pending
+    pdraw(mut app, mut state)
+    assert app.contains("Score 4/5")
+    assert app.contains("Non-atomic check-then-mark")
+    assert app.contains("Verified Findings")
+    assert paudit(app)
+}
+
+test "ReviewFailed shows the Score ! pill and an error banner" {
+    let state = browsing_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    let _ = update_workbench(
+        mut state,
+        .ReviewFailed { message: "model backend timed out" },
+    )
+    pdraw(mut app, mut state)
+    assert app.contains("Score !")
+    assert app.contains("review failed: model backend timed out")
+    assert paudit(app)
+}
+
+test "compact frame keeps the inline face, score row, and tab bar" {
+    let state = browsing_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(64, 24)
+    pdraw(mut app, mut state)
+    assert app.contains("dad")
+    assert app.contains("[1] Findings (4)")
+    assert app.contains("[2] Overview")
+    assert app.contains("[3] Recap")
+    assert app.contains("Score 2/5")
+    assert app.contains("RISKY")
+    assert app.contains("Impact high (4/5)")
+    assert paudit(app)
+}
+
+test "p opens the post-findings confirm modal and Esc closes it without quitting" {
+    let state = browsing_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert handle_workbench_event(mut state, pkey('p', 0)) == false
+    assert state.active_modal == "post"
+    assert state.post_fps.len() > 0
+    pdraw(mut app, mut state)
+    assert app.contains("Post findings to GitHub")
+    assert app.contains("Inline comments:")
+    assert app.contains("Summary fallback:")
+    assert app.contains("Enter/y Post to GitHub · Esc Cancel")
+    assert paudit(app)
+
+    assert handle_workbench_event(mut state, pkey(terminal.KEY_ESCAPE, 0)) == false
+    assert state.active_modal == ""
+    assert state.quit_requested == false
+    pdraw(mut app, mut state)
+    assert !app.contains("Post findings to GitHub")
+    assert paudit(app)
+}
+
+test "W opens the submit-review modal, 1/2/3 pick the event, Esc closes it" {
+    let state = browsing_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert handle_workbench_event(mut state, pkey('W', 0)) == false
+    assert state.active_modal == "review"
+    pdraw(mut app, mut state)
+    assert app.contains("Submit GitHub Review")
+    assert app.contains("APPROVE")
+    assert app.contains("COMMENT")
+    assert app.contains("REQUEST_CHANGES")
+    assert app.contains("Enter Submit · Esc Cancel")
+    assert paudit(app)
+
+    assert handle_workbench_event(mut state, pkey('1', 0)) == false
+    assert state.review_event == "APPROVE"
+    assert handle_workbench_event(mut state, pkey('3', 0)) == false
+    assert state.review_event == "REQUEST_CHANGES"
+    assert handle_workbench_event(mut state, pkey(terminal.KEY_ESCAPE, 0)) == false
+    assert state.active_modal == ""
+    assert state.quit_requested == false
+}
+
+test "C opens the compose modal and Enter stages a local draft" {
+    let state = browsing_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert handle_workbench_event(mut state, pkey('C', 0)) == false
+    assert state.active_modal == "compose"
+    assert state.compose_stage_local
+    pdraw(mut app, mut state)
+    assert app.contains("Compose Inline Comment")
+    assert app.contains("Stage local draft")
+    assert app.contains("Ctrl+S/Tab toggle · Enter save · Esc Cancel")
+    assert paudit(app)
+
+    assert handle_workbench_event(mut state, pkey('n', 0)) == false
+    assert handle_workbench_event(mut state, pkey('i', 0)) == false
+    assert handle_workbench_event(mut state, pkey('c', 0)) == false
+    assert handle_workbench_event(mut state, pkey('e', 0)) == false
+    assert state.modal_input == "nice"
+    assert handle_workbench_event(mut state, pkey(terminal.KEY_ENTER, 0)) == false
+    assert state.active_modal == ""
+    assert state.local_state.staged_drafts.len() == 1
+    assert state.local_state.staged_drafts[0].body == "nice"
+
+    // Esc closes a fresh compose modal without staging or quitting.
+    assert handle_workbench_event(mut state, pkey('C', 0)) == false
+    assert handle_workbench_event(mut state, pkey(terminal.KEY_ESCAPE, 0)) == false
+    assert state.active_modal == ""
+    assert state.local_state.staged_drafts.len() == 1
+    assert state.quit_requested == false
+}
+
+test "demo mode explains GitHub writes without touching the network" {
+    let state = browsing_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert handle_workbench_event(mut state, pkey('p', 0)) == false
+    assert handle_workbench_event(mut state, pkey(terminal.KEY_ENTER, 0)) == false
+    assert state.active_modal == ""
+    assert state.status_msg.contains("demo/local session")
+    assert state.snapshot.reviews.len() == demo_bundle().snapshot.reviews.len()
+
+    assert handle_workbench_event(mut state, pkey('S', 0)) == false
+    assert state.syncing == false
+    assert state.status_msg.contains("Sync skipped")
+}
+
+test "sync-ready re-anchors the story and preserves reviewed chapters" {
+    let state = browsing_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    let chapter_key = state.story.chapters[0].key.clone()
+    state.local_state.reviewed_chapter_keys.push(chapter_key.clone())
+    let bundle = demo_bundle()
+    let _ = update_workbench(
+        mut state,
+        .SyncReady { snapshot: bundle.snapshot.clone(), reason: "manual" },
+    )
+    assert state.sync_state == "synced"
+    assert state.status_msg.contains("✓ Synced live GitHub state")
+    assert state.local_state.reviewed_chapter_keys.contains(chapter_key)
+    pdraw(mut app, mut state)
+    assert app.contains("synced")
+    assert paudit(app)
+}
+
+test "recap tab requests generation on demand when no recap is loaded" {
+    let state = loading_state()
+    let bundle = demo_bundle()
+    let _ = update_workbench(
+        mut state,
+        .Loaded {
+            snapshot: bundle.snapshot.clone()
+            review: bundle.review.clone()
+            story: bundle.story.clone()
+            recap: .None
+            traces: []
+            threads: []
+            round: blank_round()
+            local_state: dad.empty_local_state()
+            pr_key: "workos/authkit-node#412"
+            review_pending: false
+        },
+    )
+    assert !state.recap_loaded
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    assert handle_workbench_event(mut state, pkey('3', 0)) == false
+    assert state.active_tab == "recap"
+    pdraw(mut app, mut state)
+    assert app.contains("Recap not generated yet")
+
+    let _ = update_workbench(
+        mut state,
+        .RecapReady { recap: bundle.recap.clone(), traces: bundle.traces.clone() },
+    )
+    assert state.recap_loaded
+    pdraw(mut app, mut state)
+    assert app.contains("Goal")
+    assert app.contains("State of Play")
+    assert paudit(app)
+}
+
+test "ascii / no-color loading screen uses the inline face and box-drawing ASCII card" {
+    let state = make_loading_workbench_state(
+        "owner/repo#42",
+        "Add rotating refresh-token sessions",
+        "pi",
+        "findings",
+        "dadcore",
+        false,
+        true,
+        false,
+        false,
+        1_000u64,
+    )
+    let app = tui.TestApp.new_mono<WorkbenchMsg>(100, 30)
+    pdraw(mut app, mut state)
+    assert app.contains("dad")
+    assert app.contains("Reading PR")
+    assert app.contains("Reviewing owner/repo#42")
+    assert app.contains("+")
+    assert app.contains("|")
+    assert app.contains("=")
+    assert !app.contains("▀")
+    assert !app.contains("╭")
+    assert paudit(app)
+}
+
+test "host-driven Tick messages advance the live stage timers" {
+    let state = loading_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    let _ = update_workbench(
+        mut state,
+        .Progress(dad.progress.ProgressEvent { stage: "story", label: "narrating chapters", state: "start" }),
+    )
+    let _ = update_workbench(mut state, .Tick { now_ms: 18_700u64 })
+    assert state.now_ms == 18_700u64
+    pdraw(mut app, mut state)
+    assert app.contains("narrating chapters")
+    // Card elapsed (18.7s - 1.0s start) and the active stage timer both read 17.7s.
+    assert app.contains("17.7s")
+    assert paudit(app)
+}

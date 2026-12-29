@@ -140,12 +140,25 @@ pub enum InteractiveRequest {
         is_demo: bool
         persist_pr_key: Option<str>
     },
+    RunInteractiveWorkbench {
+        target_kind: str // "pr" | "local"
+        target_label: str
+        target_title: str
+        pr_ref: Option<dad.ParsedPrRef>
+        parsed: CliParsed
+        color: bool
+        cwd: str
+    },
     RunDashboard {
         sections: Vec<dad.DashboardSection>
         accent_id: str
         color: bool
         ascii: bool
         cwd: str
+        repo_label: str
+        config_path: str
+        config_warning: Option<str>
+        backend_label: str
     },
 }
 
@@ -645,6 +658,120 @@ priv fn format_fallback_review_body(fallback: Vec<dad.VerifiedFinding>) -> str {
         lines.push("- **${f.priority}** `${loc}` — **${f.title}**: ${f.why}${fix_tail} ${dad.hash.inline_marker(f.fingerprint)}")
     }
     std.text.join(lines, "\n")
+}
+
+/// Shared helpers exposed to `dad.main` for the interactive async Loading -> Workbench runner.
+pub fn resolve_live_backend(parsed: CliParsed) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
+    if parsed.no_ai {
+        return .None
+    }
+    match (try dad.backends.resolve_backend(parsed.backend.clone())) {
+        .Ok(backend) => .Some(backend)
+        .Err(e) => {
+            if parsed.backend == "auto" {
+                .None
+            } else {
+                fail dad.dad_err(e.message.clone())
+            }
+        }
+    }
+}
+
+pub fn prepare_live_context(
+    snapshot: dad.PrSnapshot,
+    parsed: CliParsed,
+    local_state: dad.LocalReviewState,
+    cwd: str,
+) -> (dad.review.ReviewOptions, bool, Vec<dad.TraceSessionSummary>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prior_state: Option<dad.CoreReviewState> = match parsed.state.clone() {
+        .Some(path) => dad.state.load_core_state(path)
+        .None => .None
+    }
+    let dismissals: Vec<dad.DismissalRecord> = match local_state.dismissals.clone() {
+        .Some(v) => v
+        .None => []
+    }
+    let allow_local_repo = can_use_local_repo_for_snapshot(snapshot, cwd)
+    let effective_cwd = if allow_local_repo { cwd.clone() } else { "" }
+    let traces: Vec<dad.TraceSessionSummary> = if allow_local_repo {
+        dad.trace.scan_local_traces(cwd, 3)
+    } else {
+        []
+    }
+    let base_ref: str = match parsed.base.clone() {
+        .Some(v) => v
+        .None => match snapshot.base_ref.clone() {
+            .Some(v) => v
+            .None => "main"
+        }
+    }
+    let opts = dad.review.ReviewOptions {
+        cwd: effective_cwd
+        base_ref: base_ref
+        quick: parsed.quick
+        no_tools: parsed.no_tools || !allow_local_repo
+        impact_mode: parsed.impact.clone()
+        types: parsed.types.clone()
+        context_override: parsed.context.clone()
+        prior_state: prior_state
+        dismissals: dismissals
+    }
+    (opts, allow_local_repo, traces)
+}
+
+pub fn review_cache_key(backend: str, parsed: CliParsed, snapshot: dad.PrSnapshot) -> str {
+    model_cache_key(backend, parsed, snapshot)
+}
+
+pub fn load_cached_review(key: str) -> Option<(dad.ReviewResult, dad.StoryDocument, dad.RecapDocument)> needs { std.sys.Env, std.sys.Fs } {
+    match dad.cache.cache_get("review", key) {
+        .Some(text) => match (try std.json.decode<CachedReviewBundle>(text)).ok() {
+            .Some(hit) => .Some((hit.review, hit.story, hit.recap))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn save_cached_review(
+    key: str,
+    review: dad.ReviewResult,
+    story: dad.StoryDocument,
+    recap: dad.RecapDocument,
+    total_files: u64,
+) needs { std.sys.Env, std.sys.Fs } {
+    let cached = CachedReviewBundle {
+        review: review.clone()
+        story: story.clone()
+        recap: recap.clone()
+        state: core_state_from_review(review, total_files)
+    }
+    let _ = try dad.cache.cache_put("review", key, std.json.encode(cached))
+}
+
+pub fn build_threads_and_round(
+    snapshot: dad.PrSnapshot,
+    story: dad.StoryDocument,
+) -> (Vec<dad.InlineThread>, dad.ReviewRound) {
+    let threads = dad.round.build_inline_threads(
+        snapshot.comments,
+        snapshot.pr.author,
+        snapshot.resolution_by_comment_id,
+        snapshot.pr.head_sha,
+        story.narrated_sha,
+        snapshot.commits,
+    )
+    let round = dad.round.derive_review_round(
+        snapshot.pr.head_sha,
+        story.narrated_sha,
+        snapshot.comments,
+        snapshot.reviews,
+        snapshot.commits,
+        snapshot.pr.author,
+        snapshot.resolution_by_comment_id,
+        snapshot.pr.draft,
+    )
+    (threads, round)
 }
 
 /// Runs (or replays from cache) the review, story and recap for one snapshot.
@@ -1383,6 +1510,17 @@ pub fn dispatch_cli(
     // 8. `dad local` / `dad --local` / bare CI invocation (`dad --base ... --comment/--state/--json/--plain`)
     let implicit_local = sub.len() == 0 && (parsed.base.is_some() || parsed.comment || parsed.state.is_some() || parsed.json || parsed.plain)
     if sub == "local" || parsed.local || implicit_local {
+        if !wants_plain(parsed, is_tty) {
+            return InteractiveRequest.RunInteractiveWorkbench {
+                target_kind: "local"
+                target_label: "local branch diff"
+                target_title: ""
+                pr_ref: .None
+                parsed: parsed.clone()
+                color: color
+                cwd: cwd.clone()
+            }
+        }
         let snapshot = match (try dad.github.fetch_local_git_snapshot(cwd, parsed.base.clone())) {
             .Ok(value) => value
             .Err(e) => {
@@ -1390,7 +1528,6 @@ pub fn dispatch_cli(
                 return InteractiveRequest.None(1)
             }
         }
-        let persist: Option<str> = .Some(dad.pr_key(snapshot.pr.owner.clone(), snapshot.pr.repo.clone(), snapshot.pr.number))
         let bundle = match (try run_review_pipeline(snapshot, parsed.clone(), cwd)) {
             .Ok(value) => value
             .Err(e) => {
@@ -1398,19 +1535,8 @@ pub fn dispatch_cli(
                 return InteractiveRequest.None(1)
             }
         }
-        if wants_plain(parsed, is_tty) {
-            let code = emit_bundle(bundle, parsed.clone(), color, truecolor, section_for(parsed))
-            return InteractiveRequest.None(code)
-        }
-        return InteractiveRequest.RunWorkbench {
-            bundle: bundle
-            start_tab: parsed.tab.clone()
-            accent_id: parsed.accent.clone()
-            color: color
-            ascii: parsed.ascii
-            is_demo: false
-            persist_pr_key: persist
-        }
+        let code = emit_bundle(bundle, parsed.clone(), color, truecolor, section_for(parsed))
+        return InteractiveRequest.None(code)
     }
 
     // 9. `dad <pr-url | owner/repo#123 | #123>` (and `dad review <ref>`)
@@ -1431,6 +1557,18 @@ pub fn dispatch_cli(
             write_stderr_line("dad: unrecognized command or PR reference \"${ref_input}\". Try `dad`, `dad demo`, `dad local`, `dad config`, `dad doctor`, or `dad owner/repo#123`.")
             return InteractiveRequest.None(2)
         }
+        if !wants_plain(parsed, is_tty) {
+            let label = "${target.owner}/${target.repo}#${target.number}"
+            return InteractiveRequest.RunInteractiveWorkbench {
+                target_kind: "pr"
+                target_label: label
+                target_title: ""
+                pr_ref: .Some(target)
+                parsed: parsed.clone()
+                color: color
+                cwd: cwd.clone()
+            }
+        }
         let token = match (try dad.github.resolve_github_token()) {
             .Ok(value) => value
             .Err(e) => {
@@ -1445,7 +1583,6 @@ pub fn dispatch_cli(
                 return InteractiveRequest.None(1)
             }
         }
-        let persist: Option<str> = .Some(dad.pr_key(snapshot.pr.owner.clone(), snapshot.pr.repo.clone(), snapshot.pr.number))
         let bundle = match (try run_review_pipeline(snapshot, parsed.clone(), cwd)) {
             .Ok(value) => value
             .Err(e) => {
@@ -1453,33 +1590,34 @@ pub fn dispatch_cli(
                 return InteractiveRequest.None(1)
             }
         }
-        if wants_plain(parsed, is_tty) {
-            let code = emit_bundle(bundle, parsed.clone(), color, truecolor, section_for(parsed))
-            return InteractiveRequest.None(code)
-        }
-        return InteractiveRequest.RunWorkbench {
-            bundle: bundle
-            start_tab: parsed.tab.clone()
-            accent_id: parsed.accent.clone()
-            color: color
-            ascii: parsed.ascii
-            is_demo: false
-            persist_pr_key: persist
-        }
+        let code = emit_bundle(bundle, parsed.clone(), color, truecolor, section_for(parsed))
+        return InteractiveRequest.None(code)
     }
 
-    // 10. Bare `dad`: piped output prints the offline demo report; a TTY opens the dashboard.
+    // 10. Bare `dad`: piped output prints the usage; a TTY opens the async dashboard.
     if !is_tty {
         write_stdout(CLI_USAGE)
         return InteractiveRequest.None(0)
     }
     let repo = dad.github.infer_repo_from_git(cwd)
+    let repo_label = match repo {
+        .Some(r) => "${r.owner}/${r.repo}"
+        .None => "GitHub"
+    }
     let sections = dad.config.build_dashboard_sections(cfg, repo)
+    let backend_label = match (try resolve_live_backend(parsed.clone())) {
+        .Ok(.Some(b)) => b
+        _ => if parsed.no_ai { "deterministic" } else { parsed.backend.clone() }
+    }
     InteractiveRequest.RunDashboard {
         sections: sections
         accent_id: parsed.accent.clone()
         color: color
         ascii: parsed.ascii
         cwd: cwd.clone()
+        repo_label: repo_label
+        config_path: loaded.path.clone()
+        config_warning: .None
+        backend_label: backend_label
     }
 }

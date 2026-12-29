@@ -648,25 +648,36 @@ priv fn enrich_impact_with_sql(
 // Preliminary (zero-LLM) review
 // =========================================================================
 
+/// Marker default for `build_preliminary_review`'s optional repository root. The one-argument
+/// form is the pure preliminary review (only `pending`); an explicit `cwd` keeps the older
+/// repo-aware behaviour used by the heuristic pass (and its tests).
+const PRELIMINARY_NO_CWD: str = "\u{0}dad-preliminary-no-cwd"
+
 /// Build an immediate zero-LLM preliminary review (impact + effort signals) so story
 /// generation can overlap with the real review. `cwd` yields repo-wide SQL migration hazards
 /// for diffs that touch `.sql`; everything else is pure diff arithmetic.
-priv fn build_preliminary_review(
+pub fn build_preliminary_review(
     snapshot: dad.PrSnapshot,
-    cwd: str,
+    cwd: str = PRELIMINARY_NO_CWD,
 ) -> dad.ReviewResult needs { std.sys.Process, std.sys.Fs } {
     let raw = raw_diff_of(snapshot)
     let noise = dad.noise.strip_noise_hunks(raw.clone())
     let effort = dad.effort.compute_effort(snapshot.files, noise.noise_lines_by_file.clone())
     let impact = dad.impact.compute_impact_signals(snapshot.files, raw.clone())
-    let enriched = enrich_impact_with_sql(impact, cwd, snapshot.files)
+    let repo_aware = cwd != PRELIMINARY_NO_CWD
+    let enriched = if repo_aware {
+        enrich_impact_with_sql(impact, cwd, snapshot.files)
+    } else {
+        impact
+    }
+    let sources: Vec<str> = if repo_aware { ["signals", "pending"] } else { ["pending"] }
     dad.ReviewResult {
         head: snapshot.pr.head_sha.clone()
         score: 5
         impact: enriched
         effort: .Some(effort)
         findings: []
-        sources: ["signals", "pending"]
+        sources: sources
     }
 }
 
@@ -676,10 +687,14 @@ pub fn run_heuristic_review(
     snapshot: dad.PrSnapshot,
     opts: ReviewOptions,
 ) -> (dad.ReviewResult, dad.CoreReviewState) needs { std.sys.Process, std.sys.Fs } {
+    let preliminary = build_preliminary_review(snapshot)
     let raw = raw_diff_of(snapshot)
     let noise = dad.noise.strip_noise_hunks(raw.clone())
-    let effort = dad.effort.compute_effort(snapshot.files, noise.noise_lines_by_file.clone())
-    let impact = dad.impact.compute_impact_signals(snapshot.files, raw.clone())
+    let effort = match preliminary.effort.clone() {
+        .Some(v) => v
+        .None => dad.effort.compute_effort(snapshot.files, noise.noise_lines_by_file.clone())
+    }
+    let impact = preliminary.impact.clone()
 
     let sources: Vec<str> = ["signals"]
     let findings: Vec<dad.VerifiedFinding> = []
@@ -1204,6 +1219,405 @@ priv fn lens_plan(types: Vec<str>, quick: bool) -> Vec<LensSpec> {
         out.push(LensSpec { name: "general", types: fallback })
     }
     out
+}
+
+// =========================================================================
+// Parallel live review (one backend session per lens)
+// =========================================================================
+
+/// Backend settings for the parallel live pass. Kept separate from `ReviewOptions` so the
+/// review policy and the model transport stay independently testable.
+pub struct LiveModelConfig {
+    pub backend: str
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    pub tools: Vec<str> = []
+    pub cwd: str = ""
+}
+
+priv fn lens_names(specs: Vec<LensSpec>) -> str {
+    let names: Vec<str> = []
+    for spec in specs {
+        names.push(spec.name.clone())
+    }
+    std.text.join(names, ", ")
+}
+
+/// Best-effort progress emission that shares, then releases, the sink handle so the caller's
+/// linear sink stays usable for the next stage.
+priv fn emit_live_progress(
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+    stage: str,
+    label: str,
+    state: str,
+) needs { terminal.TermWakeSys } {
+    let shared = std.sync.Sink.share(sink)
+    dad.progress.emit_progress(shared, waker, stage, label, state)
+    std.sync.Sink.release(move shared)
+}
+
+/// One lens session, run inside a forked task. Emits the lens's own progress events and
+/// returns its parsed findings (or the backend failure, which the caller re-raises).
+priv fn run_lens_session(
+    spec_name: str,
+    spec_types: Vec<str>,
+    system: str,
+    user: str,
+    cfg: LiveModelConfig,
+    files: Vec<dad.DiffFile>,
+    total: u64,
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+) -> Result<Vec<dad.VerifiedFinding>, dad.DadError> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    terminal.TermWakeSys,
+} {
+    let f_word = if total == 1 { "file" } else { "files" }
+    emit_live_progress(
+        sink,
+        waker,
+        "review:${spec_name}",
+        "${spec_name}: reviewing ${total} ${f_word}",
+        "start",
+    )
+    let request = dad.backends.ModelRequest {
+        backend: cfg.backend.clone()
+        prompt: user.clone()
+        system: system.clone()
+        cwd: cfg.cwd.clone()
+        model: cfg.model.clone()
+        thinking: cfg.thinking.clone()
+        tools: cfg.tools.clone()
+        max_tool_turns: 10
+        timeout_secs: 300
+    }
+    match (try dad.backends.run_model_session(request)) {
+        .Ok(reply) => {
+            let lens_findings = parse_findings_json(reply.text, spec_name.clone(), spec_types, files)
+            let find_word = if lens_findings.len() == 1 { "finding" } else { "findings" }
+            emit_live_progress(
+                sink,
+                waker,
+                "review:${spec_name}",
+                "${spec_name}: ${lens_findings.len()} ${find_word}",
+                "done",
+            )
+            .Ok(lens_findings)
+        }
+        .Err(e) => {
+            emit_live_progress(
+                sink,
+                waker,
+                "review:${spec_name}",
+                "${spec_name}: failed",
+                "fail",
+            )
+            .Err(e)
+        }
+    }
+}
+
+/// Merge lens findings with deterministically detected SQL hazards, then sort, fold overlaps
+/// and score them exactly like `run_live_review`.
+priv fn finalize_parallel_review(
+    snapshot: dad.PrSnapshot,
+    opts: ReviewOptions,
+    findings: Vec<dad.VerifiedFinding>,
+    impact: dad.ImpactSummary,
+    effort: dad.EffortSummary,
+    noise: dad.NoiseSummary,
+    rules_block: str,
+    impact_block: str,
+    prior_opt: Option<dad.CoreReviewState>,
+) -> (dad.ReviewResult, dad.CoreReviewState) {
+    let total = snapshot.files.len()
+    let sorted = findings.clone()
+    sorted.sort_by(|a, b| -> std.Ordering {
+        let pa = dad.priority_rank(a.priority.clone())
+        let pb = dad.priority_rank(b.priority.clone())
+        if pa < pb {
+            return .Less
+        }
+        if pa > pb {
+            return .Greater
+        }
+        match std.text.cmp(a.path.clone(), b.path.clone()) {
+            .Less => .Less
+            .Greater => .Greater
+            .Equal => {
+                let la = a.line ?? 0
+                let lb = b.line ?? 0
+                if la < lb {
+                    .Less
+                } else if la > lb {
+                    .Greater
+                } else {
+                    .Equal
+                }
+            }
+        }
+    })
+    let kept = deduplicate_findings(sorted)
+    let score = compute_score(kept.clone(), impact.level)
+
+    let sources: Vec<str> = ["model"]
+    if rules_block.trim().len() > 0 {
+        sources.push("rules")
+    }
+    if impact_block.trim().len() > 0 {
+        sources.push("repo-impact")
+    }
+    if noise.noise_lines > 0 {
+        sources.push("denoised")
+    }
+    if opts.quick {
+        sources.push("quick")
+    } else {
+        sources.push("multi-lens")
+    }
+    if opts.no_tools {
+        sources.push("diff-only")
+    } else {
+        sources.push("tools:read,grep,find")
+    }
+    if prior_opt is .Some(_) {
+        sources.push("incremental")
+    }
+
+    let review = dad.ReviewResult {
+        head: snapshot.pr.head_sha.clone()
+        score: score
+        impact: impact.clone()
+        effort: .Some(effort.clone())
+        findings: kept.clone()
+        sources: sources.clone()
+    }
+    let state = dad.CoreReviewState {
+        head: snapshot.pr.head_sha.clone()
+        score: score
+        impact: impact.clone()
+        effort: .Some(effort.clone())
+        findings: kept
+        sources: sources
+        files_reviewed: total
+        total_files: total
+    }
+    (review, state)
+}
+
+/// Full review pass with every lens running concurrently against the real backend, reporting
+/// the same `ProgressEvent` stages the TUI loading card consumes.
+pub fn run_live_review_parallel(
+    snapshot: dad.PrSnapshot,
+    opts: ReviewOptions,
+    cfg: LiveModelConfig,
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+) -> (dad.ReviewResult, dad.CoreReviewState) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} fails { dad.DadError } {
+    let raw = raw_diff_of(snapshot)
+    let noise = dad.noise.strip_noise_hunks(raw.clone())
+    let effort = dad.effort.compute_effort(snapshot.files, noise.noise_lines_by_file.clone())
+    let impact = dad.impact.compute_impact_signals(snapshot.files, raw.clone())
+    let total = snapshot.files.len()
+
+    let f_word = if total == 1 { "file" } else { "files" }
+    emit_live_progress(
+        sink,
+        waker,
+        "effort",
+        "analyzed ${total} ${f_word} (effort ~${effort.minutes}m ${effort.level})",
+        "done",
+    )
+
+    // An empty or entirely noise diff must not pass as a reviewed change.
+    if raw.trim().len() == 0 || (noise.diff.trim().len() == 0 && noise.noise_files > 0) {
+        let source = if noise.noise_files > 0 { "noise-only" } else { "signals" }
+        let sources: Vec<str> = [source]
+        let review = dad.ReviewResult {
+            head: snapshot.pr.head_sha.clone()
+            score: 5
+            impact: impact.clone()
+            effort: .Some(effort.clone())
+            findings: []
+            sources: sources.clone()
+        }
+        let state = dad.CoreReviewState {
+            head: snapshot.pr.head_sha.clone()
+            score: 5
+            impact: impact
+            effort: .Some(effort)
+            findings: []
+            sources: sources
+            files_reviewed: total
+            total_files: total
+        }
+        emit_live_progress(
+            sink,
+            waker,
+            "review",
+            "review complete · score 5/5 (0 findings)",
+            "done",
+        )
+        return (review, state)
+    }
+
+    let rules_block = ""
+    let impact_block = ""
+    let sql_findings: Vec<dad.VerifiedFinding> = []
+    if opts.cwd.len() > 0 {
+        emit_live_progress(
+            sink,
+            waker,
+            "rules",
+            "loading repository rules",
+            "start",
+        )
+        let paths = changed_paths_of(snapshot.files)
+        let rules = dad.rules.load_base_ref_rules(opts.cwd, opts.base_ref, paths)
+        rules_block = rules.prompt_block.clone()
+        let forbid_hits = dad.rules.pre_match_forbid_rules(rules.rules, snapshot.files)
+        if forbid_hits.len() > 0 {
+            let hint_block = "<forbidden-pattern-hits>\n${std.text.join(forbid_hits, "\n")}\n</forbidden-pattern-hits>"
+            rules_block = join_blocks([rules_block, hint_block])
+        }
+        let src_word = if rules.sources.len() == 1 { "source" } else { "sources" }
+        emit_live_progress(
+            sink,
+            waker,
+            "rules",
+            "loaded ${rules.sources.len()} rule ${src_word}",
+            "done",
+        )
+        let report = dad.impact.analyze_repo_impact(opts.cwd, snapshot.files)
+        if report.prompt_block.trim().len() > 0 {
+            impact_block = report.prompt_block.clone()
+        }
+        sql_findings = sql_issue_findings(report.sql_issues.clone())
+    }
+
+    let prior_block = format_dismissed_block(opts.dismissals)
+    let prior_opt = opts.prior_state.clone()
+    if prior_opt is .Some(prior) {
+        let block = format_prior_block(prior.clone(), snapshot.pr.head_sha.clone())
+        if block.len() > 0 {
+            let parts: Vec<str> = [prior_block.clone(), block]
+            prior_block = join_blocks(parts)
+        }
+    }
+
+    let specs = lens_plan(opts.types.clone(), opts.quick)
+    let lens_list = lens_names(specs.clone())
+    emit_live_progress(
+        sink,
+        waker,
+        "review",
+        "reviewing ${total} ${f_word} (${lens_list})",
+        "start",
+    )
+
+    if std.tasks.scope_cancelled() {
+        fail dad.dad_err("cancelled")
+    }
+
+    let findings: Vec<dad.VerifiedFinding> = []
+    let first_error: Option<dad.DadError> = .None
+    let lens_count = specs.len()
+    scope {
+        let tasks: Vec<std.tasks.Task<Result<Vec<dad.VerifiedFinding>, dad.DadError>, std.tasks.NoError>> =
+            Vec.new_linear()
+        let i: u64 = 0
+        while i < lens_count {
+            let t = fork {
+                let spec_name = specs[i].name.clone()
+                let spec_types = specs[i].types.clone()
+                let snapshot_copy = snapshot.clone()
+                let opts_copy = opts.clone()
+                let (system, user) = build_lens_prompt(
+                    spec_name.clone(),
+                    snapshot_copy,
+                    noise.diff.clone(),
+                    rules_block.clone(),
+                    impact_block.clone(),
+                    prior_block.clone(),
+                    opts_copy,
+                )
+                let s = std.sync.Sink.share(sink)
+                defer std.sync.Sink.release(move s)
+                run_lens_session(
+                    spec_name,
+                    spec_types,
+                    system,
+                    user,
+                    cfg.clone(),
+                    snapshot.files.clone(),
+                    total,
+                    s,
+                    waker,
+                )
+            }
+            tasks.push_linear(move t)
+            i += 1
+        }
+        tasks.drain_with(|move t| {
+            match std.tasks.Task.join_ok(move t) {
+                .Ok(lens_findings) => {
+                    for finding in move lens_findings {
+                        findings.push(move finding)
+                    }
+                }
+                .Err(e) => {
+                    if first_error is .None {
+                        first_error = .Some(e)
+                    }
+                }
+            }
+        })
+    }
+
+    if std.tasks.scope_cancelled() {
+        fail dad.dad_err("cancelled")
+    }
+    if first_error is .Some(e) {
+        fail e
+    }
+
+    for finding in move sql_findings {
+        findings.push(move finding)
+    }
+
+    let (review, state) = finalize_parallel_review(
+        snapshot,
+        opts,
+        findings,
+        impact,
+        effort,
+        noise,
+        rules_block,
+        impact_block,
+        prior_opt,
+    )
+    let fnd_word = if review.findings.len() == 1 { "finding" } else { "findings" }
+    emit_live_progress(
+        sink,
+        waker,
+        "review",
+        "review complete · score ${review.score}/5 (${review.findings.len()} ${fnd_word})",
+        "done",
+    )
+    (review, state)
 }
 
 /// Full review pass: deterministic signals plus one model call per lens, with the model-call

@@ -1,5 +1,45 @@
 namespace dad
 
+priv const GITHUB_API: str = "https://api.github.com"
+
+priv fn snapshot_env_map() -> std.sys.EnvMap needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    (try std.sys.EnvMap.from_entries_in(std.sys.EnvCase.Exact, move entries)).ok() ?? std.sys.EnvMap.empty()
+}
+
+priv fn send_wb(
+    sink: std.sync.Sink<dad.ui.workbench.WorkbenchMsg>,
+    waker: terminal.Waker,
+    move msg: dad.ui.workbench.WorkbenchMsg,
+) needs { terminal.TermWakeSys } {
+    let _ = sink.try_send(move msg)
+    let _ = waker.wake()
+}
+
+priv fn send_dash(
+    sink: std.sync.Sink<dad.ui.dashboard.DashboardMsg>,
+    waker: terminal.Waker,
+    move msg: dad.ui.dashboard.DashboardMsg,
+) needs { terminal.TermWakeSys } {
+    let _ = sink.try_send(move msg)
+    let _ = waker.wake()
+}
+
+priv fn backend_note_for(parsed: dad.cli.CliParsed) -> str needs { std.sys.Env, std.sys.Fs } {
+    if parsed.no_ai {
+        return "deterministic (--no-ai)"
+    }
+    let resolved = match (try dad.cli.resolve_live_backend(parsed)) {
+        .Ok(.Some(b)) => b
+        .Ok(.None) => "deterministic (no AI backend)"
+        .Err(_) => parsed.backend.clone()
+    }
+    match parsed.model {
+        .Some(m) if m.trim().len() > 0 => "${resolved} (${m.trim()})"
+        _ => resolved
+    }
+}
+
 priv fn run_workbench_request(
     bundle: dad.cli.ReviewBundle,
     start_tab: str,
@@ -35,34 +75,474 @@ priv fn run_workbench_request(
     dad.ui.workbench.run_workbench_tui(mut state, persist_pr_key)
 }
 
-priv fn load_dashboard_prs(
-    sections: Vec<dad.DashboardSection>,
-) -> (Map<str, Vec<dad.OpenPrSummary>>, Map<str, str>) needs {
+priv fn fetch_snapshot_for_target(
+    target_kind: str,
+    pr_ref: Option<dad.ParsedPrRef>,
+    base_ref: Option<str>,
+    cwd: str,
+) -> dad.PrSnapshot needs {
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    std.tasks.Tasks,
+} fails { dad.DadError } {
+    if target_kind == "local" {
+        return dad.github.fetch_local_git_snapshot(cwd, base_ref)?
+    }
+    let .Some(target) = pr_ref else {
+        fail dad.dad_err("missing pull request reference")
+    }
+    let token = dad.github.resolve_github_token()?
+    dad.github.fetch_pr_snapshot_parallel(target, token, GITHUB_API)?
+}
+
+priv fn generate_recap_for_session(
+    snapshot: dad.PrSnapshot,
+    traces: Vec<dad.TraceSessionSummary>,
+    parsed: dad.cli.CliParsed,
+    cwd: str,
+) -> dad.RecapDocument needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
     dad.proc.HttpClient,
 } {
-    let prs_by_section: Map<str, Vec<dad.OpenPrSummary>> = Map.new()
-    let errors_by_section: Map<str, str> = Map.new()
-    let token_res = try dad.github.resolve_github_token()
-    match token_res {
-        .Ok(token) => {
-            for sec in sections {
-                let res = dad.github.search_dashboard_prs(sec, token, "https://api.github.com")
-                prs_by_section.insert(sec.id.clone(), res.prs)
-                if res.error is .Some(err_msg) {
-                    errors_by_section.insert(sec.id.clone(), err_msg)
+    let resolved = (try dad.cli.resolve_live_backend(parsed)).ok() ?? .None
+    if resolved is .Some(backend) {
+        let model = parsed.model.clone()
+        let thinking = parsed.thinking.clone()
+        return dad.recap.generate_live_recap(snapshot, traces, |system, prompt| {
+            let req = dad.backends.ModelRequest {
+                backend: backend.clone()
+                prompt: prompt.clone()
+                system: system.clone()
+                cwd: cwd.clone()
+                model: model.clone()
+                thinking: thinking.clone()
+                tools: []
+                max_tool_turns: 4
+                timeout_secs: 180
+            }
+            match (try dad.backends.run_model_session(req)) {
+                .Ok(r) => r.text
+                .Err(_) => ""
+            }
+        })
+    }
+    dad.recap.build_heuristic_recap(snapshot, traces)
+}
+
+priv fn run_workbench_worker_attempt(
+    target_kind: str,
+    target_label: str,
+    pr_ref: Option<dad.ParsedPrRef>,
+    parsed: dad.cli.CliParsed,
+    cwd: str,
+    msg_sink: std.sync.Sink<dad.ui.workbench.WorkbenchMsg>,
+    waker: terminal.Waker,
+    cancel: std.tasks.CancelSource,
+) -> Option<(dad.PrSnapshot, Vec<dad.TraceSessionSummary>)> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} {
+    if cancel.is_cancelled() {
+        return .None
+    }
+    send_wb(
+        msg_sink,
+        waker,
+        dad.ui.workbench.WorkbenchMsg.Progress(dad.progress.ProgressEvent {
+            stage: "github"
+            label: "fetching ${target_label} metadata, diff, and threads"
+            state: "start"
+        }),
+    )
+
+    let snapshot_res = try fetch_snapshot_for_target(target_kind, pr_ref, parsed.base.clone(), cwd)
+    if cancel.is_cancelled() {
+        return .None
+    }
+    let snapshot = match snapshot_res {
+        .Ok(s) => s
+        .Err(e) => {
+            send_wb(
+                msg_sink,
+                waker,
+                dad.ui.workbench.WorkbenchMsg.Progress(dad.progress.ProgressEvent {
+                    stage: "github"
+                    label: "github failed: ${e.message}"
+                    state: "fail"
+                }),
+            )
+            send_wb(msg_sink, waker, dad.ui.workbench.WorkbenchMsg.LoadFailed { message: e.message.clone() })
+            return .None
+        }
+    }
+
+    let pr_key = dad.pr_key(snapshot.pr.owner.clone(), snapshot.pr.repo.clone(), snapshot.pr.number)
+    let file_word = if snapshot.files.len() == 1 { "file" } else { "files" }
+    send_wb(
+        msg_sink,
+        waker,
+        dad.ui.workbench.WorkbenchMsg.TargetMeta { pr_key: pr_key.clone(), title: snapshot.pr.title.clone() },
+    )
+    send_wb(
+        msg_sink,
+        waker,
+        dad.ui.workbench.WorkbenchMsg.Progress(dad.progress.ProgressEvent {
+            stage: "github"
+            label: "fetched ${pr_key} (${snapshot.files.len()} ${file_word}, +${snapshot.pr.additions}/-${snapshot.pr.deletions})"
+            state: "done"
+        }),
+    )
+
+    let local_state = dad.state.load_local_state(pr_key.clone())
+    let ctx = dad.cli.prepare_live_context(snapshot, parsed, local_state, cwd)
+    let opts = ctx.0
+    let allow_local_repo = ctx.1
+    let traces = ctx.2
+
+    let resolved_res = try dad.cli.resolve_live_backend(parsed)
+    let resolved: Option<str> = match resolved_res {
+        .Ok(b) => b
+        .Err(e) => {
+            send_wb(msg_sink, waker, dad.ui.workbench.WorkbenchMsg.LoadFailed { message: e.message.clone() })
+            return .None
+        }
+    }
+
+    if resolved is .Some(backend) {
+        let cache_key: Option<str> = if !parsed.no_cache && parsed.state.is_none() {
+            .Some(dad.cli.review_cache_key(backend.clone(), parsed, snapshot))
+        } else {
+            .None
+        }
+        if cache_key is .Some(key) {
+            if dad.cli.load_cached_review(key) is .Some(hit) {
+                let reanchored = dad.reanchor.reanchor_story(hit.1, snapshot.files, snapshot.pr.head_sha)
+                let story = reanchored.story
+                let (threads, round) = dad.cli.build_threads_and_round(snapshot, story)
+                send_wb(
+                    msg_sink,
+                    waker,
+                    dad.ui.workbench.WorkbenchMsg.Loaded {
+                        snapshot: snapshot.clone()
+                        review: hit.0
+                        story: story
+                        recap: .Some(hit.2)
+                        traces: traces.clone()
+                        threads: threads
+                        round: round
+                        local_state: local_state
+                        pr_key: pr_key
+                        review_pending: false
+                    },
+                )
+                return .Some((snapshot, traces))
+            }
+        }
+
+        let tools: Vec<str> = if parsed.no_tools || !allow_local_repo {
+            []
+        } else {
+            ["read", "grep", "find"]
+        }
+        let cfg = dad.review.LiveModelConfig {
+            backend: backend
+            model: parsed.model.clone()
+            thinking: parsed.thinking.clone()
+            tools: tools
+            cwd: if allow_local_repo { cwd.clone() } else { "" }
+        }
+        let preliminary = dad.review.build_preliminary_review(snapshot)
+
+        // Bridge ProgressEvent channel -> WorkbenchMsg.Progress while story and 3 review lenses run in parallel.
+        let prog_ch = std.sync.Channel.new<dad.progress.ProgressEvent>(0u64)
+        let prog_sink = prog_ch.sink()
+
+        let snap_for_review = snapshot.clone()
+        let opts_for_review = opts.clone()
+        let cfg_for_review = cfg.clone()
+        let snap_for_story = snapshot.clone()
+        let prelim_for_story = preliminary.clone()
+        let cfg_for_story = cfg.clone()
+
+        scope {
+            let fwd_task = fork {
+                let fwd_sink = std.sync.Sink.share(msg_sink)
+                defer std.sync.Sink.release(move fwd_sink)
+                let c_fwd = cancel.share()
+                defer std.tasks.CancelSource.close(move c_fwd)
+                while !c_fwd.is_cancelled() {
+                    match (try prog_ch.recv()) {
+                        .Ok(ev) => send_wb(fwd_sink, waker, dad.ui.workbench.WorkbenchMsg.Progress(ev))
+                        .Err(_) => break
+                    }
+                }
+            }
+            let review_task = fork {
+                let r_sink = std.sync.Sink.share(prog_sink)
+                defer std.sync.Sink.release(move r_sink)
+                try dad.review.run_live_review_parallel(
+                    snap_for_review,
+                    opts_for_review,
+                    cfg_for_review,
+                    r_sink,
+                    waker,
+                )
+            }
+            let story_task = fork {
+                let s_sink = std.sync.Sink.share(prog_sink)
+                defer std.sync.Sink.release(move s_sink)
+                dad.story.generate_live_story_with_progress(
+                    snap_for_story,
+                    prelim_for_story,
+                    cfg_for_story,
+                    s_sink,
+                    waker,
+                )
+            }
+
+            let story = std.tasks.Task.join_ok(move story_task)
+            if !cancel.is_cancelled() {
+                let (threads, round) = dad.cli.build_threads_and_round(snapshot, story)
+                send_wb(
+                    msg_sink,
+                    waker,
+                    dad.ui.workbench.WorkbenchMsg.Loaded {
+                        snapshot: snapshot.clone()
+                        review: preliminary
+                        story: story.clone()
+                        recap: .None
+                        traces: traces.clone()
+                        threads: threads
+                        round: round
+                        local_state: local_state
+                        pr_key: pr_key
+                        review_pending: true
+                    },
+                )
+            }
+
+            let rev_res = std.tasks.Task.join_ok(move review_task)
+            std.sync.Channel.close(prog_ch)
+            std.tasks.Task.join_ok(move fwd_task)
+
+            if !cancel.is_cancelled() {
+                match rev_res {
+                    .Ok((review, core_state)) => {
+                        if parsed.state is .Some(st_path) {
+                            let _ = try dad.state.save_core_state_atomic(st_path, core_state)
+                        }
+                        if cache_key is .Some(key) {
+                            let reconciled = dad.review.reconcile_story_verdict(story, review)
+                            let recap_h = dad.recap.build_heuristic_recap(snapshot, traces)
+                            dad.cli.save_cached_review(key, review, reconciled, recap_h, snapshot.files.len())
+                        }
+                        send_wb(msg_sink, waker, dad.ui.workbench.WorkbenchMsg.ReviewSettled { review })
+                    }
+                    .Err(e) => {
+                        send_wb(msg_sink, waker, dad.ui.workbench.WorkbenchMsg.ReviewFailed { message: e.message.clone() })
+                    }
                 }
             }
         }
-        .Err(e) => {
-            for sec in sections {
-                prs_by_section.insert(sec.id.clone(), [])
-                errors_by_section.insert(sec.id.clone(), e.message.clone())
+        std.sync.Sink.release(move prog_sink)
+        std.sync.Channel.release(move prog_ch)
+        return .Some((snapshot, traces))
+    }
+
+    // Deterministic (--no-ai or no backend available)
+    let (review, core_state) = dad.review.run_heuristic_review(snapshot, opts)
+    if parsed.state is .Some(st_path) {
+        let _ = try dad.state.save_core_state_atomic(st_path, core_state)
+    }
+    let story = dad.story.build_heuristic_story(snapshot, review)
+    let recap = dad.recap.build_heuristic_recap(snapshot, traces)
+    let (threads, round) = dad.cli.build_threads_and_round(snapshot, story)
+    send_wb(
+        msg_sink,
+        waker,
+        dad.ui.workbench.WorkbenchMsg.Loaded {
+            snapshot: snapshot.clone()
+            review: review
+            story: story
+            recap: .Some(recap)
+            traces: traces.clone()
+            threads: threads
+            round: round
+            local_state: local_state
+            pr_key: pr_key
+            review_pending: false
+        },
+    )
+    .Some((snapshot, traces))
+}
+
+priv fn run_interactive_workbench(
+    target_kind: str,
+    target_label: str,
+    target_title: str,
+    pr_ref: Option<dad.ParsedPrRef>,
+    parsed: dad.cli.CliParsed,
+    color: bool,
+    cwd: str,
+    return_to_dashboard: bool,
+) -> dad.ui.workbench.WorkbenchExit needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    dad.proc.HttpClient,
+    std.tasks.Tasks,
+} {
+    let backend_note = backend_note_for(parsed)
+    let started_ms = dad.progress.now_ms()
+    let state = dad.ui.workbench.make_loading_workbench_state(
+        target_label,
+        target_title,
+        backend_note,
+        parsed.tab,
+        parsed.accent,
+        color,
+        parsed.ascii,
+        false,
+        return_to_dashboard,
+        started_ms,
+    )
+
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let msg_ch = std.sync.Channel.new<dad.ui.workbench.WorkbenchMsg>(0u64)
+    let msg_sink = msg_ch.sink()
+    let cmd_ch = std.sync.Channel.new<dad.ui.workbench.WorkbenchCommand>(0u64)
+    let cmd_sink = cmd_ch.sink()
+    let cancel = std.tasks.CancelSource.new()
+
+    let tk_copy = target_kind.clone()
+    let tl_copy = target_label.clone()
+    let pr_copy = pr_ref.clone()
+    let parsed_copy = parsed.clone()
+    let cwd_copy = cwd.clone()
+    let exit_out = dad.ui.workbench.WorkbenchExit.Quit
+
+    scope {
+        let worker = fork {
+            let w_sink = std.sync.Sink.share(msg_sink)
+            defer std.sync.Sink.release(move w_sink)
+            let w_cancel = cancel.share()
+            defer std.tasks.CancelSource.close(move w_cancel)
+            let loaded_ctx = run_workbench_worker_attempt(
+                tk_copy,
+                tl_copy,
+                pr_copy,
+                parsed_copy,
+                cwd_copy,
+                w_sink,
+                waker,
+                w_cancel,
+            )
+            while !w_cancel.is_cancelled() {
+                match (try cmd_ch.recv()) {
+                    .Ok(.Shutdown) => break
+                    .Ok(.RetryLoad) => {
+                        loaded_ctx = run_workbench_worker_attempt(
+                            tk_copy,
+                            tl_copy,
+                            pr_copy,
+                            parsed_copy,
+                            cwd_copy,
+                            w_sink,
+                            waker,
+                            w_cancel,
+                        )
+                    }
+                    .Ok(.SyncNow) => {
+                        match (try fetch_snapshot_for_target(tk_copy, pr_copy, parsed_copy.base.clone(), cwd_copy)) {
+                            .Ok(next_snap) => {
+                                let prev_traces: Option<Vec<dad.TraceSessionSummary>> = match loaded_ctx {
+                                    .Some((_, tr)) => .Some(tr.clone())
+                                    .None => .None
+                                }
+                                if prev_traces is .Some(tr_owned) {
+                                    loaded_ctx = .Some((next_snap.clone(), tr_owned))
+                                }
+                                send_wb(
+                                    w_sink,
+                                    waker,
+                                    dad.ui.workbench.WorkbenchMsg.SyncReady {
+                                        snapshot: next_snap
+                                        reason: "Synced with GitHub"
+                                    },
+                                )
+                            }
+                            .Err(e) => {
+                                send_wb(
+                                    w_sink,
+                                    waker,
+                                    dad.ui.workbench.WorkbenchMsg.SyncFailed { message: e.message.clone() },
+                                )
+                            }
+                        }
+                    }
+                    .Ok(.GenerateRecap) => {
+                        if loaded_ctx is .Some((snap, tr)) {
+                            let tr_owned = tr.clone()
+                            let recap = generate_recap_for_session(snap, tr_owned.clone(), parsed_copy, cwd_copy)
+                            send_wb(
+                                w_sink,
+                                waker,
+                                dad.ui.workbench.WorkbenchMsg.RecapReady { recap, traces: tr_owned },
+                            )
+                        } else {
+                            send_wb(
+                                w_sink,
+                                waker,
+                                dad.ui.workbench.WorkbenchMsg.RecapFailed { message: "No loaded PR snapshot yet." },
+                            )
+                        }
+                    }
+                    .Err(_) => break
+                }
             }
         }
+
+        exit_out = dad.ui.workbench.run_workbench_session(
+            mut state,
+            .None,
+            wake,
+            msg_ch,
+            move cmd_sink,
+        )
+        cancel.cancel()
+        std.sync.Channel.close(cmd_ch)
+        if !return_to_dashboard && (state.loading || state.review_pending) {
+            // Terminal was already restored by tui.run; exit immediately without hanging on in-flight LLM subprocesses.
+            std.os.exit(0)
+        }
+        std.tasks.Task.join_ok(move worker)
     }
-    (prs_by_section, errors_by_section)
+
+    std.sync.Sink.release(move msg_sink)
+    std.tasks.CancelSource.close(move cancel)
+    std.sync.Channel.release(move cmd_ch)
+    std.sync.Channel.release(move msg_ch)
+    terminal.WakeChannel.close(move wake)
+    exit_out
 }
 
 priv fn run_dashboard_loop(
@@ -71,6 +551,10 @@ priv fn run_dashboard_loop(
     color: bool,
     ascii: bool,
     cwd: str,
+    initial_repo_label: str,
+    initial_config_path: str,
+    initial_config_warning: Option<str>,
+    initial_backend_label: str,
 ) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -81,30 +565,120 @@ priv fn run_dashboard_loop(
     std.os.ExitCleanup,
     terminal.HostSys,
     terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
     dad.proc.HttpClient,
+    std.tasks.Tasks,
 } {
     let sections = initial_sections.clone()
     let accent = initial_accent.clone()
+    let repo_label = initial_repo_label.clone()
+    let config_path = initial_config_path.clone()
+    let config_warning = initial_config_warning.clone()
+    let backend_label = initial_backend_label.clone()
+    let memory: Option<dad.ui.dashboard.DashboardMemory> = .None
+
     while true {
-        let local_states = dad.state.load_all_local_states()
-        let loaded = load_dashboard_prs(sections)
-        let state = dad.ui.dashboard.make_dashboard_state(
+        let token_opt: Option<str> = (try dad.github.resolve_github_token()).ok()
+        let has_token = token_opt.is_some()
+        let state = dad.ui.dashboard.make_async_dashboard_state(
             sections,
-            loaded.0,
-            loaded.1,
-            local_states,
+            memory.clone(),
+            has_token,
+            repo_label,
+            backend_label,
+            config_path,
+            config_warning,
             accent,
             color,
             ascii,
         )
-        let outcome = dad.ui.dashboard.run_dashboard_tui(mut state)
+
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+        let msg_ch = std.sync.Channel.new<dad.ui.dashboard.DashboardMsg>(0u64)
+        let msg_sink = msg_ch.sink()
+        let cmd_ch = std.sync.Channel.new<dad.ui.dashboard.DashboardCommand>(0u64)
+        let cmd_sink = cmd_ch.sink()
+        let tok_for_worker = token_opt.clone()
+        let outcome = dad.ui.dashboard.DashboardOutcome.Quit
+
+        scope {
+            let loader = fork {
+                let d_sink = std.sync.Sink.share(msg_sink)
+                defer std.sync.Sink.release(move d_sink)
+                while true {
+                    match (try cmd_ch.recv()) {
+                        .Ok(.Shutdown) => break
+                        .Ok(.LoadSection { section, .. }) => {
+                            let local_map: Map<str, dad.LocalReviewState> = Map.new()
+                            match tok_for_worker {
+                                .Some(tok) => {
+                                    let res = dad.github.search_dashboard_prs(section, tok, GITHUB_API)
+                                    for p in res.prs {
+                                        let key = "${p.owner}/${p.repo}#${p.number}"
+                                        local_map.insert(key.clone(), dad.state.load_local_state(key))
+                                    }
+                                    send_dash(
+                                        d_sink,
+                                        waker,
+                                        dad.ui.dashboard.DashboardMsg.SectionLoaded {
+                                            section_id: section.id.clone()
+                                            prs: res.prs
+                                            error: res.error
+                                            rate_limit: .None
+                                            local_states: local_map
+                                        },
+                                    )
+                                }
+                                .None => {
+                                    send_dash(
+                                        d_sink,
+                                        waker,
+                                        dad.ui.dashboard.DashboardMsg.SectionLoaded {
+                                            section_id: section.id.clone()
+                                            prs: []
+                                            error: .None
+                                            rate_limit: .None
+                                            local_states: local_map
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        .Err(_) => break
+                    }
+                }
+            }
+
+            outcome = dad.ui.dashboard.run_dashboard_session(mut state, wake, msg_ch, cmd_sink)
+            std.sync.Sink.release(move cmd_sink)
+            std.sync.Channel.close(cmd_ch)
+            std.tasks.Task.join_ok(move loader)
+        }
+
+        std.sync.Sink.release(move msg_sink)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move msg_ch)
+        terminal.WakeChannel.close(move wake)
+
+        let sel_title = dad.ui.dashboard.selected_pr_title(state)
+        let saved_mem = dad.ui.dashboard.state_to_memory(state)
+        accent = saved_mem.accent_id.clone()
+        memory = .Some(saved_mem)
+
         match outcome {
             .Quit => return 0u8
             .Refresh => continue
             .EditConfig => {
                 let _ = dad.cli.dispatch_cli(["config", "--edit"], cwd, true)
                 let cfg_loaded = dad.config.load_config()
+                config_path = cfg_loaded.path.clone()
+                config_warning = .None
                 let repo = dad.github.infer_repo_from_git(cwd)
+                repo_label = match repo {
+                    .Some(r) => "${r.owner}/${r.repo}"
+                    .None => "GitHub"
+                }
                 sections = dad.config.build_dashboard_sections(cfg_loaded.config, repo)
                 if cfg_loaded.config.accent is .Some(a) && dad.brand.is_valid_accent(a) {
                     accent = a
@@ -118,14 +692,40 @@ priv fn run_dashboard_loop(
             }
             .OpenLocal => {
                 let req = dad.cli.dispatch_cli(["local", "--accent", accent.clone()], cwd, true)
-                if req is .RunWorkbench { bundle, start_tab, accent_id, color: c, ascii: a, is_demo, persist_pr_key } {
-                    let _ = run_workbench_request(bundle, start_tab, accent_id, c, a, is_demo, persist_pr_key)
+                if req is .RunInteractiveWorkbench { target_kind, target_label, pr_ref, parsed, color: c, cwd: w_cwd, .. } {
+                    let exit = run_interactive_workbench(target_kind, target_label, "", pr_ref, parsed, c, w_cwd, true)
+                    match exit {
+                        .Quit => return 0u8
+                        .BackToDashboard { accent_id } => {
+                            accent = accent_id
+                            let prev_mem = memory.clone()
+                            if prev_mem is .Some(m) {
+                                let next_m = m
+                                next_m.accent_id = accent.clone()
+                                memory = .Some(next_m)
+                            }
+                        }
+                        .Error(_) => ()
+                    }
                 }
             }
-            .OpenPr(pr_ref) => {
-                let req = dad.cli.dispatch_cli([pr_ref, "--accent", accent.clone()], cwd, true)
-                if req is .RunWorkbench { bundle, start_tab, accent_id, color: c, ascii: a, is_demo, persist_pr_key } {
-                    let _ = run_workbench_request(bundle, start_tab, accent_id, c, a, is_demo, persist_pr_key)
+            .OpenPr(pr_ref_str) => {
+                let req = dad.cli.dispatch_cli([pr_ref_str, "--accent", accent.clone()], cwd, true)
+                if req is .RunInteractiveWorkbench { target_kind, target_label, pr_ref, parsed, color: c, cwd: w_cwd, .. } {
+                    let exit = run_interactive_workbench(target_kind, target_label, sel_title, pr_ref, parsed, c, w_cwd, true)
+                    match exit {
+                        .Quit => return 0u8
+                        .BackToDashboard { accent_id } => {
+                            accent = accent_id
+                            let prev_mem = memory.clone()
+                            if prev_mem is .Some(m) {
+                                let next_m = m
+                                next_m.accent_id = accent.clone()
+                                memory = .Some(next_m)
+                            }
+                        }
+                        .Error(_) => ()
+                    }
                 }
             }
         }
@@ -141,7 +741,9 @@ pub fn main() -> u8 {
         std.os.ExitCleanup,
         terminal.HostSys,
         terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
         dad.proc.CurlHttpClient,
+        std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let args = std.os.args()
         let cwd = (try std.sys.cwd()).ok() ?? "."
@@ -155,8 +757,21 @@ pub fn main() -> u8 {
             .RunWorkbench { bundle, start_tab, accent_id, color, ascii, is_demo, persist_pr_key } => {
                 run_workbench_request(bundle, start_tab, accent_id, color, ascii, is_demo, persist_pr_key)
             }
-            .RunDashboard { sections, accent_id, color, ascii, cwd: dash_cwd } => {
-                run_dashboard_loop(sections, accent_id, color, ascii, dash_cwd)
+            .RunInteractiveWorkbench { target_kind, target_label, target_title, pr_ref, parsed, color, cwd: w_cwd } => {
+                let env_map = snapshot_env_map()
+                provide { std.sys.Env.Fixed(move env_map) } {
+                    match run_interactive_workbench(target_kind, target_label, target_title, pr_ref, parsed, color, w_cwd, false) {
+                        .Quit => 0u8
+                        .BackToDashboard { .. } => 0u8
+                        .Error(code) => code
+                    }
+                }
+            }
+            .RunDashboard { sections, accent_id, color, ascii, cwd: dash_cwd, repo_label, config_path, config_warning, backend_label } => {
+                let env_map = snapshot_env_map()
+                provide { std.sys.Env.Fixed(move env_map) } {
+                    run_dashboard_loop(sections, accent_id, color, ascii, dash_cwd, repo_label, config_path, config_warning, backend_label)
+                }
             }
         }
     }
