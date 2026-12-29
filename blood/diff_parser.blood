@@ -1,0 +1,573 @@
+namespace dad.diff
+
+@derive(Copy)
+priv struct LineSpan {
+    start: u64
+    end: u64
+}
+
+pub struct LinkedIssueRef {
+    pub owner: str
+    pub repo: str
+    pub number: u64
+}
+
+pub fn is_mnemonic_prefix(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || b == '1' || b == '2'
+}
+
+pub fn strip_outer_quotes(s: str) -> str {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return ""
+    }
+    let start: u64 = if b[0] == '"' { 1 } else { 0 }
+    let end: u64 = if b.len() > start && b[b.len() - 1] == '"' { b.len() - 1 } else { b.len() }
+    s[start..end].clone()
+}
+
+pub fn parse_git_diff_header_second_path(line: str) -> Option<str> from {} {
+    if !line.starts_with("diff --git ") {
+        return .None
+    }
+    let rest = line[11..]
+    let b: [u8] = rest
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == ' ' {
+            let p = i + 1
+            if p < b.len() && b[p] == '"' {
+                p += 1
+            }
+            if p + 2 < b.len() && is_mnemonic_prefix(b[p]) && b[p + 1] == '/' {
+                let path_start = p + 2
+                let path_end = b.len()
+                if path_end > path_start && b[path_end - 1] == '"' {
+                    path_end -= 1
+                }
+                if path_end > path_start {
+                    return .Some(rest[path_start..path_end].clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_diff_prefix(path: str) -> str {
+    let b: [u8] = path
+    let start: u64 = 0
+    if b.len() >= 2 && is_mnemonic_prefix(b[0]) && b[1] == '/' {
+        start = 2
+    }
+    while start < b.len() && b[start] == '/' {
+        start += 1
+    }
+    path[start..].clone()
+}
+
+priv fn extract_file_path(raw: str, lines: Vec<LineSpan>, start: u64, end: u64) -> str {
+    let i = start + 1
+    while i < end {
+        let s = lines[i]
+        let line = raw[s.start..s.end]
+        if line.starts_with("@@") {
+            break
+        }
+        if line.starts_with("+++ ") {
+            let candidate = strip_outer_quotes(line[4..].trim())
+            if candidate != "/dev/null" {
+                return strip_diff_prefix(candidate)
+            }
+        }
+        if line.starts_with("rename to ") {
+            return line[10..].trim()
+        }
+        i += 1
+    }
+    let j = start + 1
+    while j < end {
+        let s = lines[j]
+        let line = raw[s.start..s.end]
+        if line.starts_with("@@") {
+            break
+        }
+        if line.starts_with("--- ") {
+            let candidate = strip_outer_quotes(line[4..].trim())
+            if candidate != "/dev/null" {
+                return strip_diff_prefix(candidate)
+            }
+        }
+        j += 1
+    }
+    let header_span = lines[start]
+    let header = raw[header_span.start..header_span.end].clone()
+    if parse_git_diff_header_second_path(header) is .Some(p) {
+        return p.clone()
+    }
+    if header.starts_with("diff --git ") {
+        header[11..].trim()
+    } else {
+        header.trim()
+    }
+}
+
+@derive(Copy)
+priv struct ParsedHunkHeader {
+    old_start: u64
+    old_count: u64
+    new_start: u64
+    new_count: u64
+}
+
+priv fn read_uint(b: [u8], pos: u64) -> Option<(u64, u64)> {
+    if pos >= b.len() || !std.text.is_ascii_digit(b[pos]) {
+        return .None
+    }
+    let val: u64 = 0
+    let i = pos
+    while i < b.len() && std.text.is_ascii_digit(b[i]) {
+        val = val * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    .Some((val, i))
+}
+
+priv fn parse_hunk_header(line: str) -> Option<ParsedHunkHeader> {
+    if !line.starts_with("@@ -") {
+        return .None
+    }
+    let b: [u8] = line
+    let .Some((old_start, p1)) = read_uint(b, 4) else { return .None }
+    let old_count: u64 = 1
+    let p = p1
+    if p < b.len() && b[p] == ',' {
+        let .Some((oc, p2)) = read_uint(b, p + 1) else { return .None }
+        old_count = oc
+        p = p2
+    }
+    if p + 2 > b.len() || b[p] != ' ' || b[p + 1] != '+' {
+        return .None
+    }
+    let .Some((new_start, p3)) = read_uint(b, p + 2) else { return .None }
+    let new_count: u64 = 1
+    p = p3
+    if p < b.len() && b[p] == ',' {
+        let .Some((nc, p4)) = read_uint(b, p + 1) else { return .None }
+        new_count = nc
+        p = p4
+    }
+    if p + 3 > b.len() || b[p] != ' ' || b[p + 1] != '@' || b[p + 2] != '@' {
+        return .None
+    }
+    .Some(ParsedHunkHeader { old_start, old_count, new_start, new_count })
+}
+
+priv fn scan_line_spans(raw: str) -> Vec<LineSpan> {
+    let b: [u8] = raw
+    let spans: Vec<LineSpan> = Vec.with_capacity(b.len() / 32 + 16)
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\n' {
+            let end = if i > start && b[i - 1] == '\r' { i - 1 } else { i }
+            spans.push(LineSpan { start, end })
+            start = i + 1
+        }
+        i += 1
+    }
+    let end = if b.len() > start && b[b.len() - 1] == '\r' { b.len() - 1 } else { b.len() }
+    spans.push(LineSpan { start, end })
+    spans
+}
+
+priv fn parse_file_chunk(raw: str, lines: Vec<LineSpan>, start: u64, end: u64) -> dad.DiffFile {
+    let file = extract_file_path(raw, lines, start, end)
+    let is_new = false
+    let is_del = false
+    let hunks: Vec<dad.DiffHunk> = []
+
+    let i = start + 1
+    while i < end {
+        let s = lines[i]
+        let line = raw[s.start..s.end]
+        if line.starts_with("@@") {
+            break
+        }
+        if line.starts_with("new file mode") || line.starts_with("--- /dev/null") {
+            is_new = true
+        } else if line.starts_with("deleted file mode") || line.starts_with("+++ /dev/null") {
+            is_del = true
+        }
+        i += 1
+    }
+
+    while i < end {
+        let hs = lines[i]
+        let hline = raw[hs.start..hs.end]
+        if !hline.starts_with("@@") {
+            i += 1
+            continue
+        }
+        let .Some(parsed_hdr) = parse_hunk_header(hline) else {
+            i += 1
+            continue
+        }
+        let header = hline.clone()
+        let hunk_lines: Vec<dad.DiffLine> = []
+        let old_line = parsed_hdr.old_start
+        let new_line = parsed_hdr.new_start
+        i += 1
+
+        while i < end {
+            let bs = lines[i]
+            let body = raw[bs.start..bs.end]
+            if body.starts_with("@@") || body.starts_with("diff --git ") {
+                break
+            }
+            if body.starts_with("\\") {
+                i += 1
+                continue
+            }
+            if body.len() == 0 {
+                hunk_lines.push(dad.DiffLine {
+                    kind: "context"
+                    content: ""
+                    line_number: dad.DiffLineNumber { old: .Some(old_line), new: .Some(new_line) }
+                })
+                old_line += 1
+                new_line += 1
+            } else {
+                let prefix = body.byte(0)
+                if prefix == '+' {
+                    hunk_lines.push(dad.DiffLine {
+                        kind: "add"
+                        content: body[1..].clone()
+                        line_number: dad.DiffLineNumber { old: .None, new: .Some(new_line) }
+                    })
+                    new_line += 1
+                } else if prefix == '-' {
+                    hunk_lines.push(dad.DiffLine {
+                        kind: "remove"
+                        content: body[1..].clone()
+                        line_number: dad.DiffLineNumber { old: .Some(old_line), new: .None }
+                    })
+                    old_line += 1
+                } else if prefix == ' ' {
+                    hunk_lines.push(dad.DiffLine {
+                        kind: "context"
+                        content: body[1..].clone()
+                        line_number: dad.DiffLineNumber { old: .Some(old_line), new: .Some(new_line) }
+                    })
+                    old_line += 1
+                    new_line += 1
+                }
+            }
+            i += 1
+        }
+
+        let content_hash = dad.hash.hash_hunk_lines(hunk_lines)
+        hunks.push(dad.DiffHunk {
+            header
+            old_start: parsed_hdr.old_start
+            old_count: parsed_hdr.old_count
+            new_start: parsed_hdr.new_start
+            new_count: parsed_hdr.new_count
+            lines: hunk_lines
+            content_hash
+        })
+    }
+
+    dad.DiffFile {
+        file
+        is_new_file: if is_new { .Some(true) } else { .None }
+        is_deleted: if is_del { .Some(true) } else { .None }
+        hunks
+    }
+}
+
+pub fn parse_diff(raw: str) -> Vec<dad.DiffFile> {
+    if raw.trim().len() == 0 {
+        return []
+    }
+    let lines = scan_line_spans(raw)
+    let files: Vec<dad.DiffFile> = []
+    let chunk_start: Option<u64> = .None
+
+    for i in 0..lines.len() {
+        let s = lines[i]
+        let line = raw[s.start..s.end]
+        if line.starts_with("diff --git ") {
+            if chunk_start is .Some(cs) {
+                files.push(parse_file_chunk(raw, lines, cs, i))
+            }
+            chunk_start = .Some(i)
+        }
+    }
+    if chunk_start is .Some(cs) {
+        files.push(parse_file_chunk(raw, lines, cs, lines.len()))
+    }
+    files
+}
+
+priv fn find_hunk_containing_line(file: dad.DiffFile, line: u64, side: str) -> Option<u64> {
+    for hi in 0..file.hunks.len() {
+        let hunk = file.hunks[hi]
+        for dl in hunk.lines {
+            let target = if side == "LEFT" { dl.line_number.old } else { dl.line_number.new }
+            if target is .Some(ln) && ln == line {
+                return .Some(hi)
+            }
+        }
+    }
+    .None
+}
+
+pub fn is_line_in_diff(files: Vec<dad.DiffFile>, path: str, line: u64, side: str) -> bool {
+    let norm = dad.hash.normalize_path(path)
+    for f in files {
+        if dad.hash.normalize_path(f.file) == norm {
+            return find_hunk_containing_line(f, line, side).is_some()
+        }
+    }
+    false
+}
+
+pub fn validate_comment_range(
+    files: Vec<dad.DiffFile>,
+    path: str,
+    line: u64,
+    side: str,
+    start_line: Option<u64>,
+    start_side: Option<str>,
+) -> Option<str> {
+    let norm = dad.hash.normalize_path(path)
+    let target_idx: Option<u64> = .None
+    for i in 0..files.len() {
+        if dad.hash.normalize_path(files[i].file) == norm {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = target_idx else {
+        return .Some("Cannot post inline comment: file \"${norm}\" is not in the current PR diff.")
+    }
+    let file = files[idx]
+    let .Some(end_hunk) = find_hunk_containing_line(file, line, side) else {
+        return .Some("Cannot post inline comment: ${norm}:${line} (${side}) is not part of any diff hunk.")
+    }
+    if start_line is .Some(sl) && sl != line {
+        let eff_side = start_side ?? side.clone()
+        let .Some(start_hunk) = find_hunk_containing_line(file, sl, eff_side) else {
+            return .Some("Cannot post multi-line comment: start ${norm}:${sl} (${eff_side}) is not part of any diff hunk.")
+        }
+        if start_hunk != end_hunk {
+            return .Some("Cannot post multi-line comment: lines ${sl}-${line} in ${norm} must be within the same diff hunk.")
+        }
+    }
+    .None
+}
+
+priv fn strip_git_suffix(s: str) -> str {
+    let lower = std.text.ascii_lower_str(s)
+    if lower.ends_with(".git") {
+        s[..s.len() - 4].clone()
+    } else {
+        s.clone()
+    }
+}
+
+pub fn parse_github_remote_url(url: str) -> Option<dad.RepoSlug> {
+    let trimmed = url.trim()
+    let lower = std.text.ascii_lower_str(trimmed)
+    let tail_opt: Option<str> = if lower.starts_with("git@github.com:") {
+        .Some(trimmed[15..].clone())
+    } else if lower.starts_with("https://github.com/") {
+        .Some(trimmed[19..].clone())
+    } else if lower.starts_with("http://github.com/") {
+        .Some(trimmed[18..].clone())
+    } else if lower.starts_with("ssh://") {
+        if (try lower.find("github.com/")).ok() is .Some(idx) {
+            .Some(trimmed[idx + 11..].clone())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let .Some(mut_tail) = tail_opt else { return .None }
+    let clean = mut_tail
+    while clean.ends_with("/") {
+        clean = clean[..clean.len() - 1].clone()
+    }
+    let parts = clean.split("/")
+    if parts.len() != 2 {
+        return .None
+    }
+    let owner = parts[0].trim()
+    let repo = strip_git_suffix(parts[1].trim())
+    if owner.len() == 0 || repo.len() == 0 || owner.contains(" ") || repo.contains(" ") {
+        return .None
+    }
+    .Some(dad.RepoSlug { owner, repo })
+}
+
+priv fn parse_positive_digits(s: str) -> Option<u64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if !std.text.is_ascii_digit(b[i]) {
+            return .None
+        }
+    }
+    let n = (try std.num.parse_u64(s)).ok()
+    if n is .Some(v) && v > 0 { .Some(v) } else { .None }
+}
+
+pub fn parse_pr_ref(input: str, default_repo: Option<dad.RepoSlug>) -> Option<dad.ParsedPrRef> {
+    let trimmed = input.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("https://github.com/") || lower.starts_with("http://github.com/") {
+        let prefix_len: u64 = if lower.starts_with("https://") { 19 } else { 18 }
+        let rest = trimmed[prefix_len..].clone()
+        let parts = rest.split("/")
+        if parts.len() >= 4 && std.text.ascii_lower_str(parts[2]) == "pull" {
+            let num_part = parts[3]
+            let cut = num_part.len()
+            let nb: [u8] = num_part
+            for i in 0..nb.len() {
+                if !std.text.is_ascii_digit(nb[i]) {
+                    cut = i
+                    break
+                }
+            }
+            if parse_positive_digits(num_part[..cut].clone()) is .Some(number) {
+                let owner = parts[0].clone()
+                let repo = parts[1].clone()
+                if owner.len() > 0 && repo.len() > 0 {
+                    return .Some(dad.ParsedPrRef { owner, repo, number })
+                }
+            }
+        }
+        return .None
+    }
+
+    if (try trimmed.find("#")).ok() is .Some(hash_idx) {
+        if hash_idx > 0 {
+            let left = trimmed[..hash_idx].clone()
+            let right = trimmed[hash_idx + 1..].clone()
+            let slash_parts = left.split("/")
+            if slash_parts.len() == 2 && !left.contains(" ") {
+                if parse_positive_digits(right) is .Some(number) {
+                    let owner = slash_parts[0].clone()
+                    let repo = slash_parts[1].clone()
+                    if owner.len() > 0 && repo.len() > 0 {
+                        return .Some(dad.ParsedPrRef { owner, repo, number })
+                    }
+                }
+            }
+            return .None
+        }
+    }
+
+    let bare = if trimmed.starts_with("#") { trimmed[1..].clone() } else { trimmed.clone() }
+    if parse_positive_digits(bare) is .Some(number) {
+        if default_repo is .Some(slug) {
+            return .Some(dad.ParsedPrRef { owner: slug.owner.clone(), repo: slug.repo.clone(), number })
+        }
+    }
+    .None
+}
+
+pub fn synthesize_unified_diff(files: Vec<dad.DiffFile>) -> str {
+    if files.len() == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for f in files {
+        let p = dad.hash.normalize_path(f.file)
+        out.push_str("diff --git a/${p} b/${p}\n")
+        if f.is_new_file == .Some(true) {
+            out.push_str("new file mode 100644\n--- /dev/null\n+++ b/${p}\n")
+        } else if f.is_deleted == .Some(true) {
+            out.push_str("deleted file mode 100644\n--- a/${p}\n+++ /dev/null\n")
+        } else {
+            out.push_str("--- a/${p}\n+++ b/${p}\n")
+        }
+        for h in f.hunks {
+            out.push_str(h.header)
+            out.push_str("\n")
+            for l in h.lines {
+                if l.kind == "add" {
+                    out.push_str("+")
+                } else if l.kind == "remove" {
+                    out.push_str("-")
+                } else {
+                    out.push_str(" ")
+                }
+                out.push_str(l.content)
+                out.push_str("\n")
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_issue_keyword(word: str) -> bool {
+    let w = std.text.ascii_lower_str(word)
+    w == "fix" || w == "fixes" || w == "fixed" || w == "close" || w == "closes" || w == "closed" || w == "resolve" || w == "resolves" || w == "resolved"
+}
+
+pub fn parse_linked_issues(body: str, default_owner: str, default_repo: str) -> Vec<LinkedIssueRef> {
+    let out: Vec<LinkedIssueRef> = []
+    let seen: Set<str> = Set.new()
+    let clean = body.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    let raw_words = clean.split(" ")
+    let words: Vec<str> = []
+    for w in raw_words {
+        let t = w.trim()
+        if t.len() > 0 {
+            words.push(t)
+        }
+    }
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        let kw = words[i].replace("(", "").replace("[", "").replace(":", "")
+        if is_issue_keyword(kw) {
+            let tok = words[i + 1].replace(")", "").replace("]", "").replace(",", "").replace(".", "").replace(";", "")
+            if (try tok.find("#")).ok() is .Some(hidx) {
+                let left = tok[..hidx].clone()
+                let right = tok[hidx + 1..].clone()
+                if parse_positive_digits(right) is .Some(number) {
+                    let owner = default_owner.clone()
+                    let repo = default_repo.clone()
+                    let valid = true
+                    if left.len() > 0 {
+                        let sp = left.split("/")
+                        if sp.len() == 2 && sp[0].len() > 0 && sp[1].len() > 0 {
+                            owner = sp[0].clone()
+                            repo = sp[1].clone()
+                        } else {
+                            valid = false
+                        }
+                    }
+                    if valid {
+                        let key = "${std.text.ascii_lower_str(owner)}/${std.text.ascii_lower_str(repo)}#${number}"
+                        if !seen.contains(key) {
+                            seen.insert(key)
+                            out.push(LinkedIssueRef { owner, repo, number })
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
