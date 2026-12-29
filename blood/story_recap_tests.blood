@@ -1,0 +1,596 @@
+namespace dad.story
+
+// Unit tests for the story engine (dad.story) and the recap engine (dad.recap), porting the
+// deterministic expectations of packages/tui/src/engines.ts.
+
+// --- Fixtures ---
+
+priv fn mk_line(kind: str, content: str, new_line: u64) -> dad.DiffLine {
+    dad.DiffLine {
+        kind: kind.clone()
+        content: content.clone()
+        line_number: dad.DiffLineNumber { old: .Some(new_line), new: .Some(new_line) }
+    }
+}
+
+priv fn mk_hunk(new_start: u64, lines: Vec<dad.DiffLine>) -> dad.DiffHunk {
+    let content_hash = dad.hash.hash_hunk_lines(lines)
+    dad.DiffHunk {
+        header: "@@ -${new_start},${lines.len()} +${new_start},${lines.len()} @@"
+        old_start: new_start
+        old_count: lines.len()
+        new_start: new_start
+        new_count: lines.len()
+        lines: lines.clone()
+        content_hash: content_hash
+    }
+}
+
+priv fn mk_file(name: str, hunks: Vec<dad.DiffHunk>) -> dad.DiffFile {
+    dad.DiffFile { file: name.clone(), is_new_file: .None, is_deleted: .None, hunks: hunks.clone() }
+}
+
+priv fn mk_pr(title: str, body: str) -> dad.PrMetadata {
+    dad.PrMetadata {
+        owner: "acme"
+        repo: "widgets"
+        number: 42
+        title: title.clone()
+        body: body.clone()
+        state: "open"
+        draft: false
+        author: "author"
+        branch: "feat/session"
+        base: "main"
+        head_sha: "sha-head"
+        additions: 5
+        deletions: 2
+        changed_files: 2
+        url: "https://github.com/acme/widgets/pull/42"
+        updated_at: "2025-01-01T00:00:00Z"
+    }
+}
+
+priv fn mk_impact(level: u64, band: str) -> dad.ImpactSummary {
+    dad.ImpactSummary {
+        level: level
+        band: band.clone()
+        by: "signals"
+        reasons: [
+            dad.ImpactSignal { signal: "scoped-change", detail: "small", from: "signals" },
+        ]
+    }
+}
+
+priv fn mk_review(score: u64, band: str, findings: Vec<dad.VerifiedFinding>) -> dad.ReviewResult {
+    dad.ReviewResult {
+        head: "sha-head"
+        score: score
+        impact: mk_impact(2, band)
+        effort: .None
+        findings: findings.clone()
+        sources: ["signals"]
+    }
+}
+
+priv fn mk_finding(path: str, priority: str) -> dad.VerifiedFinding {
+    dad.VerifiedFinding {
+        priority: priority.clone()
+        finding_type: "logic"
+        path: path.clone()
+        line: .Some(10)
+        title: "Finding in ${path}"
+        why: "why"
+        fix: .None
+        lens: "logic"
+        check: .None
+        was: .None
+        fingerprint: dad.hash.finding_fingerprint(path, "logic", "logic", "Finding in ${path}")
+    }
+}
+
+priv fn mk_snapshot(files: Vec<dad.DiffFile>) -> dad.PrSnapshot {
+    dad.PrSnapshot {
+        pr: mk_pr("Test PR", "Body")
+        files: files.clone()
+        raw_diff: ""
+        comments: []
+        reviews: []
+        commits: []
+        checks: []
+        linked_issues: []
+        force_pushes: []
+        resolution_by_comment_id: Map.new()
+        viewer_login: .None
+        base_ref: .None
+        source: "github"
+    }
+}
+
+priv fn mk_code_file(name: str) -> dad.DiffFile {
+    mk_file(name.clone(), [
+        mk_hunk(1, [
+            mk_line("context", "fn main() {", 1),
+            mk_line("remove", "    old();", 2),
+            mk_line("add", "    new();", 2),
+        ]),
+    ])
+}
+
+priv fn nth_chapter(doc: dad.StoryDocument, i: u64) -> dad.StoryChapter {
+    match doc.chapters.get_cloned(i) {
+        .Some(c) => c
+        .None => dad.StoryChapter {
+            id: ""
+            key: ""
+            title: ""
+            brief: ""
+            risk: ""
+            suppress: .None
+            hunks: []
+        }
+    }
+}
+
+priv fn nth_ref(chapter: dad.StoryChapter, i: u64) -> dad.ChapterHunkRef {
+    match chapter.hunks.get_cloned(i) {
+        .Some(r) => r
+        .None => dad.ChapterHunkRef {
+            file: ""
+            hunk_index: 0
+            note: .None
+            anchor: dad.HunkAnchor { file: "", new_start: 0, new_lines: 0, content_hash: "" }
+        }
+    }
+}
+
+// --- Injected model stand-ins (function items, no captures) ---
+
+priv fn model_story_ok(system: str, prompt: str) -> str {
+    let _ = system
+    let _ = prompt
+    "{\"tldr\":\"Adds a thing.\",\"verdict\":\"caution\",\"chapters\":[{\"id\":\"ch-a\",\"title\":\"Core\",\"brief\":\"Core change.\",\"risk\":\"high\",\"suppress\":false,\"hunks\":[{\"file\":\"src/app/a.ts\",\"hunkIndex\":0,\"note\":\" watch add() \"},{\"file\":\"src/app/missing.ts\",\"hunkIndex\":0},{\"file\":\"src/app/a.ts\",\"hunkIndex\":9}]},{\"title\":\"Mechanical\",\"suppress\":true,\"hunks\":[{\"file\":\"package-lock.json\",\"hunkIndex\":0}]},{\"title\":\"Empty\",\"hunks\":[{\"file\":\"nope.ts\",\"hunkIndex\":0}]}]}"
+}
+
+priv fn model_fenced_story(system: str, prompt: str) -> str {
+    let _ = system
+    let _ = prompt
+    "Here you go:\n```json\n{\"tldr\":\"Fenced.\",\"verdict\":\"risky\",\"chapters\":[{\"title\":\"One\",\"risk\":\"low\",\"hunks\":[{\"file\":\"src/app/a.ts\",\"hunkIndex\":0}]}]}\n```\nDone."
+}
+
+priv fn model_garbage(system: str, prompt: str) -> str {
+    let _ = system
+    let _ = prompt
+    "I could not do that."
+}
+
+/// A backend that swallowed its own `dad.DadError` and had nothing to say.
+priv fn model_silent(system: str, prompt: str) -> str {
+    let _ = system
+    let _ = prompt
+    ""
+}
+
+/// A backend that surfaces its failure to the engine.
+priv fn model_fails(system: str, prompt: str) -> str fails { dad.DadError } {
+    let _ = system
+    let _ = prompt
+    fail dad.dad_err("backend unavailable")
+}
+
+priv fn model_recap_ok(system: str, prompt: str) -> str {
+    let _ = system
+    let _ = prompt
+    "{\"goal\":\"Ship the new session store.\",\"stateOfPlay\":{\"done\":[\"Store added\"],\"wip\":[\"Wire the TTL\"],\"notStarted\":[\"Docs\"]},\"decisions\":[{\"decision\":\"Keep it in memory\",\"reason\":\"Latency\",\"source\":{\"type\":\"commit\",\"ref\":\"abc1234\"},\"alternativesRuledOut\":[\"Redis\"]}],\"blockers\":[{\"issue\":\"build fails\",\"evidence\":\"tsc error\",\"type\":\"ci\"}],\"mentalModel\":{\"coreFiles\":[\"src/session/store.ts\"],\"touchpoints\":[\"src/session/store.ts\"],\"sketch\":\"one small file\"},\"howToHelp\":[{\"suggestion\":\"Review the TTL path\",\"why\":\"Subtle expiry math.\"}]}"
+}
+
+priv fn model_recap_no_goal(system: str, prompt: str) -> str {
+    let _ = system
+    let _ = prompt
+    "{\"stateOfPlay\":{\"done\":[\"ignored\"]}}"
+}
+
+// --- is_mechanical_file ---
+
+test "is_mechanical_file flags lockfiles, build output, and snapshots" {
+    assert is_mechanical_file("package-lock.json")
+    assert is_mechanical_file("b/package-lock.json")
+    assert is_mechanical_file("pnpm-lock.yaml")
+    assert is_mechanical_file("apps/web/yarn.lock")
+    assert is_mechanical_file("bun.lockb")
+    assert is_mechanical_file("Cargo.lock")
+    assert is_mechanical_file("go.sum")
+    assert is_mechanical_file("src/__snapshots__/view.snap")
+    assert is_mechanical_file("dist/bundle.js")
+    assert is_mechanical_file("packages/tui/build/out.js")
+    assert is_mechanical_file("vendor/lib/thing.go")
+    assert is_mechanical_file("src/generated/api.ts")
+    assert is_mechanical_file("static/app.min.js")
+    assert is_mechanical_file("static/app.min.css")
+}
+
+test "is_mechanical_file keeps real source, tests, and docs" {
+    assert is_mechanical_file("src/app/main.ts") == false
+    assert is_mechanical_file("src/district/main.ts") == false
+    assert is_mechanical_file("README.md") == false
+    assert is_mechanical_file("packages/tui/src/engines.ts") == false
+    assert is_mechanical_file("src/build_info.rs") == false
+    assert is_mechanical_file("docs/package-lock-guide.md") == false
+}
+
+// --- verdict_from_review ---
+
+test "verdict_from_review ranks findings and impact" {
+    assert verdict_from_review(mk_review(5, "low", [])) == "safe"
+    assert verdict_from_review(mk_review(4, "low", [])) == "safe"
+    assert verdict_from_review(mk_review(3, "high", [])) == "caution"
+    assert verdict_from_review(mk_review(5, "medium", [mk_finding("src/app/a.ts", "P1")])) == "caution"
+    assert verdict_from_review(mk_review(5, "low", [mk_finding("src/app/a.ts", "P0")])) == "risky"
+    assert verdict_from_review(mk_review(2, "low", [])) == "risky"
+    assert verdict_from_review(mk_review(1, "high", [])) == "risky"
+    // A P0 outranks a high impact band.
+    assert verdict_from_review(mk_review(4, "high", [mk_finding("a.ts", "P0")])) == "risky"
+}
+
+// --- build_heuristic_story ---
+
+test "build_heuristic_story groups by area and sorts mechanical last" {
+    let snapshot = mk_snapshot([
+        mk_code_file("src/app/a.ts"),
+        mk_code_file("src/app/b.ts"),
+        mk_code_file("README.md"),
+        mk_file("package-lock.json", [
+            mk_hunk(1, [mk_line("add", "  \"lock\": 1", 1)]),
+        ]),
+    ])
+    let review = mk_review(4, "low", [mk_finding("src/app/a.ts", "P1")])
+    let doc = build_heuristic_story(snapshot, review)
+
+    assert doc.pr_title == "Test PR"
+    assert doc.narrated_sha == "sha-head"
+    assert doc.dropped_refs.len() == 0
+    assert doc.verdict == "caution"
+    assert doc.tldr == "Test PR (+5/-2 across 4 files, score 4/5)."
+    assert doc.chapters.len() == 3
+
+    // src/app carries a P1 finding -> high risk, first.
+    let first = nth_chapter(doc, 0)
+    assert first.id == "ch-1"
+    assert first.title == "Changes in src/app"
+    assert first.risk == "high"
+    assert first.suppress == .None
+    assert first.brief == "Updates src/app/a.ts, src/app/b.ts (2 hunks)."
+    assert first.hunks.len() == 2
+    assert nth_ref(first, 0).file == "src/app/a.ts"
+    assert nth_ref(first, 0).hunk_index == 0
+    assert nth_ref(first, 0).note == .None
+    assert nth_ref(first, 0).anchor.file == "src/app/a.ts"
+    assert nth_ref(first, 1).file == "src/app/b.ts"
+
+    // Top-level files land in the `root` group.
+    let second = nth_chapter(doc, 1)
+    assert second.id == "ch-2"
+    assert second.title == "Changes in root"
+    assert second.risk == "low"
+    assert second.brief == "Updates README.md (1 hunk)."
+
+    // Mechanical churn is suppressed and sorted last.
+    let third = nth_chapter(doc, 2)
+    assert third.id == "ch-3"
+    assert third.title == "Mechanical & generated updates"
+    assert third.risk == "low"
+    assert third.suppress == .Some(true)
+    assert third.brief == "Lockfile, snapshot, or generated changes across 1 file(s)."
+
+    // Chapter keys are the stable hash of the member hunks.
+    assert first.key == dad.hash.compute_chapter_key(first.hunks)
+    assert second.key.len() == 12
+    assert third.key.len() == 12
+    assert first.key != second.key
+}
+
+test "build_heuristic_story risk rises with breadth and skips empty files" {
+    let empty = mk_file("src/empty/none.ts", [])
+    let snapshot = mk_snapshot([
+        empty,
+        mk_code_file("src/wide/a.ts"),
+        mk_code_file("src/wide/b.ts"),
+        mk_code_file("src/wide/c.ts"),
+    ])
+    let doc = build_heuristic_story(snapshot, mk_review(5, "low", []))
+    assert doc.chapters.len() == 1
+    let only = nth_chapter(doc, 0)
+    assert only.title == "Changes in src/wide"
+    assert only.risk == "medium"
+    assert only.brief == "Updates src/wide/a.ts, src/wide/b.ts, src/wide/c.ts (3 hunks)."
+    assert doc.tldr == "Test PR (+5/-2 across 4 files, score 5/5)."
+}
+
+test "build_heuristic_story truncates long file previews" {
+    let snapshot = mk_snapshot([
+        mk_code_file("src/many/a.ts"),
+        mk_code_file("src/many/b.ts"),
+        mk_code_file("src/many/c.ts"),
+        mk_code_file("src/many/d.ts"),
+    ])
+    let doc = build_heuristic_story(snapshot, mk_review(5, "low", []))
+    let only = nth_chapter(doc, 0)
+    assert only.brief == "Updates src/many/a.ts, src/many/b.ts, src/many/c.ts (+1 more) (4 hunks)."
+    assert only.risk == "medium"
+}
+
+test "build_heuristic_story collapses repeated mechanical areas" {
+    let snapshot = mk_snapshot([
+        mk_file("dist/a.js", [mk_hunk(1, [mk_line("add", "a", 1)])]),
+        mk_file("vendor/b.go", [mk_hunk(1, [mk_line("add", "b", 1)])]),
+    ])
+    let doc = build_heuristic_story(snapshot, mk_review(5, "low", []))
+    assert doc.chapters.len() == 1
+    let only = nth_chapter(doc, 0)
+    assert only.title == "Mechanical & generated updates"
+    assert only.brief == "Lockfile, snapshot, or generated changes across 2 file(s)."
+    assert only.hunks.len() == 2
+    assert only.key == dad.hash.compute_chapter_key(only.hunks)
+}
+
+test "build_heuristic_story on an empty diff still yields a document" {
+    let doc = build_heuristic_story(mk_snapshot([]), mk_review(5, "low", []))
+    assert doc.chapters.len() == 0
+    assert doc.verdict == "safe"
+    assert doc.tldr == "Test PR (+5/-2 across 0 files, score 5/5)."
+}
+
+// --- generate_live_story ---
+
+test "generate_live_story maps model chapters onto real hunks" {
+    let snapshot = mk_snapshot([
+        mk_code_file("src/app/a.ts"),
+        mk_file("package-lock.json", [mk_hunk(1, [mk_line("add", "lock", 1)])]),
+    ])
+    let doc = generate_live_story(snapshot, mk_review(4, "low", []), model_story_ok)
+
+    assert doc.tldr == "Adds a thing."
+    assert doc.verdict == "caution"
+    assert doc.narrated_sha == "sha-head"
+    assert doc.dropped_refs.len() == 0
+    assert doc.chapters.len() == 2
+
+    let first = nth_chapter(doc, 0)
+    assert first.id == "ch-a"
+    assert first.title == "Core"
+    assert first.brief == "Core change."
+    assert first.risk == "high"
+    assert first.suppress == .None
+    // Unknown file and out-of-range hunk indices are dropped.
+    assert first.hunks.len() == 1
+    assert nth_ref(first, 0).file == "src/app/a.ts"
+    assert nth_ref(first, 0).note == .Some("watch add()")
+    assert nth_ref(first, 0).anchor.new_lines == 3
+    assert nth_ref(first, 0).anchor.content_hash.len() == 12
+
+    // Missing id/risk fall back to the raw response index and "medium".
+    let second = nth_chapter(doc, 1)
+    assert second.id == "ch-2"
+    assert second.title == "Mechanical"
+    assert second.brief == "Review the hunks in this chapter."
+    assert second.risk == "medium"
+    assert second.suppress == .Some(true)
+    assert second.hunks.len() == 1
+}
+
+test "generate_live_story accepts a fenced reply" {
+    let snapshot = mk_snapshot([mk_code_file("src/app/a.ts")])
+    let doc = generate_live_story(snapshot, mk_review(3, "low", []), model_fenced_story)
+    assert doc.tldr == "Fenced."
+    assert doc.verdict == "risky"
+    assert doc.chapters.len() == 1
+    let only = nth_chapter(doc, 0)
+    assert only.id == "ch-1"
+    assert only.title == "One"
+    assert only.risk == "low"
+}
+
+test "generate_live_story falls back to deterministic chapters" {
+    let snapshot = mk_snapshot([mk_code_file("src/app/a.ts"), mk_code_file("README.md")])
+    let review = mk_review(4, "low", [])
+
+    let from_garbage = generate_live_story(snapshot, review, model_garbage)
+    assert from_garbage.tldr == "Test PR (+5/-2 across 2 files, score 4/5)."
+    assert from_garbage.chapters.len() == 2
+
+    let from_silence = generate_live_story(snapshot, review, model_silent)
+    assert from_silence.chapters.len() == 2
+    assert from_silence.verdict == "safe"
+    assert nth_chapter(from_silence, 0).id == "ch-1"
+}
+
+test "generate_live_story without diff content uses the heuristic story" {
+    let doc = generate_live_story(mk_snapshot([]), mk_review(5, "low", []), model_silent)
+    assert doc.chapters.len() == 0
+    assert doc.tldr == "Test PR (+5/-2 across 0 files, score 5/5)."
+}
+
+// --- build_heuristic_recap ---
+
+priv fn recap_snapshot() -> dad.PrSnapshot {
+    let mut_snapshot = mk_snapshot([
+        mk_code_file("src/session/store.ts"),
+        mk_file("package-lock.json", [mk_hunk(1, [mk_line("add", "lock", 1)])]),
+    ])
+    mut_snapshot.pr = mk_pr("New session store", "# Goal\n\nRework the session store.\nSecond line.")
+    mut_snapshot.commits = [
+        dad.PrCommit { sha: "abcdef1234567", message: "feat: add store", author: "author", date: "2025-01-01T00:00:00Z" },
+        dad.PrCommit { sha: "1234567890abc", message: "fix: typo", author: "author", date: "2025-01-02T00:00:00Z" },
+    ]
+    mut_snapshot.checks = [
+        dad.CheckRun { name: "build", status: "completed", conclusion: .Some("failure") },
+        dad.CheckRun { name: "lint", status: "completed", conclusion: .Some("success") },
+        dad.CheckRun { name: "e2e", status: "completed", conclusion: .Some("timed_out") },
+    ]
+    mut_snapshot
+}
+
+test "build_heuristic_recap summarizes goal, state of play, and CI blockers" {
+    let recap = dad.recap.build_heuristic_recap(recap_snapshot(), [])
+    assert recap.goal == "# Goal"
+    assert recap.state_of_play.done == ["feat: add store", "fix: typo"]
+    assert recap.state_of_play.wip == ["Failing check: build", "Failing check: e2e"]
+    assert recap.state_of_play.not_started.len() == 0
+    assert recap.decisions.len() == 0
+    assert recap.blockers.len() == 2
+    assert recap.blockers[0].issue == "CI check \"build\" failed"
+    assert recap.blockers[0].evidence == "conclusion: failure"
+    assert recap.blockers[0].blocker_type == "ci"
+    assert recap.blockers[1].issue == "CI check \"e2e\" failed"
+    assert recap.blockers[1].evidence == "conclusion: timed_out"
+    assert recap.mental_model.core_files == ["src/session/store.ts"]
+    assert recap.mental_model.touchpoints == ["src/session/store.ts", "package-lock.json"]
+    assert recap.mental_model.sketch == "feat/session -> main (2 files, 2 commits)"
+    assert recap.how_to_help.len() == 1
+    assert recap.how_to_help[0].suggestion == "Walk through the high-risk chapters in Overview and resolve open findings."
+    assert recap.how_to_help[0].why == "Focuses review time on the highest-impact hunks first."
+}
+
+test "build_heuristic_recap falls back to the title without a body" {
+    let snapshot = mk_snapshot([mk_code_file("a.ts")])
+    snapshot.pr.body = ""
+    let recap = dad.recap.build_heuristic_recap(snapshot, [])
+    assert recap.goal == "Test PR"
+    assert recap.state_of_play.done.len() == 0
+    assert recap.blockers.len() == 0
+}
+
+test "build_heuristic_recap caps done commits and core files" {
+    let snapshot = mk_snapshot([
+        mk_code_file("a/1.ts"),
+        mk_code_file("a/2.ts"),
+        mk_code_file("a/3.ts"),
+        mk_code_file("a/4.ts"),
+        mk_code_file("a/5.ts"),
+        mk_code_file("a/6.ts"),
+    ])
+    let commits: Vec<dad.PrCommit> = []
+    for i in 0..9 {
+        commits.push(dad.PrCommit {
+            sha: "sha${i}"
+            message: "commit ${i}"
+            author: "author"
+            date: "2025-01-01T00:00:00Z"
+        })
+    }
+    let with_commits = snapshot
+    with_commits.commits = commits
+    let recap = dad.recap.build_heuristic_recap(with_commits, [])
+    assert recap.state_of_play.done.len() == 6
+    assert recap.mental_model.core_files.len() == 5
+    assert recap.mental_model.core_files[4] == "a/5.ts"
+    assert recap.mental_model.touchpoints.len() == 6
+}
+
+// --- generate_live_recap ---
+
+test "generate_live_recap merges model output over the fallback" {
+    let recap = dad.recap.generate_live_recap(recap_snapshot(), [], model_recap_ok)
+    assert recap.goal == "Ship the new session store."
+    assert recap.state_of_play.done == ["Store added"]
+    assert recap.state_of_play.wip == ["Wire the TTL"]
+    assert recap.state_of_play.not_started == ["Docs"]
+    assert recap.decisions.len() == 1
+    assert recap.decisions[0].decision == "Keep it in memory"
+    assert recap.decisions[0].reason == "Latency"
+    assert recap.decisions[0].source.source_type == "commit"
+    assert recap.decisions[0].source.ref_str == "abc1234"
+    match recap.decisions[0].alternatives_ruled_out {
+        .Some(alts) => assert alts == ["Redis"]
+        .None => assert false
+    }
+    assert recap.blockers.len() == 1
+    assert recap.blockers[0].issue == "build fails"
+    assert recap.blockers[0].evidence == "tsc error"
+    assert recap.mental_model.core_files == ["src/session/store.ts"]
+    assert recap.mental_model.sketch == "one small file"
+    assert recap.how_to_help.len() == 1
+    assert recap.how_to_help[0].suggestion == "Review the TTL path"
+}
+
+test "generate_live_recap needs a goal and otherwise falls back" {
+    let from_no_goal = dad.recap.generate_live_recap(recap_snapshot(), [], model_recap_no_goal)
+    assert from_no_goal.goal == "# Goal"
+    assert from_no_goal.blockers.len() == 2
+
+    let from_silence = dad.recap.generate_live_recap(recap_snapshot(), [], model_silent)
+    assert from_silence.goal == "# Goal"
+    assert from_silence.state_of_play.wip.len() == 2
+
+    let from_garbage = dad.recap.generate_live_recap(recap_snapshot(), [], model_garbage)
+    assert from_garbage.goal == "# Goal"
+    assert from_garbage.mental_model.sketch == "feat/session -> main (2 files, 2 commits)"
+}
+
+// --- failing callbacks ---
+
+test "generate_live_story_try forwards model failures" {
+    let snapshot = mk_snapshot([mk_code_file("src/app/a.ts")])
+    let review = mk_review(4, "low", [])
+    let ok = generate_live_story_try<dad.DadError>(snapshot, review, model_story_ok)
+    assert ok.chapters.len() == 1
+    assert ok.tldr == "Adds a thing."
+    let outcome: Result<dad.StoryDocument, dad.DadError> = try generate_live_story_try<dad.DadError>(snapshot, review, model_fails)
+    assert outcome.is_err()
+    // An empty diff never reaches the model.
+    let empty: Result<dad.StoryDocument, dad.DadError> = try generate_live_story_try<dad.DadError>(mk_snapshot([]), review, model_fails)
+    assert empty.is_ok()
+}
+
+test "generate_live_recap_try forwards model failures" {
+    let recap = dad.recap.generate_live_recap_try<dad.DadError>(recap_snapshot(), [], model_recap_ok)
+    assert recap.goal == "Ship the new session store."
+    let outcome: Result<dad.RecapDocument, dad.DadError> = try dad.recap.generate_live_recap_try<dad.DadError>(recap_snapshot(), [], model_fails)
+    assert outcome.is_err()
+}
+
+// --- prompt assembly ---
+
+test "build_story_prompt escapes untrusted PR text and lists hunks" {
+    let snapshot = mk_snapshot([mk_code_file("src/app/a.ts")])
+    let prompt = build_story_prompt(snapshot, mk_review(4, "low", []))
+    assert prompt.contains("PR: Test PR")
+    assert prompt.contains("<hunk-catalog>")
+    assert prompt.contains("src/app/a.ts")
+    assert prompt.contains("hunkIndex")
+    assert prompt.contains("Verified review score: 4/5 (0 finding(s))")
+    assert prompt.contains("Respond ONLY with JSON:")
+}
+
+test "build_story_prompt reports the pending impact signal" {
+    let snapshot = mk_snapshot([mk_code_file("src/app/a.ts")])
+    let pending = dad.ReviewResult {
+        head: "sha-head"
+        score: 5
+        impact: mk_impact(4, "high")
+        effort: .None
+        findings: []
+        sources: ["signals", "pending"]
+    }
+    let prompt = build_story_prompt(snapshot, pending)
+    assert prompt.contains("Diff impact signal: high (4/5)")
+}
+
+test "build_recap_prompt includes commits, files, and failing checks" {
+    let prompt = dad.recap.build_recap_prompt(recap_snapshot())
+    assert prompt.contains("PR: acme/widgets#42 - New session store")
+    assert prompt.contains("Branch: feat/session -> main")
+    assert prompt.contains("Commits (2):")
+    assert prompt.contains("- abcdef1 feat: add store")
+    assert prompt.contains("Failing checks: build")
+    assert prompt.contains("Files (2): src/session/store.ts, package-lock.json")
+    assert prompt.contains("Respond ONLY with JSON:")
+}
+
+test "extract_json_object finds fenced and embedded objects" {
+    assert extract_json_object("```json\n{\"a\":1}\n```") == .Some("{\"a\":1}")
+    assert extract_json_object("prefix {\"a\":{\"b\":2}} suffix") == .Some("{\"a\":{\"b\":2}}")
+    assert extract_json_object("no json at all") == .None
+    assert extract_json_object("") == .None
+    assert dad.recap.extract_json_object("{\"goal\":\"x\"}") == .Some("{\"goal\":\"x\"}")
+}

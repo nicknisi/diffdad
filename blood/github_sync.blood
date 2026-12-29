@@ -1,0 +1,1370 @@
+namespace dad.github
+
+// GitHub REST + GraphQL sync plus local-git snapshotting.
+// Mirrors packages/tui/src/github-sync.ts without any Node dependency.
+
+priv const JSON_ACCEPT: str = "application/vnd.github+json"
+priv const DIFF_ACCEPT: str = "application/vnd.github.v3.diff"
+priv const RAW_ACCEPT: str = "application/vnd.github.raw+json"
+priv const HEX_UPPER: [u8; 16] = b"0123456789ABCDEF"
+priv const MAX_ERROR_SNIPPET: u64 = 240
+priv const FIELD_SEP: str = "\u{1f}"
+
+// --- Request / response inputs ---
+
+pub struct PostCommentInput {
+    pub body: str
+    pub path: Option<str> = .None
+    pub line: Option<u64> = .None
+    pub side: Option<str> = .None
+    pub start_line: Option<u64> = .None
+    pub start_side: Option<str> = .None
+    pub in_reply_to_id: Option<i64> = .None
+}
+
+pub struct BatchedReviewComment {
+    pub path: str
+    pub line: u64
+    pub side: str
+    pub start_line: Option<u64> = .None
+    pub start_side: Option<str> = .None
+    pub body: str
+}
+
+pub struct SubmitReviewInput {
+    pub event: str
+    pub body: str
+    pub comments: Vec<BatchedReviewComment>
+}
+
+pub struct SearchSectionResult {
+    pub section: dad.DashboardSection
+    pub prs: Vec<dad.OpenPrSummary>
+    pub error: Option<str> = .None
+}
+
+// --- Wire payloads (encoded with std.Json) ---
+
+@derive(std.Json)
+priv struct ReplyPayload {
+    priv body: str
+    priv in_reply_to: i64
+}
+
+@derive(std.Json)
+priv struct CommentPayload {
+    priv body: str
+    priv commit_id: str
+    priv path: str
+    priv line: u64
+    priv side: str
+    @std.Json(omit_empty: true)
+    priv start_line: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    priv start_side: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ReviewCommentPayload {
+    priv body: str
+    priv path: str
+    priv line: u64
+    priv side: str
+    @std.Json(omit_empty: true)
+    priv start_line: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    priv start_side: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ReviewPayload {
+    priv commit_id: str
+    priv event: str
+    @std.Json(omit_empty: true)
+    priv body: Option<str> = .None
+    @std.Json(omit_empty: true)
+    priv comments: Option<Vec<ReviewCommentPayload>> = .None
+}
+
+@derive(std.Json)
+priv struct ThreadsVars {
+    priv owner: str
+    priv repo: str
+    priv number: u64
+    @std.Json(omit_empty: true)
+    priv cursor: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct ThreadsPayload {
+    priv query: str
+    priv variables: ThreadsVars
+}
+
+@derive(std.Json)
+priv struct ThreadVars {
+    priv threadId: str
+}
+
+@derive(std.Json)
+priv struct ResolvePayload {
+    priv query: str
+    priv variables: ThreadVars
+}
+
+priv struct NormRange {
+    line: u64
+    side: str
+    start_line: Option<u64> = .None
+    start_side: Option<str> = .None
+}
+
+// --- Small text / URL helpers ---
+
+priv fn snippet(s: str) -> str {
+    let t = s.trim()
+    if t.len() > MAX_ERROR_SNIPPET {
+        let end = std.text.floor_char_boundary(t, MAX_ERROR_SNIPPET)
+        t[..end].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn first_line(s: str) -> str {
+    match (try s.find("\n")).ok() {
+        .Some(idx) => s[..idx].clone()
+        .None => s.clone()
+    }
+}
+
+priv fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(HEX_UPPER[(b >> 4).to_u64()])
+            out.push_byte(HEX_UPPER[(b & 15u8).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn encode_path(p: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let parts = p.split("/")
+    for i in 0..parts.len() {
+        if i > 0 {
+            out.push_byte('/')
+        }
+        out.push_str(url_encode(parts[i]))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_leading_slashes(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && b[i] == '/' {
+        i += 1
+    }
+    s[i..].clone()
+}
+
+priv fn last_path_segment(p: str) -> str {
+    let parts = p.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let seg = parts[i].trim()
+        if seg.len() > 0 {
+            return seg.clone()
+        }
+    }
+    "repo"
+}
+
+priv fn cmp_numbers(a: u64, b: u64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_ids(a: i64, b: i64) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// --- JSON cursor helpers (absent or malformed fields degrade to defaults) ---
+
+priv fn jstr(c: std.json.Cursor, key: str) -> str {
+    match jopt_str(c, key) {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+priv fn ju64(c: std.json.Cursor, key: str) -> u64 {
+    match jopt_u64(c, key) {
+        .Some(v) => v
+        .None => 0
+    }
+}
+
+priv fn ji64(c: std.json.Cursor, key: str) -> i64 {
+    match jopt_i64(c, key) {
+        .Some(v) => v
+        .None => 0
+    }
+}
+
+priv fn jbool(c: std.json.Cursor, key: str) -> bool {
+    let r = try c.opt_bool(key)
+    match r {
+        .Ok(.Some(v)) => v
+        .Ok(.None) => false
+        .Err(_) => false
+    }
+}
+
+priv fn jopt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let r = try c.opt_str(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn jopt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    let r = try c.opt_u64(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn jopt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    let r = try c.opt_i64(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn jfield(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let r = try c.get_field(key)
+    match r {
+        .Ok(v) => v
+        .Err(_) => .None
+    }
+}
+
+priv fn jelem_at(arr: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    let r = try arr.index(i)
+    match r {
+        .Ok(e) => .Some(e)
+        .Err(_) => .None
+    }
+}
+
+priv fn jelem(c: std.json.Cursor, key: str, i: u64) -> Option<std.json.Cursor> {
+    let .Some(arr) = jfield(c, key) else { return .None }
+    jelem_at(arr, i)
+}
+
+priv fn jelem_root(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    jelem_at(c, i)
+}
+
+priv fn jarray(c: std.json.Cursor, key: str) -> Vec<std.json.Cursor> {
+    let out: Vec<std.json.Cursor> = []
+    let .Some(arr) = jfield(c, key) else { return out }
+    let i: u64 = 0
+    while true {
+        let .Some(e) = jelem_at(arr, i) else { break }
+        out.push(e)
+        i += 1
+    }
+    out
+}
+
+priv fn first_some_u64(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match a {
+        .Some(v) => .Some(v)
+        .None => b
+    }
+}
+
+priv fn user_login(c: std.json.Cursor, fallback: str) -> str {
+    match jfield(c, "user") {
+        .Some(u) => {
+            let login = jstr(u, "login")
+            if login.len() > 0 {
+                login
+            } else {
+                fallback.clone()
+            }
+        }
+        .None => fallback.clone()
+    }
+}
+
+// --- HTTP plumbing ---
+
+priv fn gh_url(api_base: str, path: str) -> str {
+    let base = api_base.trim()
+    if path.starts_with("http") {
+        path.clone()
+    } else {
+        "${base}${path}"
+    }
+}
+
+priv fn http_send(
+    method: str,
+    url: str,
+    token: str,
+    accept: str,
+    body: Option<str>,
+) -> dad.proc.HttpResponse needs { dad.proc.HttpClient } fails { dad.DadError } {
+    let headers: Vec<dad.proc.HttpHeader> = [
+        dad.proc.HttpHeader { name: "Authorization", value: "Bearer ${token}" },
+        dad.proc.HttpHeader { name: "Accept", value: accept.clone() },
+        dad.proc.HttpHeader { name: "X-GitHub-Api-Version", value: "2022-11-28" },
+        dad.proc.HttpHeader { name: "User-Agent", value: "dad-cli" },
+    ]
+    if body is .Some(_) {
+        headers.push(dad.proc.HttpHeader { name: "Content-Type", value: "application/json" })
+    }
+    dad.proc.HttpClient.send(dad.proc.HttpRequest {
+        method: method.clone()
+        url: url.clone()
+        headers
+        body: body.clone()
+    })?
+}
+
+priv fn gh_ok(
+    method: str,
+    url: str,
+    token: str,
+    accept: str,
+    body: Option<str>,
+) -> dad.proc.HttpResponse needs { dad.proc.HttpClient } fails { dad.DadError } {
+    let res = http_send(method, url, token, accept, body)?
+    if res.status < 200u64 || res.status >= 300u64 {
+        let detail = snippet(res.body)
+        fail dad.dad_err("GitHub API ${res.status} for ${url}: ${detail}")
+    }
+    res
+}
+
+// --- Parsers ---
+
+priv fn parse_pr_metadata(raw: str, owner: str, repo: str, number: u64) -> dad.PrMetadata {
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let merged = jbool(c, "merged")
+    let raw_state = jstr(c, "state")
+    let state = if merged {
+        "merged"
+    } else if raw_state == "closed" {
+        "closed"
+    } else {
+        "open"
+    }
+    let html_url = jstr(c, "html_url")
+    let html = if html_url.len() > 0 {
+        html_url
+    } else {
+        "https://github.com/${owner}/${repo}/pull/${number}"
+    }
+    let branch = match jfield(c, "head") {
+        .Some(head) => jstr(head, "ref")
+        .None => ""
+    }
+    let head_sha = match jfield(c, "head") {
+        .Some(head) => jstr(head, "sha")
+        .None => ""
+    }
+    let base = match jfield(c, "base") {
+        .Some(base_obj) => jstr(base_obj, "ref")
+        .None => ""
+    }
+    dad.PrMetadata {
+        owner: owner.clone()
+        repo: repo.clone()
+        number: if ju64(c, "number") > 0u64 { ju64(c, "number") } else { number }
+        title: jstr(c, "title")
+        body: jstr(c, "body")
+        state
+        draft: jbool(c, "draft")
+        author: user_login(c, "")
+        branch
+        base
+        head_sha
+        additions: ju64(c, "additions")
+        deletions: ju64(c, "deletions")
+        changed_files: ju64(c, "changed_files")
+        url: html
+        updated_at: jstr(c, "updated_at")
+    }
+}
+
+priv fn parse_review_comment_cursor(c: std.json.Cursor, fallback_author: str) -> dad.PrComment {
+    let line = first_some_u64(jopt_u64(c, "line"), jopt_u64(c, "original_line"))
+    let start_line = first_some_u64(jopt_u64(c, "start_line"), jopt_u64(c, "original_start_line"))
+    dad.PrComment {
+        id: ji64(c, "id")
+        author: user_login(c, fallback_author)
+        body: jstr(c, "body")
+        created_at: jstr(c, "created_at")
+        updated_at: jstr(c, "updated_at")
+        path: jopt_str(c, "path")
+        line
+        original_line: jopt_u64(c, "original_line")
+        start_line
+        side: jopt_str(c, "side")
+        in_reply_to_id: jopt_i64(c, "in_reply_to_id")
+        commit_id: jopt_str(c, "commit_id")
+    }
+}
+
+priv fn parse_review_comment(raw: str, fallback_author: str) -> dad.PrComment {
+    let bytes: [u8] = raw
+    parse_review_comment_cursor(std.json.Cursor.new(bytes), fallback_author)
+}
+
+priv fn parse_review_comments(raw: str) -> Vec<dad.PrComment> {
+    let out: Vec<dad.PrComment> = []
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let i: u64 = 0
+    while true {
+        let .Some(item) = jelem_root(c, i) else { break }
+        out.push(parse_review_comment_cursor(item, ""))
+        i += 1
+    }
+    out
+}
+
+priv fn parse_issue_comments(raw: str) -> Vec<dad.PrComment> {
+    let out: Vec<dad.PrComment> = []
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let i: u64 = 0
+    while true {
+        let .Some(item) = jelem_root(c, i) else { break }
+        out.push(dad.PrComment {
+            id: ji64(item, "id")
+            author: user_login(item, "")
+            body: jstr(item, "body")
+            created_at: jstr(item, "created_at")
+            updated_at: jstr(item, "updated_at")
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn is_valid_review_state(state: str) -> bool {
+    state == "APPROVED" || state == "CHANGES_REQUESTED" || state == "COMMENTED" || state == "DISMISSED" || state == "PENDING"
+}
+
+priv fn parse_reviews(raw: str) -> Vec<dad.PrReview> {
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let latest: Map<str, dad.PrReview> = Map.new()
+    let i: u64 = 0
+    while true {
+        let .Some(item) = jelem_root(c, i) else { break }
+        i += 1
+        let login = user_login(item, "")
+        if login.len() == 0 {
+            continue
+        }
+        let state = jstr(item, "state")
+        if !is_valid_review_state(state) {
+            continue
+        }
+        latest.put(login.clone(), dad.PrReview {
+            id: ji64(item, "id")
+            user: login
+            state
+            submitted_at: jstr(item, "submitted_at")
+            body: jopt_str(item, "body")
+        })
+    }
+    let out: Vec<dad.PrReview> = []
+    for r in latest.values_view() {
+        out.push(r.clone())
+    }
+    out
+}
+
+priv fn parse_commits(raw: str) -> Vec<dad.PrCommit> {
+    let out: Vec<dad.PrCommit> = []
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let i: u64 = 0
+    while true {
+        let .Some(item) = jelem_root(c, i) else { break }
+        i += 1
+        let sha = jstr(item, "sha")
+        if sha.len() == 0 {
+            continue
+        }
+        let commit = jfield(item, "commit")
+        let message = match commit {
+            .Some(cd) => first_line(jstr(cd, "message"))
+            .None => ""
+        }
+        let author = match commit {
+            .Some(cd) => match jfield(cd, "author") {
+                .Some(a) => {
+                    let name = jstr(a, "name")
+                    if name.len() > 0 {
+                        name
+                    } else {
+                        user_login(item, "")
+                    }
+                }
+                .None => user_login(item, "")
+            }
+            .None => user_login(item, "")
+        }
+        let date = match commit {
+            .Some(cd) => match jfield(cd, "committer") {
+                .Some(cm) => {
+                    let d = jstr(cm, "date")
+                    if d.len() > 0 {
+                        d
+                    } else {
+                        match jfield(cd, "author") {
+                            .Some(a) => jstr(a, "date")
+                            .None => ""
+                        }
+                    }
+                }
+                .None => ""
+            }
+            .None => ""
+        }
+        out.push(dad.PrCommit { sha, message, author, date })
+    }
+    out
+}
+
+priv fn is_valid_conclusion(c: str) -> bool {
+    c == "success" || c == "failure" || c == "neutral" || c == "skipped" || c == "cancelled" || c == "timed_out"
+}
+
+priv fn parse_checks(raw: str) -> Vec<dad.CheckRun> {
+    let out: Vec<dad.CheckRun> = []
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    for item in jarray(c, "check_runs") {
+        let conclusion = jstr(item, "conclusion")
+        out.push(dad.CheckRun {
+            name: jstr(item, "name")
+            status: jstr(item, "status")
+            conclusion: if is_valid_conclusion(conclusion) { .Some(conclusion.clone()) } else { .None }
+        })
+    }
+    out
+}
+
+priv fn parse_force_pushes(raw: str) -> Vec<dad.ForcePushEvent> {
+    let out: Vec<dad.ForcePushEvent> = []
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let i: u64 = 0
+    while true {
+        let .Some(item) = jelem_root(c, i) else { break }
+        i += 1
+        if jstr(item, "event") != "head_ref_force_pushed" {
+            continue
+        }
+        let actor = match jfield(item, "actor") {
+            .Some(a) => {
+                let login = jstr(a, "login")
+                if login.len() > 0 {
+                    login
+                } else {
+                    "unknown".clone()
+                }
+            }
+            .None => "unknown".clone()
+        }
+        let before_sha = match jfield(item, "before_commit") {
+            .Some(bc) => jstr(bc, "sha")
+            .None => ""
+        }
+        let after_sha = match jfield(item, "after_commit") {
+            .Some(ac) => jstr(ac, "sha")
+            .None => ""
+        }
+        out.push(dad.ForcePushEvent {
+            before_sha
+            after_sha
+            actor
+            created_at: jstr(item, "created_at")
+        })
+    }
+    out
+}
+
+priv fn parse_search_items(raw: str) -> Vec<dad.OpenPrSummary> {
+    let out: Vec<dad.OpenPrSummary> = []
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    let i: u64 = 0
+    while true {
+        let .Some(item) = jelem(c, "items", i) else { break }
+        i += 1
+        let repo_url = jstr(item, "repository_url")
+        let .Some(slug) = parse_repo_from_api_url(repo_url) else { continue }
+        out.push(dad.OpenPrSummary {
+            owner: slug.owner.clone()
+            repo: slug.repo.clone()
+            number: ju64(item, "number")
+            title: jstr(item, "title")
+            author: user_login(item, "")
+            updated_at: jstr(item, "updated_at")
+            draft: jbool(item, "draft")
+            additions: ju64(item, "additions")
+            deletions: ju64(item, "deletions")
+            url: jstr(item, "html_url")
+            review_decision: .None
+            ci_status: .None
+            unresolved_threads: .None
+        })
+    }
+    out
+}
+
+priv fn parse_repo_from_api_url(u: str) -> Option<dad.RepoSlug> {
+    let idx_opt: Option<u64> = (try u.find("/repos/")).ok()
+    let .Some(idx) = idx_opt else { return .None }
+    let rest = u[idx + 7..].clone()
+    let parts = rest.split("/")
+    if parts.len() < 2 {
+        return .None
+    }
+    let owner = parts[0].trim()
+    let repo = parts[1].trim()
+    if owner.len() == 0 || repo.len() == 0 {
+        return .None
+    }
+    .Some(dad.RepoSlug { owner: owner.clone(), repo: repo.clone() })
+}
+
+// --- Token + repo discovery ---
+
+pub fn resolve_github_token() -> str needs { std.sys.Env, std.sys.Process } fails { dad.DadError } {
+    for key in ["DIFFDAD_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+        match std.sys.Env.var(key) {
+            .Some(v) => {
+                let trimmed = v.trim()
+                if trimmed.len() > 0 {
+                    return trimmed.clone()
+                }
+            }
+            .None => {}
+        }
+    }
+    let r = try dad.proc.run_cmd_status("gh", ["auth", "token"], "", .None, 0)
+    match r {
+        .Ok(out) => {
+            let ok = match out.status {
+                .Code { code } => code == 0
+                _ => false
+            }
+            if ok {
+                let token = out.stdout.trim()
+                if token.len() > 0 {
+                    return token.clone()
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    fail dad.dad_err("No GitHub token found. Run `gh auth login` or set DIFFDAD_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN.")
+}
+
+pub fn infer_repo_from_git(cwd: str) -> Option<dad.RepoSlug> needs { std.sys.Process } {
+    let r = try dad.proc.run_cmd_ok("git", ["remote", "get-url", "origin"], cwd)
+    match r {
+        .Ok(url) => dad.diff.parse_github_remote_url(url.trim())
+        .Err(_) => .None
+    }
+}
+
+// --- Local git snapshot ---
+
+priv fn git_ok(cwd: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let r = try dad.proc.run_cmd_ok("git", args, cwd)
+    match r {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+priv fn detect_base(cwd: str, base_ref: Option<str>) -> str needs { std.sys.Process } {
+    if base_ref is .Some(chosen) {
+        let trimmed = chosen.trim()
+        if trimmed.len() > 0 {
+            return trimmed.clone()
+        }
+    }
+    for candidate in ["origin/HEAD", "origin/main", "origin/master", "main", "master"] {
+        if git_ok(cwd, ["rev-parse", "--verify", "--quiet", candidate.clone()]) is .Some(_) {
+            if candidate == "origin/HEAD" {
+                if git_ok(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) is .Some(full) {
+                    let trimmed = full.trim()
+                    if trimmed.len() > 0 {
+                        return trimmed.clone()
+                    }
+                }
+            }
+            return candidate.clone()
+        }
+    }
+    "HEAD~1"
+}
+
+priv fn git_diff_raw(cwd: str, spec: str) -> str needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "-M",
+        spec.clone(),
+    ]
+    match git_ok(cwd, args) {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+pub fn fetch_local_git_snapshot(
+    cwd: str,
+    base_ref: Option<str>,
+) -> dad.PrSnapshot needs { std.sys.Process, std.sys.Clock } fails { dad.DadError } {
+    let base = detect_base(cwd, base_ref)
+    let branch = match git_ok(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.len() > 0 {
+                trimmed.clone()
+            } else {
+                "HEAD"
+            }
+        }
+        .None => "HEAD"
+    }
+    let head_sha = match git_ok(cwd, ["rev-parse", "HEAD"]) {
+        .Some(v) => v.trim().clone()
+        .None => fail dad.dad_err("Not a git repository: ${cwd}")
+    }
+    let author = match git_ok(cwd, ["config", "user.name"]) {
+        .Some(v) => {
+            let trimmed = v.trim()
+            if trimmed.len() > 0 {
+                trimmed.clone()
+            } else {
+                "local"
+            }
+        }
+        .None => "local"
+    }
+
+    let three_dot = git_diff_raw(cwd, "${base}...HEAD")
+    let raw_diff = if three_dot.trim().len() > 0 {
+        three_dot
+    } else {
+        let two_dot = git_diff_raw(cwd, base)
+        if two_dot.trim().len() > 0 {
+            two_dot
+        } else {
+            git_diff_raw(cwd, "HEAD")
+        }
+    }
+    let files = dad.diff.parse_diff(raw_diff)
+
+    let additions: u64 = 0
+    let deletions: u64 = 0
+    for f in files {
+        for h in f.hunks {
+            for l in h.lines {
+                if l.kind == "add" {
+                    additions += 1
+                } else if l.kind == "remove" {
+                    deletions += 1
+                }
+            }
+        }
+    }
+
+    let commits: Vec<dad.PrCommit> = []
+    match git_ok(cwd, ["log", "--format=%H\u{1f}%an\u{1f}%aI\u{1f}%s", "-n", "50", "${base}..HEAD"]) {
+        .Some(log_text) => {
+            for line in log_text.split("\n") {
+                let row = line.trim()
+                if row.len() == 0 {
+                    continue
+                }
+                let parts = row.split(FIELD_SEP)
+                if parts.len() >= 4 {
+                    commits.push(dad.PrCommit {
+                        sha: parts[0].clone()
+                        message: parts[3].clone()
+                        author: parts[1].clone()
+                        date: parts[2].clone()
+                    })
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let slug = infer_repo_from_git(cwd)
+    let owner = match slug {
+        .Some(s) => s.owner.clone()
+        .None => "local"
+    }
+    let repo = match slug {
+        .Some(s) => s.repo.clone()
+        .None => last_path_segment(cwd)
+    }
+    let title = if commits.len() > 0 {
+        commits[0].message.clone()
+    } else {
+        "Local changes on ${branch} against ${base}"
+    }
+    let url = "local://${owner}/${repo}/${branch}"
+    let body = "Local git review (${branch} against ${base})"
+    let updated_at = dad.proc.now_iso_utc()
+
+    dad.PrSnapshot {
+        pr: dad.PrMetadata {
+            owner
+            repo
+            number: 0
+            title
+            body
+            state: "open"
+            draft: false
+            author
+            branch: branch.clone()
+            base: base.clone()
+            head_sha
+            additions
+            deletions
+            changed_files: files.len()
+            url
+            updated_at
+        }
+        files
+        raw_diff
+        comments: []
+        reviews: []
+        commits
+        checks: []
+        linked_issues: []
+        force_pushes: []
+        resolution_by_comment_id: Map.new()
+        viewer_login: .Some("local")
+        base_ref: .Some(base.clone())
+        source: "local"
+    }
+}
+
+// --- GitHub snapshot ---
+
+priv fn fetch_viewer_login(token: str, api_base: str) -> Option<str> needs { dad.proc.HttpClient } {
+    let r = try gh_ok("GET", gh_url(api_base, "/user"), token, JSON_ACCEPT, .None)
+    match r {
+        .Ok(res) => {
+            let login = parse_viewer_login(res.body)
+            if login.len() > 0 {
+                .Some(login)
+            } else {
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn parse_viewer_login(raw: str) -> str {
+    let bytes: [u8] = raw
+    let c = std.json.Cursor.new(bytes)
+    jstr(c, "login")
+}
+
+priv fn fetch_comments(
+    owner: str,
+    repo: str,
+    number: u64,
+    token: str,
+    api_base: str,
+) -> Vec<dad.PrComment> needs { dad.proc.HttpClient } fails { dad.DadError } {
+    let review_url = gh_url(api_base, "/repos/${owner}/${repo}/pulls/${number}/comments?per_page=100")
+    let issue_url = gh_url(api_base, "/repos/${owner}/${repo}/issues/${number}/comments?per_page=100")
+    let review_res = gh_ok("GET", review_url, token, JSON_ACCEPT, .None)?
+    let issue_res = gh_ok("GET", issue_url, token, JSON_ACCEPT, .None)?
+    let out: Vec<dad.PrComment> = []
+    let review_comments = parse_review_comments(review_res.body)
+    let issue_comments = parse_issue_comments(issue_res.body)
+    out.append_move(move review_comments)
+    out.append_move(move issue_comments)
+    out.sort_by { a, b => std.text.cmp(a.created_at, b.created_at).then(cmp_ids(a.id, b.id)) }
+    out
+}
+
+priv fn fetch_checks(
+    owner: str,
+    repo: str,
+    sha: str,
+    token: str,
+    api_base: str,
+) -> Vec<dad.CheckRun> needs { dad.proc.HttpClient } {
+    let url = gh_url(api_base, "/repos/${owner}/${repo}/commits/${sha}/check-runs")
+    let r = try gh_ok("GET", url, token, JSON_ACCEPT, .None)
+    match r {
+        .Ok(res) => parse_checks(res.body)
+        .Err(_) => []
+    }
+}
+
+priv fn fetch_thread_resolution(
+    owner: str,
+    repo: str,
+    number: u64,
+    token: str,
+    api_base: str,
+) -> Map<str, dad.ThreadResolution> needs { dad.proc.HttpClient } {
+    let resolution: Map<str, dad.ThreadResolution> = Map.new()
+    let query = "query($$owner: String!, $$repo: String!, $$number: Int!, $$cursor: String) { repository(owner: $$owner, name: $$repo) { pullRequest(number: $$number) { reviewThreads(first: 100, after: $$cursor) { pageInfo { hasNextPage endCursor } nodes { id isResolved comments(first: 50) { nodes { databaseId } } } } } } }"
+    let cursor: Option<str> = .None
+    for _page in 0..3 {
+        let payload = std.json.encode(ThreadsPayload {
+            query: query.clone()
+            variables: ThreadsVars { owner: owner.clone(), repo: repo.clone(), number, cursor: cursor.clone() }
+        })
+        let r = try gh_ok("POST", gh_url(api_base, "/graphql"), token, JSON_ACCEPT, .Some(payload))
+        let .Ok(res) = r else { break }
+        let bytes: [u8] = res.body
+        let c = std.json.Cursor.new(bytes)
+        let errors = jarray(c, "errors")
+        if errors.len() > 0 {
+            break
+        }
+        let .Some(data) = jfield(c, "data") else { break }
+        let .Some(repo_obj) = jfield(data, "repository") else { break }
+        let .Some(pr_obj) = jfield(repo_obj, "pullRequest") else { break }
+        let .Some(threads) = jfield(pr_obj, "reviewThreads") else { break }
+        for node in jarray(threads, "nodes") {
+            let node_id = jstr(node, "id")
+            let is_resolved = jbool(node, "isResolved")
+            let .Some(comments_obj) = jfield(node, "comments") else { continue }
+            for cm in jarray(comments_obj, "nodes") {
+                let db_id = jopt_i64(cm, "databaseId")
+                if db_id is .Some(id) {
+                    resolution.put("${id}", dad.ThreadResolution {
+                        thread_node_id: node_id.clone()
+                        is_resolved
+                    })
+                }
+            }
+        }
+        let .Some(page_info) = jfield(threads, "pageInfo") else { break }
+        if !jbool(page_info, "hasNextPage") {
+            break
+        }
+        let next_cursor = jstr(page_info, "endCursor")
+        if next_cursor.len() == 0 {
+            break
+        }
+        cursor = .Some(next_cursor)
+    }
+    resolution
+}
+
+priv fn fetch_force_pushes(
+    owner: str,
+    repo: str,
+    number: u64,
+    token: str,
+    api_base: str,
+) -> Vec<dad.ForcePushEvent> needs { dad.proc.HttpClient } {
+    let url = gh_url(api_base, "/repos/${owner}/${repo}/issues/${number}/timeline?per_page=100")
+    let r = try gh_ok("GET", url, token, JSON_ACCEPT, .None)
+    match r {
+        .Ok(res) => parse_force_pushes(res.body)
+        .Err(_) => []
+    }
+}
+
+priv fn fetch_linked_issues(
+    pr: dad.PrMetadata,
+    token: str,
+    api_base: str,
+) -> Vec<dad.LinkedIssue> needs { dad.proc.HttpClient } {
+    let out: Vec<dad.LinkedIssue> = []
+    if pr.body.trim().len() == 0 {
+        return out
+    }
+    let refs = dad.diff.parse_linked_issues(pr.body, pr.owner.clone(), pr.repo.clone())
+    let limit = if refs.len() > 5u64 { 5u64 } else { refs.len() }
+    for i in 0..limit {
+        let r = refs[i]
+        let url = gh_url(api_base, "/repos/${r.owner}/${r.repo}/issues/${r.number}")
+        let got = try gh_ok("GET", url, token, JSON_ACCEPT, .None)
+        let .Ok(res) = got else { continue }
+        let bytes: [u8] = res.body
+        let c = std.json.Cursor.new(bytes)
+        if jfield(c, "pull_request") is .Some(_) {
+            continue
+        }
+        let title = jstr(c, "title")
+        let state = if jstr(c, "state") == "closed" { "closed" } else { "open" }
+        let body_text = jstr(c, "body")
+        let body_opt: Option<str> = if body_text.len() > 0 { .Some(body_text) } else { .None }
+        out.push(dad.LinkedIssue {
+            number: r.number
+            title: if title.len() > 0 { title } else { "#${r.number}" }
+            state
+            url: jstr(c, "html_url")
+            body: body_opt
+        })
+    }
+    out
+}
+
+pub fn fetch_pr_snapshot(
+    pr: dad.ParsedPrRef,
+    token: str,
+    api_base: str,
+) -> dad.PrSnapshot needs { dad.proc.HttpClient, std.sys.Clock } fails { dad.DadError } {
+    let owner = pr.owner.clone()
+    let repo = pr.repo.clone()
+    let number = pr.number
+    let viewer_login = fetch_viewer_login(token, api_base)
+
+    let pr_path = "/repos/${owner}/${repo}/pulls/${number}"
+    let meta_res = gh_ok("GET", gh_url(api_base, pr_path), token, JSON_ACCEPT, .None)?
+    let metadata = parse_pr_metadata(meta_res.body, owner, repo, number)
+
+    let diff_res = gh_ok("GET", gh_url(api_base, pr_path), token, DIFF_ACCEPT, .None)?
+    let raw_diff = diff_res.body.clone()
+    let files = dad.diff.parse_diff(raw_diff)
+
+    let comments = fetch_comments(owner, repo, number, token, api_base)?
+
+    let reviews_url = gh_url(api_base, "/repos/${owner}/${repo}/pulls/${number}/reviews?per_page=100")
+    let reviews_res = gh_ok("GET", reviews_url, token, JSON_ACCEPT, .None)?
+    let reviews = parse_reviews(reviews_res.body)
+
+    let commits_url = gh_url(api_base, "/repos/${owner}/${repo}/pulls/${number}/commits?per_page=100")
+    let commits_res = gh_ok("GET", commits_url, token, JSON_ACCEPT, .None)?
+    let commits = parse_commits(commits_res.body)
+
+    let checks = fetch_checks(owner, repo, metadata.head_sha, token, api_base)
+    let resolution = fetch_thread_resolution(owner, repo, number, token, api_base)
+    let force_pushes = fetch_force_pushes(owner, repo, number, token, api_base)
+    let linked_issues = fetch_linked_issues(metadata, token, api_base)
+
+    let base_ref: Option<str> = if metadata.base.len() > 0 {
+        .Some(metadata.base.clone())
+    } else {
+        .None
+    }
+
+    dad.PrSnapshot {
+        pr: metadata
+        files
+        raw_diff
+        comments
+        reviews
+        commits
+        checks
+        linked_issues
+        force_pushes
+        resolution_by_comment_id: resolution
+        viewer_login
+        base_ref
+        source: "github"
+    }
+}
+
+// --- Dashboard search ---
+
+pub fn search_dashboard_prs(
+    section: dad.DashboardSection,
+    token: str,
+    api_base: str,
+) -> SearchSectionResult needs { dad.proc.HttpClient } {
+    let query = url_encode(section.query)
+    let url = gh_url(api_base, "/search/issues?q=${query}&sort=updated&order=desc&per_page=25")
+    let r = try gh_ok("GET", url, token, JSON_ACCEPT, .None)
+    match r {
+        .Ok(res) => SearchSectionResult {
+            section: section.clone()
+            prs: parse_search_items(res.body)
+            error: .None
+        }
+        .Err(err) => SearchSectionResult {
+            section: section.clone()
+            prs: []
+            error: .Some(err.message.clone())
+        }
+    }
+}
+
+// --- Writes ---
+
+priv fn normalize_range(line: u64, side: str, start_line: Option<u64>, start_side: Option<str>) -> NormRange {
+    let end_line: u64 = line
+    let end_side: str = side.clone()
+    let start_at: Option<u64> = start_line.clone()
+    let start_side_at: Option<str> = start_side.clone()
+
+    if start_at is .Some(sl) && sl != end_line && sl > end_line {
+        let previous_line: u64 = end_line
+        let previous_side: str = end_side.clone()
+        end_line = sl
+        if start_side_at is .Some(ss) {
+            end_side = ss.clone()
+        }
+        start_at = .Some(previous_line)
+        start_side_at = .Some(previous_side)
+    }
+
+    let out_start: Option<u64> = .None
+    let out_start_side: Option<str> = .None
+    if start_at is .Some(sl2) && sl2 != end_line {
+        out_start = .Some(sl2)
+        if start_side_at is .Some(ss2) {
+            out_start_side = .Some(ss2.clone())
+        } else {
+            out_start_side = .Some(end_side.clone())
+        }
+    }
+
+    NormRange { line: end_line, side: end_side, start_line: out_start, start_side: out_start_side }
+}
+
+priv fn comments_url(pr: dad.ParsedPrRef, api_base: str) -> str {
+    gh_url(api_base, "/repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/comments")
+}
+
+pub fn post_comment(
+    pr: dad.ParsedPrRef,
+    token: str,
+    api_base: str,
+    commit_id: str,
+    files: Vec<dad.DiffFile>,
+    input: PostCommentInput,
+) -> dad.PrComment needs { dad.proc.HttpClient, std.sys.Clock } fails { dad.DadError } {
+    let url = comments_url(pr, api_base)
+
+    if input.in_reply_to_id is .Some(reply_to) {
+        let payload = std.json.encode(ReplyPayload { body: input.body.clone(), in_reply_to: reply_to })
+        let res = gh_ok("POST", url, token, JSON_ACCEPT, .Some(payload))?
+        return parse_review_comment(res.body, "")
+    }
+
+    let .Some(line) = input.line else {
+        fail dad.dad_err("Cannot post inline comment: line is required.")
+    }
+    let .Some(path) = input.path else {
+        fail dad.dad_err("Cannot post inline comment: path is required.")
+    }
+    let side = match input.side {
+        .Some(s) => s.clone()
+        .None => "RIGHT"
+    }
+    let norm = normalize_range(line, side, input.start_line.clone(), input.start_side.clone())
+    let err = dad.diff.validate_comment_range(
+        files,
+        path.clone(),
+        norm.line,
+        norm.side.clone(),
+        norm.start_line.clone(),
+        norm.start_side.clone(),
+    )
+    if err is .Some(message) {
+        fail dad.dad_err(message.clone())
+    }
+
+    let payload = std.json.encode(CommentPayload {
+        body: input.body.clone()
+        commit_id: commit_id.clone()
+        path: path.clone()
+        line: norm.line
+        side: norm.side.clone()
+        start_line: norm.start_line.clone()
+        start_side: norm.start_side.clone()
+    })
+    let res = gh_ok("POST", url, token, JSON_ACCEPT, .Some(payload))?
+    parse_review_comment(res.body, "")
+}
+
+pub fn submit_review(
+    pr: dad.ParsedPrRef,
+    token: str,
+    api_base: str,
+    commit_id: str,
+    files: Vec<dad.DiffFile>,
+    input: SubmitReviewInput,
+) -> Vec<dad.PrComment> needs { dad.proc.HttpClient, std.sys.Clock } fails { dad.DadError } {
+    let wire_comments: Vec<ReviewCommentPayload> = []
+    for cm in input.comments {
+        let norm = normalize_range(cm.line, cm.side.clone(), cm.start_line.clone(), cm.start_side.clone())
+        let err = dad.diff.validate_comment_range(
+            files,
+            cm.path.clone(),
+            norm.line,
+            norm.side.clone(),
+            norm.start_line.clone(),
+            norm.start_side.clone(),
+        )
+        if err is .Some(message) {
+            fail dad.dad_err(message.clone())
+        }
+        wire_comments.push(ReviewCommentPayload {
+            body: cm.body.clone()
+            path: cm.path.clone()
+            line: norm.line
+            side: norm.side.clone()
+            start_line: norm.start_line.clone()
+            start_side: norm.start_side.clone()
+        })
+    }
+
+    let wire_body: Option<str> = if input.body.trim().len() > 0 { .Some(input.body.clone()) } else { .None }
+    let wire_comment_list: Option<Vec<ReviewCommentPayload>> = if wire_comments.len() > 0 {
+        .Some(wire_comments)
+    } else {
+        .None
+    }
+    let payload = std.json.encode(ReviewPayload {
+        commit_id: commit_id.clone()
+        event: input.event.clone()
+        body: wire_body
+        comments: wire_comment_list
+    })
+    let url = gh_url(api_base, "/repos/${pr.owner}/${pr.repo}/pulls/${pr.number}/reviews")
+    let res = gh_ok("POST", url, token, JSON_ACCEPT, .Some(payload))?
+
+    let bytes: [u8] = res.body
+    let c = std.json.Cursor.new(bytes)
+    let response_login = user_login(c, "")
+    let submitted = jstr(c, "submitted_at")
+    let stamp = if submitted.len() > 0 {
+        submitted
+    } else {
+        dad.proc.now_iso_utc()
+    }
+    let author = if response_login.len() > 0 {
+        response_login
+    } else {
+        match fetch_viewer_login(token, api_base) {
+            .Some(login) => login
+            .None => "".clone()
+        }
+    }
+
+    let out: Vec<dad.PrComment> = []
+    let next_id: i64 = -1
+    for cm in input.comments {
+        out.push(dad.PrComment {
+            id: next_id
+            author: author.clone()
+            body: cm.body.clone()
+            created_at: stamp.clone()
+            updated_at: stamp.clone()
+            path: .Some(cm.path.clone())
+            line: .Some(cm.line)
+            original_line: .None
+            start_line: cm.start_line.clone()
+            side: .Some(cm.side.clone())
+            in_reply_to_id: .None
+            commit_id: .None
+        })
+        next_id = next_id - 1
+    }
+    out
+}
+
+pub fn resolve_thread(
+    token: str,
+    api_base: str,
+    thread_node_id: str,
+    resolved: bool,
+) -> bool needs { dad.proc.HttpClient } fails { dad.DadError } {
+    let query = if resolved {
+        "mutation($$threadId: ID!) { resolveReviewThread(input: { threadId: $$threadId }) { thread { id isResolved } } }"
+    } else {
+        "mutation($$threadId: ID!) { unresolveReviewThread(input: { threadId: $$threadId }) { thread { id isResolved } } }"
+    }
+    let payload = std.json.encode(ResolvePayload {
+        query: query.clone()
+        variables: ThreadVars { threadId: thread_node_id.clone() }
+    })
+    let res = gh_ok("POST", gh_url(api_base, "/graphql"), token, JSON_ACCEPT, .Some(payload))?
+    let bytes: [u8] = res.body
+    let c = std.json.Cursor.new(bytes)
+    let errors = jarray(c, "errors")
+    if errors.len() > 0 {
+        let first = jstr(errors[0], "message")
+        let message = if first.len() > 0 { first } else { "GraphQL error".clone() }
+        fail dad.dad_err(message)
+    }
+    let mutation_key = if resolved { "resolveReviewThread" } else { "unresolveReviewThread" }
+    let .Some(data) = jfield(c, "data") else { return true }
+    let .Some(node) = jfield(data, mutation_key) else { return true }
+    let .Some(thread) = jfield(node, "thread") else { return true }
+    jbool(thread, "isResolved")
+}
+
+pub fn read_base_file(
+    pr: dad.ParsedPrRef,
+    token: str,
+    api_base: str,
+    base_ref: str,
+    path: str,
+) -> Option<str> needs { dad.proc.HttpClient } {
+    let clean = strip_leading_slashes(path)
+    if clean.len() == 0 || clean.contains("..") {
+        return .None
+    }
+    let encoded = encode_path(clean)
+    let ref_encoded = url_encode(base_ref)
+    let url = gh_url(api_base, "/repos/${pr.owner}/${pr.repo}/contents/${encoded}?ref=${ref_encoded}")
+    let r = try gh_ok("GET", url, token, RAW_ACCEPT, .None)
+    match r {
+        .Ok(res) => .Some(res.body)
+        .Err(_) => .None
+    }
+}

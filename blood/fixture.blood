@@ -1,0 +1,604 @@
+namespace dad.fixture
+
+// Offline demo fixture: the deterministic PR, review, story, recap and local-trace bundle the
+// TUI renders in `dad demo` mode.
+//
+// Ported from packages/tui/src/fixture.ts. Every hunk is authored as unified-diff text and run
+// through dad.diff.parse_diff, so the stored content hashes, chapter keys and finding
+// fingerprints are computed by the same code paths a real PR uses and stay byte-identical to the
+// TypeScript reference.
+
+pub const DEMO_HEAD_SHA_V1: str = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+pub const DEMO_HEAD_SHA_V2: str = "f0e1d2c3b4a5968778695a4b3c2d1e0f98765432"
+
+pub const DEMO_THREAD_REFRESH_ID: i64 = 101
+pub const DEMO_THREAD_PKCE_ID: i64 = 102
+
+pub struct DemoBundle {
+    pub snapshot: dad.PrSnapshot
+    pub review: dad.ReviewResult
+    pub story: dad.StoryDocument
+    pub recap: dad.RecapDocument
+    pub traces: Vec<dad.TraceSessionSummary>
+}
+
+/// One simulated live GitHub event the demo TUI can fire (hotkeys `!` then 1-5).
+pub struct DemoSimEvent {
+    pub label: str
+    pub kind: str
+    pub summary: str
+}
+
+// --- Diff authoring ---
+
+/// Renders one `@@` hunk whose header counts are derived from the spec, exactly like the TS
+/// `makeHunk` helper. Each spec entry carries its own `+`/`-`/` ` prefix byte.
+priv fn make_hunk_text(old_start: u64, new_start: u64, spec: Vec<str>) -> str {
+    let old_count: u64 = 0
+    let new_count: u64 = 0
+    let body = std.bytes.Bytes.with_capacity(1024)
+    for raw in spec {
+        let prefix = raw.byte(0)
+        let content = raw[1..].clone()
+        body.push_byte(prefix)
+        body.push_str(content)
+        body.push_byte('\n')
+        if prefix == '+' {
+            new_count += 1
+        } else if prefix == '-' {
+            old_count += 1
+        } else {
+            old_count += 1
+            new_count += 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 48)
+    out.push_str("@@ -")
+    out.push_u64(old_start)
+    out.push_str(",")
+    out.push_u64(old_count)
+    out.push_str(" +")
+    out.push_u64(new_start)
+    out.push_str(",")
+    out.push_u64(new_count)
+    out.push_str(" @@\n")
+    out.push_str((try body.to_str()).ok() ?? "")
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn file_diff_text(path: str, hunks: Vec<str>, is_new: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("diff --git a/")
+    out.push_str(path)
+    out.push_str(" b/")
+    out.push_str(path)
+    out.push_str("\n")
+    if is_new {
+        out.push_str("new file mode 100644\n--- /dev/null\n+++ b/")
+        out.push_str(path)
+        out.push_str("\n")
+    } else {
+        out.push_str("--- a/")
+        out.push_str(path)
+        out.push_str("\n+++ b/")
+        out.push_str(path)
+        out.push_str("\n")
+    }
+    for h in hunks {
+        out.push_str(h)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// The complete V1 demo diff text, parsed once into the snapshot's file list.
+///
+/// The text deliberately ends without a trailing newline: `parse_diff` scans to the next
+/// `diff --git` header, so a trailing empty line would otherwise read as a phantom context line
+/// in the last hunk and change its content hash.
+pub fn build_demo_diff_text() -> str {
+    let refresh: Vec<str> = [
+        " export async function rotateRefreshToken(store: SessionStore, token: string) {",
+        "-  const session = await store.findByToken(token);",
+        "+  const session = await store.findByTokenHash(sha256(token));",
+        "   if (!session) throw new AuthError(\"invalid_grant\");",
+        "+  if (session.usedAt !== null) {",
+        "+    await store.revokeFamily(session.familyId);",
+        "+    throw new AuthError(\"refresh_token_reused\");",
+        "+  }",
+        "+  const nextToken = generateOpaqueToken(32);",
+        "+  await store.markUsed(session.id, Date.now());",
+        "+  await store.insertToken({ familyId: session.familyId, hash: sha256(nextToken) });",
+        "+  return { accessToken: signAccessToken(session), refreshToken: nextToken };",
+        " }",
+    ]
+    let store: Vec<str> = [
+        " export interface SessionStore {",
+        "-  findByToken(token: string): Promise<SessionRecord | null>;",
+        "+  findByTokenHash(hash: string): Promise<SessionRecord | null>;",
+        "+  markUsed(id: string, usedAt: number): Promise<void>;",
+        "+  revokeFamily(familyId: string): Promise<void>;",
+        "+  insertToken(input: { familyId: string; hash: string }): Promise<void>;",
+        " }",
+    ]
+    let pkce: Vec<str> = [
+        " export function verifyPkceChallenge(verifier: string, challenge: string): boolean {",
+        "+  if (verifier.length < 43 || verifier.length > 128) return false;",
+        "+  const computed = base64UrlSha256(verifier);",
+        "+  return computed === challenge;",
+        " }",
+    ]
+    let lockfile: Vec<str> = [
+        " packages:",
+        "-  jose@5.9.2:",
+        "+  jose@5.9.6:",
+        "     resolution: { integrity: sha512-demo-fixture-hash }",
+    ]
+    let prune: Vec<str> = [
+        " export function buildPruneCutoff(nowMs: number, retentionDays: number): number {",
+        "+  const clamped = Math.max(1, Math.min(365, retentionDays));",
+        "+  return nowMs - clamped * 86_400_000;",
+        " }",
+    ]
+    let config: Vec<str> = [
+        " export const DEFAULT_AUTH_CONFIG = {",
+        "   issuer: \"https://api.workos.com\",",
+        "+  refreshTokenTtlSeconds: 60 * 60 * 24 * 30,",
+        "+  reuseGraceWindowMs: 0,",
+        " };",
+    ]
+
+    let out = std.bytes.Bytes.with_capacity(8192)
+    out.push_str(file_diff_text("src/sessions/refresh.ts", [make_hunk_text(18, 18, refresh)], false))
+    out.push_str(file_diff_text("src/sessions/store.ts", [make_hunk_text(4, 4, store)], false))
+    out.push_str(file_diff_text("src/oauth/pkce.ts", [make_hunk_text(10, 10, pkce)], false))
+    out.push_str(file_diff_text("pnpm-lock.yaml", [make_hunk_text(410, 410, lockfile)], false))
+    out.push_str(file_diff_text("src/audit/prune.ts", [make_hunk_text(1, 1, prune)], true))
+    out.push_str(file_diff_text("src/config/defaults.ts", [make_hunk_text(1, 1, config)], false))
+    let text = (try out.to_str()).ok() ?? ""
+    if text.ends_with("\n") {
+        return text[..text.len() - 1].clone()
+    }
+    text
+}
+
+// --- Bundle ---
+
+/// The full offline demo bundle. `escalate_demo` attaches an open P1 blocker inside the
+/// suppressed mechanical lockfile chapter to exercise chapter escalation.
+pub fn build_demo_bundle(escalate_demo: bool) -> DemoBundle {
+    let raw_diff = build_demo_diff_text()
+    let files = dad.diff.parse_diff(raw_diff)
+
+    let refresh_file = files[0]
+    let store_file = files[1]
+    let pkce_file = files[2]
+    let lock_file = files[3]
+    let prune_file = files[4]
+
+    let ch1_hunks: Vec<dad.ChapterHunkRef> = [
+        dad.ChapterHunkRef {
+            file: refresh_file.file.clone()
+            hunk_index: 0
+            note: .Some("Hashes incoming token, revokes whole family on reuse, and issues replacement.")
+            anchor: dad.hash.compute_hunk_anchor(refresh_file, 0)
+        },
+        dad.ChapterHunkRef {
+            file: store_file.file.clone()
+            hunk_index: 0
+            note: .Some("Replaces plaintext lookup with hash lookup plus family revocation methods.")
+            anchor: dad.hash.compute_hunk_anchor(store_file, 0)
+        },
+    ]
+    let ch2_hunks: Vec<dad.ChapterHunkRef> = [
+        dad.ChapterHunkRef {
+            file: pkce_file.file.clone()
+            hunk_index: 0
+            note: .Some("Enforces RFC 7636 verifier length bounds before S256 challenge comparison.")
+            anchor: dad.hash.compute_hunk_anchor(pkce_file, 0)
+        },
+    ]
+    let ch3_hunks: Vec<dad.ChapterHunkRef> = [
+        dad.ChapterHunkRef {
+            file: lock_file.file.clone()
+            hunk_index: 0
+            note: .Some("Patch bump for jose JWT dependency.")
+            anchor: dad.hash.compute_hunk_anchor(lock_file, 0)
+        },
+    ]
+    let ch4_hunks: Vec<dad.ChapterHunkRef> = [
+        dad.ChapterHunkRef {
+            file: prune_file.file.clone()
+            hunk_index: 0
+            note: .Some("Bounds audit retention window to 1..365 days.")
+            anchor: dad.hash.compute_hunk_anchor(prune_file, 0)
+        },
+    ]
+
+    let chapters: Vec<dad.StoryChapter> = [
+        dad.StoryChapter {
+            id: "ch-refresh-rotation"
+            key: dad.hash.compute_chapter_key(ch1_hunks)
+            title: "Refresh token rotation and replay detection"
+            brief: "Rotates refresh tokens on every use and revokes the token family if a consumed token is replayed. Verify atomicity between markUsed and insertToken."
+            risk: "high"
+            suppress: .None
+            hunks: ch1_hunks
+        },
+        dad.StoryChapter {
+            id: "ch-pkce-verifier"
+            key: dad.hash.compute_chapter_key(ch2_hunks)
+            title: "PKCE S256 verifier validation"
+            brief: "Validates RFC 7636 verifier length and compares the base64url SHA-256 digest against the stored challenge. Verify constant-time comparison."
+            risk: "medium"
+            suppress: .None
+            hunks: ch2_hunks
+        },
+        dad.StoryChapter {
+            id: "ch-audit-prune"
+            key: dad.hash.compute_chapter_key(ch4_hunks)
+            title: "Audit log retention helper"
+            brief: "Adds a clamped cutoff helper for pruning expired session audit rows."
+            risk: "low"
+            suppress: .None
+            hunks: ch4_hunks
+        },
+        dad.StoryChapter {
+            id: "ch-lockfile-mechanical"
+            key: dad.hash.compute_chapter_key(ch3_hunks)
+            title: "Lockfile dependency update (jose)"
+            brief: "Mechanical lockfile update bumping jose from 5.9.2 to 5.9.6."
+            risk: "low"
+            suppress: .Some(true)
+            hunks: ch3_hunks
+        },
+    ]
+
+    let findings: Vec<dad.VerifiedFinding> = []
+    findings.push(dad.VerifiedFinding {
+        priority: "P0"
+        finding_type: "logic"
+        path: "src/sessions/refresh.ts"
+        line: .Some(26)
+        title: "Non-atomic check-then-mark allows concurrent refresh token replay"
+        why: "Two concurrent requests presenting the same unused refresh token can both pass `session.usedAt !== null` before either calls `markUsed`, issuing two live child tokens without triggering family revocation."
+        fix: .Some("Replace `markUsed` with an atomic compare-and-set (`markUsedIfUnused(id, now)`) returning a boolean and revoke the family if another request won the race.")
+        lens: "edge-cases"
+        check: .Some("Verified against store.ts: findByTokenHash and markUsed are separate awaits with no transaction or conditional update.")
+        was: .None
+        fingerprint: dad.hash.finding_fingerprint(
+            "src/sessions/refresh.ts",
+            "logic",
+            "edge-cases",
+            "Non-atomic check-then-mark allows concurrent refresh token replay",
+        )
+    })
+    findings.push(dad.VerifiedFinding {
+        priority: "P1"
+        finding_type: "logic"
+        path: "src/oauth/pkce.ts"
+        line: .Some(13)
+        title: "Non-constant-time comparison on PKCE challenge digest"
+        why: "Using `===` leaks prefix timing on challenge verification when exposed on a high-rate token endpoint."
+        fix: .Some("Compare UTF-8 buffers of equal length with `node:crypto` `timingSafeEqual`.")
+        lens: "general"
+        check: .Some("Verified: line 13 uses plain string equality directly on the SHA-256 challenge.")
+        was: .None
+        fingerprint: dad.hash.finding_fingerprint(
+            "src/oauth/pkce.ts",
+            "logic",
+            "general",
+            "Non-constant-time comparison on PKCE challenge digest",
+        )
+    })
+    findings.push(dad.VerifiedFinding {
+        priority: "P2"
+        finding_type: "syntax"
+        path: "src/oauth/pkce.ts"
+        line: .Some(11)
+        title: "Verifier character set check omitted alongside length bounds"
+        why: "RFC 7636 restricts verifiers to unreserved URI characters (`[A-Za-z0-9._~-]`), not only 43..128 bytes."
+        fix: .Some("Add `/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)`.")
+        lens: "notes"
+        check: .Some("Downgraded from P1 to P2: S256 hashing still binds the verifier, so this is a spec hygiene issue rather than a bypass.")
+        was: .Some("P1")
+        fingerprint: dad.hash.finding_fingerprint(
+            "src/oauth/pkce.ts",
+            "syntax",
+            "notes",
+            "Verifier character set check omitted alongside length bounds",
+        )
+    })
+    findings.push(dad.VerifiedFinding {
+        priority: "P2"
+        finding_type: "logic"
+        path: "src/sessions/refresh.ts"
+        line: .None
+        title: "Missing migration note for existing plaintext refresh tokens"
+        why: "Switching directly from `findByToken` to `findByTokenHash` invalidates all pre-deploy refresh tokens unless a dual-read fallback or rollout note is documented."
+        fix: .Some("Document forced re-login in release notes or fall back to plaintext lookup during the rollout window.")
+        lens: "integration"
+        check: .Some("Unanchored cross-file concern verified against store.ts signature removal.")
+        was: .None
+        fingerprint: dad.hash.finding_fingerprint(
+            "src/sessions/refresh.ts",
+            "logic",
+            "integration",
+            "Missing migration note for existing plaintext refresh tokens",
+        )
+    })
+    if escalate_demo {
+        findings.push(dad.VerifiedFinding {
+            priority: "P1"
+            finding_type: "logic"
+            path: "pnpm-lock.yaml"
+            line: .Some(412)
+            title: "Integrity mismatch risk on lockfile bump"
+            why: "Lockfile entry updated without matching package.json minimum version constraint."
+            fix: .Some("Align package.json jose range with 5.9.6.")
+            lens: "integration"
+            check: .Some("Verified against lockfile hunk at line 412.")
+            was: .None
+            fingerprint: dad.hash.finding_fingerprint(
+                "pnpm-lock.yaml",
+                "logic",
+                "integration",
+                "Integrity mismatch risk on lockfile bump",
+            )
+        })
+    }
+
+    let pr_title = "Add rotating refresh-token sessions and PKCE verifier"
+
+    let comments: Vec<dad.PrComment> = [
+        dad.PrComment {
+            id: DEMO_THREAD_REFRESH_ID
+            author: "alex"
+            body: "Should `markUsed` and `insertToken` run in one transaction so a race cannot mint two refresh tokens?"
+            created_at: "2026-12-24T14:25:00.000Z"
+            updated_at: "2026-12-24T14:25:00.000Z"
+            path: .Some("src/sessions/refresh.ts")
+            line: .Some(26)
+            side: .Some("RIGHT")
+        },
+        dad.PrComment {
+            id: DEMO_THREAD_PKCE_ID
+            author: "sam"
+            body: "Can we switch this comparison to `timingSafeEqual`?"
+            created_at: "2026-12-24T14:28:00.000Z"
+            updated_at: "2026-12-24T14:28:00.000Z"
+            path: .Some("src/oauth/pkce.ts")
+            line: .Some(13)
+            side: .Some("RIGHT")
+        },
+    ]
+
+    let reviews: Vec<dad.PrReview> = [
+        dad.PrReview {
+            id: 2001
+            user: "alex"
+            state: "COMMENTED"
+            submitted_at: "2026-12-24T14:26:00.000Z"
+            body: .Some("Left two inline questions on refresh atomicity and PKCE comparison.")
+        },
+    ]
+
+    let commits: Vec<dad.PrCommit> = [
+        dad.PrCommit {
+            sha: "99887766554433221100ffeeddccbbaa11223344"
+            message: "feat(sessions): hash refresh tokens and revoke family on reuse"
+            author: "mira"
+            date: "2026-12-24T13:10:00.000Z"
+        },
+        dad.PrCommit {
+            sha: DEMO_HEAD_SHA_V1
+            message: "feat(oauth): add PKCE verifier and audit prune helper"
+            author: "mira"
+            date: "2026-12-24T14:15:00.000Z"
+        },
+    ]
+
+    let checks: Vec<dad.CheckRun> = [
+        dad.CheckRun { name: "typecheck", status: "completed", conclusion: .Some("success") },
+        dad.CheckRun { name: "unit-tests", status: "completed", conclusion: .Some("success") },
+        dad.CheckRun { name: "security-audit", status: "completed", conclusion: .Some("success") },
+    ]
+
+    let resolution: Map<str, dad.ThreadResolution> = Map.new()
+    resolution.insert("101", dad.ThreadResolution { thread_node_id: "", is_resolved: false })
+    resolution.insert("102", dad.ThreadResolution { thread_node_id: "", is_resolved: false })
+
+    let linked_issues: Vec<dad.LinkedIssue> = []
+    let force_pushes: Vec<dad.ForcePushEvent> = []
+
+    let pr = dad.PrMetadata {
+        owner: "workos"
+        repo: "authkit-node"
+        number: 412
+        title: pr_title.clone()
+        body: "Implements rotating refresh tokens with reuse detection (Fixes #389) and adds RFC 7636 PKCE verifier validation."
+        state: "open"
+        draft: false
+        author: "mira"
+        branch: "feat/refresh-rotation"
+        base: "main"
+        head_sha: DEMO_HEAD_SHA_V1
+        additions: 24
+        deletions: 3
+        changed_files: files.len()
+        url: "https://github.com/workos/authkit-node/pull/412"
+        updated_at: "2026-12-24T14:20:00.000Z"
+    }
+
+    let snapshot = dad.PrSnapshot {
+        pr: pr
+        files: files.clone()
+        raw_diff: raw_diff.clone()
+        comments: comments
+        reviews: reviews
+        commits: commits
+        checks: checks
+        linked_issues: linked_issues
+        force_pushes: force_pushes
+        resolution_by_comment_id: resolution
+        viewer_login: .None
+        base_ref: .None
+        source: "github"
+    }
+
+    let impact_reasons: Vec<dad.ImpactSignal> = [
+        dad.ImpactSignal {
+            signal: "auth/session"
+            detail: "Touches refresh token storage and OAuth PKCE verification."
+            from: "signals"
+        },
+        dad.ImpactSignal {
+            signal: "api-contract"
+            detail: "Replaces `SessionStore.findByToken` with `findByTokenHash`."
+            from: "signals"
+        },
+    ]
+
+    let sources: Vec<str> = ["AGENTS.md", ".greptile/rules.md"]
+
+    let review = dad.ReviewResult {
+        head: DEMO_HEAD_SHA_V1
+        score: 2
+        impact: dad.ImpactSummary { level: 4, band: "high", by: "signals", reasons: impact_reasons }
+        effort: .None
+        findings: findings
+        sources: sources
+    }
+
+    let story = dad.StoryDocument {
+        pr_title: pr_title.clone()
+        tldr: "Adds hashed refresh-token rotation with replay revocation and RFC 7636 PKCE validation, but needs atomic token consumption before merge."
+        verdict: "risky"
+        chapters: chapters
+        narrated_sha: DEMO_HEAD_SHA_V1
+        dropped_refs: []
+    }
+
+    let done: Vec<str> = [
+        "Replaced `findByToken` with SHA-256 hash lookup in `SessionStore`",
+        "Implemented RFC 7636 verifier length guard and S256 digest check",
+        "Bumped `jose` to 5.9.6 in lockfile",
+    ]
+    let wip: Vec<str> = [
+        "Making `markUsed` + `insertToken` atomic under concurrent refresh traffic",
+        "Switching PKCE challenge comparison to `timingSafeEqual`",
+    ]
+    let not_started: Vec<str> = ["Migration note for invalidating legacy plaintext refresh tokens"]
+
+    let alternatives: Vec<str> = ["Grace-window reuse (postponed via reuseGraceWindowMs: 0)"]
+    let decisions: Vec<dad.RecapDecision> = [
+        dad.RecapDecision {
+            decision: "Revoke the entire token family immediately when any used refresh token is replayed."
+            reason: "Prevents an attacker and legitimate user from holding parallel valid chains after theft."
+            source: dad.RecapDecisionSource { source_type: "issue", ref_str: "#389" }
+            alternatives_ruled_out: .Some(alternatives)
+        },
+        dad.RecapDecision {
+            decision: "Store SHA-256 digests instead of raw opaque tokens."
+            reason: "Read-only database compromise can no longer replay active refresh tokens."
+            source: dad.RecapDecisionSource { source_type: "commit", ref_str: "9988776" }
+            alternatives_ruled_out: .None
+        },
+    ]
+
+    let blockers: Vec<dad.RecapBlocker> = [
+        dad.RecapBlocker {
+            issue: "Concurrent refresh requests can both pass `usedAt !== null` check."
+            evidence: "src/sessions/refresh.ts:26 awaits `markUsed` separately after `findByTokenHash`."
+            blocker_type: "review-question"
+        },
+    ]
+
+    let core_files: Vec<str> = ["src/sessions/refresh.ts", "src/sessions/store.ts", "src/oauth/pkce.ts"]
+    let touchpoints: Vec<str> = ["SessionStore adapters", "OAuth callback token exchange", "DEFAULT_AUTH_CONFIG"]
+
+    let how_to_help: Vec<dad.RecapHelpSuggestion> = [
+        dad.RecapHelpSuggestion {
+            suggestion: "Approve atomic compare-and-set contract on `SessionStore.markUsedIfUnused`."
+            why: "Unblocks the P0 race fix and lets Mira add the concurrent refresh regression test."
+        },
+        dad.RecapHelpSuggestion {
+            suggestion: "Confirm whether zero-grace family revocation is safe for mobile retry storms."
+            why: "DEFAULT_AUTH_CONFIG sets `reuseGraceWindowMs: 0`, which is outside the narrated chapters."
+        },
+    ]
+
+    let recap = dad.RecapDocument {
+        goal: "Eliminate plaintext refresh token persistence and close #389 by revoking compromised token families on replay while adding PKCE S256 verification."
+        state_of_play: dad.RecapStateOfPlay { done: done, wip: wip, not_started: not_started }
+        decisions: decisions
+        blockers: blockers
+        mental_model: dad.RecapMentalModel {
+            core_files: core_files
+            touchpoints: touchpoints
+            sketch: "Client token -> sha256 -> findByTokenHash -> [usedAt? revokeFamily : markUsed -> insertToken]"
+        }
+        how_to_help: how_to_help
+    }
+
+    let prompts: Vec<dad.TracePrompt> = [
+        dad.TracePrompt {
+            text: "Implement rotating refresh tokens for #389 using sha256 token hashes and revoke the whole family on reuse."
+            verified: true
+            truncated: .None
+        },
+        dad.TracePrompt {
+            text: "Add PKCE S256 verifier validation and clamp audit prune retention between 1 and 365 days."
+            verified: true
+            truncated: .Some(false)
+        },
+        dad.TracePrompt {
+            text: "UNVERIFIED PROMPT THAT MUST NEVER BE DISPLAYED IN UI"
+            verified: false
+            truncated: .None
+        },
+    ]
+
+    let traces: Vec<dad.TraceSessionSummary> = [
+        dad.TraceSessionSummary {
+            session_id: "sess-demo-412"
+            agent: "claude"
+            started_at: "2026-12-24T12:45:00.000Z"
+            ended_at: .Some("2026-12-24T14:12:00.000Z")
+            prompts: prompts
+            cwd: .Some("/work/authkit-node")
+        },
+    ]
+
+    DemoBundle { snapshot: snapshot, review: review, story: story, recap: recap, traces: traces }
+}
+
+/// The simulated live GitHub sync events the demo TUI offers, in hotkey order 1-5.
+pub fn demo_simulated_events() -> Vec<DemoSimEvent> {
+    [
+        DemoSimEvent {
+            label: "Incoming reply from @mira on thread #101"
+            kind: "comment"
+            summary: "Good catch - I am wrapping markUsed + insertToken in a single SQL transaction now."
+        },
+        DemoSimEvent {
+            label: "CI unit-tests failure + GraphQL resolve thread #102"
+            kind: "checks"
+            summary: "FAIL src/sessions/refresh.test.ts: concurrent refresh race returned 2 tokens"
+        },
+        DemoSimEvent {
+            label: "New head push: shift Ch1 lines, edit Ch2, drop Ch4 ref"
+            kind: "push"
+            summary: "fix(oauth): use timingSafeEqual for PKCE and drop unused prune helper"
+        },
+        DemoSimEvent {
+            label: "Simulate GitHub sync error"
+            kind: "sync-error"
+            summary: "GitHub API 503 Service Unavailable during background sync"
+        },
+        DemoSimEvent {
+            label: "Trigger clean manual recovery sync"
+            kind: "sync"
+            summary: "Sync live GitHub state now"
+        },
+    ]
+}

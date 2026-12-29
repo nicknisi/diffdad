@@ -1,0 +1,1199 @@
+namespace dad.backends
+
+// Port of packages/tui/src/backends.ts plus the model-invocation half of
+// packages/tui/src/review-engine/backends.ts.
+//
+// Every CLI subprocess is launched with dad.proc.sanitized_env() so GH_TOKEN /
+// GITHUB_TOKEN / DIFFDAD_GITHUB_TOKEN can never leak into a model session.
+
+pub const DEFAULT_ANTHROPIC_MODEL: str = "claude-sonnet-4-6"
+pub const DEFAULT_OPENAI_MODEL: str = "gpt-5.4"
+pub const DEFAULT_PI_THINKING: str = "medium"
+pub const DEFAULT_MAX_TOOL_TURNS: u64 = 10
+
+const SESSION_TIMEOUT_SECS: u64 = 300
+const ANTHROPIC_MAX_TOKENS: u64 = 4096
+const ERROR_SNIPPET_LEN: u64 = 240
+
+const TOOL_BUDGET_STEER: str = "Tool call budget reached. Do not call any more tools. Synthesize all confirmed findings from what you have already read and reply now with the complete final JSON only."
+
+const DIRECT_SYSTEM_PROMPT: str = "You are a read-only code reviewer. Follow the instructions in the user prompt carefully and reply with the exact JSON requested."
+
+// --- Types ---
+
+@derive(Eq)
+pub struct BackendDoctorEntry {
+    pub name: str
+    pub available: bool
+    pub detail: str
+}
+
+@derive(Eq)
+pub struct DoctorBackendsResult {
+    pub detected: Option<str>
+    pub entries: Vec<BackendDoctorEntry>
+}
+
+@derive(Eq)
+pub struct ModelRequest {
+    pub backend: str
+    pub prompt: str
+    pub system: str
+    pub cwd: str
+    pub model: Option<str> = .None
+    pub thinking: Option<str> = .None
+    pub tools: Vec<str> = []
+    pub max_tool_turns: u64 = 10
+    pub timeout_secs: u64 = 300
+}
+
+@derive(Eq)
+pub struct ModelReply {
+    pub text: str
+    pub backend: str
+    pub model: Option<str> = .None
+}
+
+// Parse outcome shared by the claude and codex JSON readers.
+struct ParsedReply {
+    text: Option<str> = .None
+    failure: Option<str> = .None
+    model: Option<str> = .None
+}
+
+// `{"id": "...", "type": "prompt|steer|abort", "message": "..."}` on pi's RPC stdin.
+@derive(std.Json)
+struct PiRpcCommand {
+    id: str
+    @std.Json(rename: "type")
+    kind: str
+    @std.Json(omit_empty: true)
+    message: Option<str> = .None
+}
+
+@derive(std.Json)
+struct JsonMessage {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+struct AnthropicBody {
+    model: str
+    @std.Json(rename: "max_tokens")
+    max_tokens: u64
+    @std.Json(omit_empty: true)
+    system: Option<str> = .None
+    messages: Vec<JsonMessage>
+}
+
+@derive(std.Json)
+struct OpenAiBody {
+    model: str
+    messages: Vec<JsonMessage>
+}
+
+// --- Backend choice helpers ---
+
+pub fn is_valid_backend_choice(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    low == "auto"
+        || low == "pi"
+        || low == "claude"
+        || low == "codex"
+        || low == "anthropic"
+        || low == "openai"
+}
+
+/// Normalizes a `--backend` value; rejects anything that is not auto/pi/claude/codex/anthropic/openai.
+pub fn parse_backend(raw: str) -> str fails { dad.DadError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.len() == 0 {
+        fail dad.dad_err("--backend cannot be empty")
+    }
+    if !is_valid_backend_choice(low) {
+        fail dad.dad_err("--backend must be auto or one of pi, claude, codex, anthropic, openai, not \"${raw}\"")
+    }
+    low
+}
+
+fn env_nonempty(name: str) -> Option<str> needs { std.sys.Env } {
+    let raw = match std.sys.Env.var(name) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+fn missing_cli_hint(command: str) -> str {
+    if command == "pi" {
+        return "could not find `pi` on PATH. Install it with `npm install -g @earendil-works/pi-coding-agent` and run `pi /login`, or use another backend (`--backend claude|codex|anthropic|openai`)."
+    }
+    if command == "claude" {
+        return "could not find `claude` (Claude Code CLI) on PATH. Install Claude Code and sign in, or use another backend (`--backend pi|codex|anthropic|openai`)."
+    }
+    "could not find `codex` (OpenAI Codex CLI) on PATH. Install Codex CLI and sign in, or use another backend (`--backend pi|claude|anthropic|openai`)."
+}
+
+fn no_backend_message() -> str {
+    "no model backend found. Configure one of:\n  - Direct API (no extra CLI): export ANTHROPIC_API_KEY=... or export OPENAI_API_KEY=...\n  - Claude Code subscription:  install `claude` and sign in\n  - Codex CLI subscription:    install `codex` and sign in\n  - Pi CLI:                    npm install -g @earendil-works/pi-coding-agent && pi /login"
+}
+
+/// Resolves auto or an explicit backend name against the environment and installed CLIs.
+pub fn resolve_backend(choice: str) -> str needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
+    let low = std.text.ascii_lower_str(choice.trim())
+    let picked = if low.len() == 0 { "auto" } else { low.clone() }
+
+    if picked != "auto" {
+        if picked == "anthropic" {
+            if env_nonempty("ANTHROPIC_API_KEY") is .None {
+                fail dad.dad_err("backend \"anthropic\" requires ANTHROPIC_API_KEY to be set")
+            }
+            return "anthropic"
+        }
+        if picked == "openai" {
+            if env_nonempty("OPENAI_API_KEY") is .None {
+                if env_nonempty("OPENAI_BASE_URL") is .None {
+                    fail dad.dad_err("backend \"openai\" requires OPENAI_API_KEY (or OPENAI_BASE_URL for local endpoints)")
+                }
+            }
+            return "openai"
+        }
+        if picked == "pi" || picked == "claude" || picked == "codex" {
+            if !dad.proc.command_exists(picked) {
+                fail dad.dad_err(missing_cli_hint(picked))
+            }
+            return picked.clone()
+        }
+        fail dad.dad_err("backend must be auto or one of pi, claude, codex, anthropic, openai")
+    }
+
+    if dad.proc.command_exists("pi") {
+        return "pi"
+    }
+    if dad.proc.command_exists("claude") {
+        return "claude"
+    }
+    if dad.proc.command_exists("codex") {
+        return "codex"
+    }
+    if env_nonempty("ANTHROPIC_API_KEY") is .Some(_) {
+        return "anthropic"
+    }
+    if env_nonempty("OPENAI_API_KEY") is .Some(_) {
+        return "openai"
+    }
+    if env_nonempty("OPENAI_BASE_URL") is .Some(_) {
+        return "openai"
+    }
+    fail dad.dad_err(no_backend_message())
+}
+
+// --- Doctor ---
+
+pub fn doctor_backends() -> DoctorBackendsResult needs { std.sys.Env, std.sys.Fs } {
+    let entries: Vec<BackendDoctorEntry> = []
+
+    let pi_ok = dad.proc.command_exists("pi")
+    entries.push(BackendDoctorEntry {
+        name: "pi"
+        available: pi_ok
+        detail: if pi_ok { "CLI on PATH" } else { "not found on PATH" }
+    })
+    let claude_ok = dad.proc.command_exists("claude")
+    entries.push(BackendDoctorEntry {
+        name: "claude"
+        available: claude_ok
+        detail: if claude_ok { "CLI on PATH" } else { "not found on PATH" }
+    })
+    let codex_ok = dad.proc.command_exists("codex")
+    entries.push(BackendDoctorEntry {
+        name: "codex"
+        available: codex_ok
+        detail: if codex_ok { "CLI on PATH" } else { "not found on PATH" }
+    })
+
+    let anthropic_ok = env_nonempty("ANTHROPIC_API_KEY") is .Some(_)
+    entries.push(BackendDoctorEntry {
+        name: "anthropic"
+        available: anthropic_ok
+        detail: if anthropic_ok { "ANTHROPIC_API_KEY set" } else { "ANTHROPIC_API_KEY unset" }
+    })
+    let openai_ok = env_nonempty("OPENAI_API_KEY") is .Some(_)
+    entries.push(BackendDoctorEntry {
+        name: "openai"
+        available: openai_ok
+        detail: if openai_ok { "OPENAI_API_KEY set" } else { "OPENAI_API_KEY unset" }
+    })
+
+    let detected: Option<str> = (try resolve_backend("auto")).ok()
+    DoctorBackendsResult { detected: detected, entries: entries }
+}
+
+// --- JSON helpers ---
+
+fn head_of(s: str, n: u64) -> str {
+    if s.len() <= n {
+        return s.clone()
+    }
+    let bytes: [u8] = s
+    let cut = n
+    while cut > 0 && (bytes[cut] & 0xC0u8) == 0x80u8 {
+        cut = cut - 1
+    }
+    s[..cut].clone()
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let out = s.trim()
+    while out.len() > 0 && out.ends_with("/") {
+        out = out[..out.len() - 1].clone()
+    }
+    out.clone()
+}
+
+fn json_object_ok(text: str) -> bool {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || !trimmed.starts_with("{") {
+        return false
+    }
+    let span = first_balanced_object(trimmed)
+    let .Some(obj) = span else { return false }
+    if obj.len() != trimmed.len() {
+        return false
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let kind = cursor.kind() catch { std.json.Bad { .. } => return false }
+    kind == .Object
+}
+
+fn json_root_str(text: str, key: str) -> Option<str> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    cursor.opt_str(key) catch { std.json.Bad { .. } => .None }
+}
+
+fn fenced_json(text: str) -> Option<str> {
+    let open_opt = (try text.find("```")).ok()
+    let .Some(open_rel) = open_opt else { return .None }
+    let after_open = open_rel + 3
+    let rest: view str = text[after_open..]
+    let nl_opt = (try rest.find("\n")).ok()
+    let body_start = match nl_opt {
+        .Some(nl) => after_open + nl + 1
+        .None => after_open
+    }
+    if body_start > text.len() {
+        return .None
+    }
+    let body: view str = text[body_start..]
+    let close_opt = (try body.find("```")).ok()
+    let .Some(close_rel) = close_opt else { return .None }
+    let inner = body[..close_rel].trim()
+    if inner.len() == 0 {
+        return .None
+    }
+    .Some(inner.clone())
+}
+
+fn first_balanced_object(text: str) -> Option<str> {
+    let bytes: [u8] = text
+    let start: Option<u64> = .None
+    let depth: u64 = 0
+    let in_string = false
+    let escaped = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '"' {
+                in_string = false
+            }
+        } else if b == '"' {
+            in_string = true
+        } else if b == '{' {
+            if start is .None {
+                start = .Some(i)
+            }
+            depth = depth + 1
+        } else if b == '}' {
+            if start is .Some(st) {
+                depth = depth - 1
+                if depth == 0 {
+                    return .Some(text[st..i + 1].clone())
+                }
+            }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Pulls a JSON object out of a model reply: a fenced ```json block first, then the
+/// whole trimmed reply, then the first balanced `{...}` span.
+pub fn extract_json_object(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let fenced = fenced_json(trimmed)
+    if fenced is .Some(f) {
+        if json_object_ok(f) {
+            return .Some(f.clone())
+        }
+    }
+    if json_object_ok(trimmed) {
+        return .Some(trimmed.clone())
+    }
+    let balanced = first_balanced_object(trimmed)
+    if balanced is .Some(b) {
+        if json_object_ok(b) {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+// --- pi argument + reply handling ---
+
+/// Isolation flags for every pi invocation. `--system-prompt ""` and
+/// `--append-system-prompt ""` stop pi from loading SYSTEM.md / APPEND_SYSTEM.md
+/// from the user's settings or from the repository under review.
+pub fn pi_common_args(model: Option<str>, thinking: Option<str>, tools: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "--no-session",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-context-files",
+        "--system-prompt",
+        "",
+        "--append-system-prompt",
+        "",
+        "--no-mcp",
+        "--no-approve",
+    ]
+    if tools.len() > 0 {
+        out.push("--tools")
+        out.push(std.text.join(tools, ","))
+    } else {
+        out.push("--no-tools")
+    }
+    if model is .Some(m) {
+        let t = m.trim()
+        if t.len() > 0 {
+            out.push("--model")
+            out.push(t.clone())
+        }
+    }
+    out.push("--thinking")
+    let level = match thinking {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 { t.clone() } else { DEFAULT_PI_THINKING }
+        }
+        .None => DEFAULT_PI_THINKING
+    }
+    out.push(level)
+    out
+}
+
+fn pi_event_type(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let kind = cursor.opt_str("type") catch { std.json.Bad { .. } => .None }
+    let .Some(k) = kind else { return .None }
+    .Some(k.clone())
+}
+
+fn pi_assistant_has_tool_call(line: str) -> bool {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let message_o = cursor.opt_field("message") catch { std.json.Bad { .. } => .None }
+    let .Some(message) = message_o else { return false }
+    let role = message.opt_str("role") catch { std.json.Bad { .. } => .None }
+    let is_assistant = match role {
+        .Some(r) => r == "assistant"
+        .None => false
+    }
+    if !is_assistant {
+        return false
+    }
+    let content_o = message.opt_field("content") catch { std.json.Bad { .. } => .None }
+    let .Some(content) = content_o else { return false }
+    loop {
+        let elem = content.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(part) = elem else { break }
+        let ptype = part.opt_str("type") catch { std.json.Bad { .. } => .None }
+        let is_call = match ptype {
+            .Some(v) => v == "toolCall"
+            .None => false
+        }
+        if is_call {
+            return true
+        }
+    }
+    false
+}
+
+fn pi_prompt_rejected(line: str) -> bool {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return false
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let kind = cursor.opt_str("type") catch { std.json.Bad { .. } => .None }
+    let .Some(k) = kind else { return false }
+    if k != "response" {
+        return false
+    }
+    let command = cursor.opt_str("command") catch { std.json.Bad { .. } => .None }
+    let is_prompt = match command {
+        .Some(c) => c == "prompt"
+        .None => false
+    }
+    if !is_prompt {
+        return false
+    }
+    let success = cursor.opt_bool("success") catch { std.json.Bad { .. } => .None }
+    match success {
+        .Some(v) => !v
+        .None => false
+    }
+}
+
+fn pi_reply_text(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let content_o = cursor.opt_field("message") catch { std.json.Bad { .. } => .None }
+    let .Some(message) = content_o else { return .None }
+    let content_arr_o = message.opt_field("content") catch { std.json.Bad { .. } => .None }
+    let .Some(content) = content_arr_o else { return .None }
+    let parts = ""
+    loop {
+        let elem = content.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(part) = elem else { break }
+        let ptype = part.opt_str("type") catch { std.json.Bad { .. } => .None }
+        let is_text = match ptype {
+            .Some(v) => v == "text"
+            .None => false
+        }
+        if is_text {
+            let txt = part.opt_str("text") catch { std.json.Bad { .. } => .None }
+            if txt is .Some(t) {
+                parts.push(t)
+            }
+        }
+    }
+    if parts.trim().len() == 0 {
+        return .None
+    }
+    .Some(parts)
+}
+
+fn pi_reply_model(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let message_o = cursor.opt_field("message") catch { std.json.Bad { .. } => .None }
+    let .Some(message) = message_o else { return .None }
+    let provider = message.opt_str("provider") catch { std.json.Bad { .. } => .None }
+    let model = message.opt_str("model") catch { std.json.Bad { .. } => .None }
+    let .Some(m) = model else { return .None }
+    match provider {
+        .Some(p) => .Some("${p}/${m}")
+        .None => .Some(m.clone())
+    }
+}
+
+/// Last non-error assistant text of `pi -p --mode json` (or RPC) stdout, plus
+/// the reported provider/model of that turn.
+pub fn parse_pi_json_reply(stdout: str) -> (str, Option<str>) {
+    let text = ""
+    let model: Option<str> = .None
+    for line in stdout.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("{") {
+            continue
+        }
+        let kind = pi_event_type(trimmed)
+        let .Some(k) = kind else { continue }
+        if k != "message_end" {
+            continue
+        }
+        // A turn that stopped on an error never carries a usable reply; pi retries
+        // failed model calls itself, so only the last successful turn wins.
+        let bytes: [u8] = trimmed
+        let cursor = std.json.Cursor.new(bytes)
+        let message_o = cursor.opt_field("message") catch { std.json.Bad { .. } => .None }
+        let .Some(message) = message_o else { continue }
+        let role = message.opt_str("role") catch { std.json.Bad { .. } => .None }
+        let is_assistant = match role {
+            .Some(r) => r == "assistant"
+            .None => false
+        }
+        if !is_assistant {
+            continue
+        }
+        let stop = message.opt_str("stopReason") catch { std.json.Bad { .. } => .None }
+        let failed = match stop {
+            .Some(s) => s == "error"
+            .None => false
+        }
+        if failed {
+            continue
+        }
+        let turn_text = pi_reply_text(trimmed)
+        if turn_text is .Some(t) {
+            text = t.clone()
+            model = pi_reply_model(trimmed)
+        }
+    }
+    (text, model)
+}
+
+// --- claude / codex argument builders ---
+
+priv fn claude_effort(thinking: Option<str>) -> Option<str> {
+    let raw = match thinking {
+        .Some(v) => v.trim().clone()
+        .None => return .None
+    }
+    let low = std.text.ascii_lower_str(raw)
+    if low.len() == 0 {
+        return .None
+    }
+    if low == "minimal" {
+        return .Some("low")
+    }
+    if low == "low" || low == "medium" || low == "high" || low == "xhigh" || low == "max" {
+        return .Some(low.clone())
+    }
+    .None
+}
+
+priv fn codex_effort(thinking: Option<str>) -> Option<str> {
+    let raw = match thinking {
+        .Some(v) => v.trim().clone()
+        .None => return .None
+    }
+    let low = std.text.ascii_lower_str(raw)
+    if low == "minimal" || low == "low" {
+        return .Some("low")
+    }
+    if low == "medium" {
+        return .Some("medium")
+    }
+    if low == "high" {
+        return .Some("high")
+    }
+    if low == "xhigh" || low == "max" {
+        return .Some("xhigh")
+    }
+    .None
+}
+
+priv fn claude_args(model: Option<str>, thinking: Option<str>, tools: Vec<str>, system: str) -> Vec<str> {
+    let tools_csv = if tools.len() > 0 { std.text.join(tools, ",") } else { "" }
+    let system_prompt = if system.trim().len() > 0 { system.clone() } else { DIRECT_SYSTEM_PROMPT }
+    let out: Vec<str> = [
+        "-p",
+        "--output-format",
+        "json",
+        "--no-session-persistence",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--permission-mode",
+        "dontAsk",
+        "--system-prompt",
+        system_prompt,
+        "--tools",
+        tools_csv.clone(),
+    ]
+    if tools_csv.len() > 0 {
+        out.push("--allowedTools")
+        out.push(tools_csv.clone())
+    }
+    if model is .Some(m) {
+        let t = m.trim()
+        if t.len() > 0 {
+            out.push("--model")
+            out.push(t.clone())
+        }
+    }
+    let effort = claude_effort(thinking)
+    if effort is .Some(e) {
+        out.push("--effort")
+        out.push(e.clone())
+    }
+    out
+}
+
+priv fn codex_args(model: Option<str>, thinking: Option<str>, cwd: str) -> Vec<str> {
+    let out: Vec<str> = [
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "-c",
+        "project_doc_max_bytes=0",
+        "--json",
+        "--color",
+        "never",
+        "--skip-git-repo-check",
+    ]
+    if cwd.len() > 0 {
+        out.push("-C")
+        out.push(cwd.clone())
+    }
+    if model is .Some(m) {
+        let t = m.trim()
+        if t.len() > 0 {
+            out.push("-m")
+            out.push(t.clone())
+        }
+    }
+    let effort = codex_effort(thinking)
+    if effort is .Some(e) {
+        out.push("-c")
+        out.push("model_reasoning_effort=${e}")
+    }
+    out.push("-")
+    out
+}
+
+fn parse_claude_reply(stdout: str) -> ParsedReply {
+    let trimmed = stdout.trim()
+    if trimmed.len() == 0 {
+        return ParsedReply { failure: .Some("claude returned no output") }
+    }
+    let direct = claude_doc(trimmed)
+    if direct is .Some(p) {
+        return p.clone()
+    }
+    let lines = trimmed.split("\n")
+    let i = lines.len()
+    while i > 0 {
+        i = i - 1
+        let candidate = lines[i].trim()
+        if candidate.starts_with("{") {
+            let found = claude_doc(candidate)
+            if found is .Some(p) {
+                return p.clone()
+            }
+        }
+    }
+    ParsedReply { failure: .Some("claude returned invalid JSON output") }
+}
+
+fn claude_doc(text: str) -> Option<ParsedReply> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let kind = cursor.kind() catch { std.json.Bad { .. } => return .None }
+    if kind != .Object {
+        return .None
+    }
+    let is_error = cursor.opt_bool("is_error") catch { std.json.Bad { .. } => .None }
+    let subtype = cursor.opt_str("subtype") catch { std.json.Bad { .. } => .None }
+    let result = cursor.opt_str("result") catch { std.json.Bad { .. } => .None }
+    let model = cursor.opt_str("model") catch { std.json.Bad { .. } => .None }
+
+    let subtype_error = match subtype {
+        .Some(s) => s.starts_with("error")
+        .None => false
+    }
+    let failed = match is_error {
+        .Some(v) => v
+        .None => false
+    }
+    if failed || subtype_error {
+        let detail = match result {
+            .Some(r) => {
+                if r.trim().len() > 0 { r.clone() } else { "claude stopped with an error" }
+            }
+            .None => "claude stopped with an error"
+        }
+        return .Some(ParsedReply { text: .None, failure: .Some(detail), model: model })
+    }
+    let .Some(reply_text) = result else { return .None }
+    if reply_text.trim().len() == 0 {
+        return .None
+    }
+    .Some(ParsedReply { text: .Some(reply_text.clone()), failure: .None, model: model })
+}
+
+fn parse_codex_reply(stdout: str) -> ParsedReply {
+    let text: Option<str> = .None
+    let model: Option<str> = .None
+    let failure: Option<str> = .None
+    for line in stdout.split("\n") {
+        let trimmed = line.trim()
+        if !trimmed.starts_with("{") {
+            continue
+        }
+        let bytes: [u8] = trimmed
+        let cursor = std.json.Cursor.new(bytes)
+        let kind = cursor.opt_str("type") catch { std.json.Bad { .. } => .None }
+        let .Some(k) = kind else { continue }
+        if k == "error" {
+            failure = .Some(cursor.opt_str("message") catch { std.json.Bad { .. } => .None } ?? "codex stopped with an error")
+            continue
+        }
+        if k == "turn.failed" {
+            let err_o = cursor.opt_field("error") catch { std.json.Bad { .. } => .None }
+            let err_msg: Option<str> = match err_o {
+                .Some(e) => e.opt_str("message") catch { std.json.Bad { .. } => .None }
+                .None => .None
+            }
+            failure = .Some(err_msg ?? "codex turn failed")
+            continue
+        }
+        let line_model = cursor.opt_str("model") catch { std.json.Bad { .. } => .None }
+        if line_model is .Some(m) {
+            model = .Some(m.clone())
+        }
+        if k != "item.completed" {
+            continue
+        }
+        let item_o = cursor.opt_field("item") catch { std.json.Bad { .. } => .None }
+        let .Some(item) = item_o else { continue }
+        let item_type = item.opt_str("type") catch { std.json.Bad { .. } => .None }
+        let is_message = match item_type {
+            .Some(v) => v == "agent_message" || v == "assistant_message"
+            .None => false
+        }
+        if !is_message {
+            continue
+        }
+        let item_text = item.opt_str("text") catch { std.json.Bad { .. } => .None }
+        if item_text is .Some(t) {
+            text = .Some(t.clone())
+            failure = .None
+            let item_model = item.opt_str("model") catch { std.json.Bad { .. } => .None }
+            if item_model is .Some(m) {
+                model = .Some(m.clone())
+            }
+        }
+    }
+    ParsedReply { text: text, failure: failure, model: model }
+}
+
+// --- API reply readers ---
+
+fn anthropic_content_text(body: str) -> Option<str> {
+    let trimmed = body.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let content_o = cursor.opt_field("content") catch { std.json.Bad { .. } => .None }
+    let .Some(content) = content_o else { return .None }
+    let out = ""
+    loop {
+        let elem = content.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(block) = elem else { break }
+        let btype = block.opt_str("type") catch { std.json.Bad { .. } => .None }
+        let is_text = match btype {
+            .Some(v) => v == "text"
+            .None => false
+        }
+        if is_text {
+            let txt = block.opt_str("text") catch { std.json.Bad { .. } => .None }
+            if txt is .Some(t) {
+                out.push(t)
+            }
+        }
+    }
+    if out.trim().len() == 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+fn openai_content_text(body: str) -> Option<str> {
+    let trimmed = body.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let bytes: [u8] = trimmed
+    let cursor = std.json.Cursor.new(bytes)
+    let choices_o = cursor.opt_field("choices") catch { std.json.Bad { .. } => .None }
+    let .Some(choices) = choices_o else { return .None }
+    let first_o = choices.next_elem() catch { std.json.Bad { .. } => .None }
+    let .Some(first) = first_o else { return .None }
+    let message_o = first.opt_field("message") catch { std.json.Bad { .. } => .None }
+    let .Some(message) = message_o else { return .None }
+
+    let plain = message.opt_str("content") catch { std.json.Bad { .. } => .None }
+    if plain is .Some(s) {
+        if s.trim().len() > 0 {
+            return .Some(s.clone())
+        }
+    }
+    let parts_o = message.opt_field("content") catch { std.json.Bad { .. } => .None }
+    let .Some(parts) = parts_o else { return .None }
+    let out = ""
+    loop {
+        let elem = parts.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(part) = elem else { break }
+        let txt = part.opt_str("text") catch { std.json.Bad { .. } => .None }
+        if txt is .Some(t) {
+            out.push(t)
+        }
+    }
+    if out.trim().len() == 0 {
+        return .None
+    }
+    .Some(out)
+}
+
+// --- Model resolution ---
+
+fn resolve_model_name(explicit: Option<str>, env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    if explicit is .Some(m) {
+        let t = m.trim()
+        if t.len() > 0 {
+            return t.clone()
+        }
+    }
+    let from_env = env_nonempty(env_name)
+    if from_env is .Some(v) {
+        return v.clone()
+    }
+    fallback.clone()
+}
+
+// --- Subprocess runners ---
+
+fn run_pi_rpc(args: Vec<str>, cwd: str, prompt: str, max_tool_turns: u64, timeout_secs: u64) -> str needs { std.sys.Env, std.sys.Process } fails { dad.DadError } {
+    let cmd = std.sys.command("pi")
+    if cwd.len() > 0 {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let budget_ns = timeout_secs * 1_000_000_000
+    if budget_ns > 0 {
+        std.sys.timeout(mut cmd, budget_ns)
+    }
+    let full_cmd = std.sys.Command { env: .Some(dad.proc.sanitized_env()), ..cmd }
+    let child = std.sys.spawn_io(full_cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => fail dad.dad_err("Failed to spawn pi")
+    }
+
+    let transcript = std.bytes.Bytes.with_capacity(4096)
+    let pending = std.bytes.Bytes.with_capacity(256)
+    let prompt_cmd = std.json.encode(PiRpcCommand {
+        id: "prompt-1"
+        kind: "prompt"
+        message: .Some(prompt.clone())
+    })
+    let write_failed = false
+    child.write_all("${prompt_cmd}\n") catch {
+        std.sys.IoError { .. } => write_failed = true
+    }
+
+    let limit = if max_tool_turns == 0 { DEFAULT_MAX_TOOL_TURNS } else { max_tool_turns }
+    let tool_turns: u64 = 0
+    let steered = false
+    let hard_aborted = false
+    let prompt_failed = false
+    let done = write_failed
+    while !done {
+        let chunk = std.bytes.Bytes.new()
+        let n = child.read_stdout_some(mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 {
+            break
+        }
+        transcript.push_bytes(chunk.view_of())
+        let scanning = true
+        while scanning {
+            let newline: Option<u64> = .None
+            let j: u64 = 0
+            while j < pending.len() {
+                if pending.byte(j) == '\n' {
+                    newline = .Some(j)
+                    break
+                }
+                j = j + 1
+            }
+            let .Some(pos) = newline else {
+                scanning = false
+                continue
+            }
+            let line_opt = (try pending.to_str_range(0, pos)).ok()
+            let line: str = line_opt ?? ""
+            pending.consume(pos + 1)
+            if line.len() > 0 {
+                let kind = pi_event_type(line)
+                if kind is .Some(k) {
+                    if k == "agent_settled" {
+                        // The agent finished; close stdin and let the CLI exit.
+                        done = true
+                    } else if k == "response" {
+                        if pi_prompt_rejected(line) {
+                            prompt_failed = true
+                            done = true
+                        }
+                    } else if k == "message_end" {
+                        if pi_assistant_has_tool_call(line) {
+                            tool_turns = tool_turns + 1
+                            if tool_turns == limit && !steered {
+                                steered = true
+                                let steer_cmd = std.json.encode(PiRpcCommand {
+                                    id: "steer-1"
+                                    kind: "steer"
+                                    message: .Some(TOOL_BUDGET_STEER)
+                                })
+                                let _ = (try child.write_all("${steer_cmd}\n")).ok()
+                            } else if tool_turns > limit + 1 && !hard_aborted {
+                                hard_aborted = true
+                                let abort_cmd = std.json.encode(PiRpcCommand {
+                                    id: "abort-1"
+                                    kind: "abort"
+                                    message: .None
+                                })
+                                let _ = (try child.write_all("${abort_cmd}\n")).ok()
+                            }
+                        }
+                    }
+                }
+            }
+            if done {
+                scanning = false
+            }
+        }
+        if done {
+            child.close_stdin()
+        }
+    }
+    child.close_stdin()
+    let _ = (try child.close()).ok()
+    if write_failed {
+        fail dad.dad_err("Failed to send the prompt to pi")
+    }
+    if prompt_failed {
+        fail dad.dad_err("pi rejected the prompt")
+    }
+    match try transcript.into_str() {
+        .Ok(v) => v
+        .Err(std.Malformed { .. }) => ""
+    }
+}
+
+fn run_pi_session(req: ModelRequest, full_prompt: str, timeout_ns: u64, timeout_secs: u64) -> ModelReply needs { std.sys.Env, std.sys.Process } fails { dad.DadError } {
+    let common = pi_common_args(req.model, req.thinking, req.tools)
+    if req.tools.len() == 0 {
+        let args: Vec<str> = ["-p", "--mode", "json"]
+        for a in common {
+            args.push(a.clone())
+        }
+        let out = dad.proc.run_cmd_with_stdin("pi", args, req.cwd, .Some(dad.proc.sanitized_env()), full_prompt, timeout_ns)?
+        let ok = match out.status {
+            .Code { code } => code == 0
+            _ => false
+        }
+        if !ok {
+            fail dad.dad_err("pi exited non-zero: ${head_of(out.stderr.trim(), ERROR_SNIPPET_LEN)}")
+        }
+        let (text, model) = parse_pi_json_reply(out.stdout)
+        if text.trim().len() == 0 {
+            fail dad.dad_err("pi gave no reply")
+        }
+        return ModelReply { text: text, backend: "pi", model: model }
+    }
+    let args: Vec<str> = ["--mode", "rpc"]
+    for a in common {
+        args.push(a.clone())
+    }
+    let stdout = run_pi_rpc(args, req.cwd, full_prompt, req.max_tool_turns, timeout_secs)?
+    let (text, model) = parse_pi_json_reply(stdout)
+    if text.trim().len() == 0 {
+        fail dad.dad_err("pi gave no reply")
+    }
+    ModelReply { text: text, backend: "pi", model: model }
+}
+
+fn run_claude_session(req: ModelRequest, full_prompt: str, timeout_ns: u64) -> ModelReply needs { std.sys.Env, std.sys.Process } fails { dad.DadError } {
+    let args = claude_args(req.model, req.thinking, req.tools, req.system)
+    let out = dad.proc.run_cmd_with_stdin("claude", args, req.cwd, .Some(dad.proc.sanitized_env()), full_prompt, timeout_ns)?
+    let ok = match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !ok {
+        fail dad.dad_err("claude exited non-zero: ${head_of(out.stderr.trim(), ERROR_SNIPPET_LEN)}")
+    }
+    let parsed = parse_claude_reply(out.stdout)
+    if parsed.failure is .Some(f) {
+        fail dad.dad_err(f)
+    }
+    let .Some(text) = parsed.text else { fail dad.dad_err("claude gave no reply") }
+    ModelReply { text: text, backend: "claude", model: parsed.model }
+}
+
+fn run_codex_session(req: ModelRequest, full_prompt: str, timeout_ns: u64) -> ModelReply needs { std.sys.Env, std.sys.Process } fails { dad.DadError } {
+    let args = codex_args(req.model, req.thinking, req.cwd)
+    let out = dad.proc.run_cmd_with_stdin("codex", args, req.cwd, .Some(dad.proc.sanitized_env()), full_prompt, timeout_ns)?
+    let ok = match out.status {
+        .Code { code } => code == 0
+        _ => false
+    }
+    if !ok {
+        fail dad.dad_err("codex exited non-zero: ${head_of(out.stderr.trim(), ERROR_SNIPPET_LEN)}")
+    }
+    let parsed = parse_codex_reply(out.stdout)
+    if parsed.failure is .Some(f) {
+        fail dad.dad_err(f)
+    }
+    let .Some(text) = parsed.text else { fail dad.dad_err("codex gave no reply") }
+    ModelReply { text: text, backend: "codex", model: parsed.model }
+}
+
+fn run_anthropic_session(req: ModelRequest, timeout_secs: u64) -> ModelReply needs { std.sys.Env, dad.proc.HttpClient } fails { dad.DadError } {
+    let api_key = match env_nonempty("ANTHROPIC_API_KEY") {
+        .Some(v) => v
+        .None => fail dad.dad_err("backend \"anthropic\" requires ANTHROPIC_API_KEY to be set")
+    }
+    let base = match env_nonempty("ANTHROPIC_BASE_URL") {
+        .Some(v) => trim_trailing_slashes(v)
+        .None => "https://api.anthropic.com"
+    }
+    let model = resolve_model_name(req.model, "ANTHROPIC_MODEL", DEFAULT_ANTHROPIC_MODEL)
+    let system_text = if req.system.trim().len() > 0 { req.system.clone() } else { DIRECT_SYSTEM_PROMPT }
+    let messages: Vec<JsonMessage> = [JsonMessage { role: "user", content: req.prompt.clone() }]
+    let payload = std.json.encode(AnthropicBody {
+        model: model.clone()
+        max_tokens: ANTHROPIC_MAX_TOKENS
+        system: .Some(system_text)
+        messages: messages
+    })
+    let headers: Vec<dad.proc.HttpHeader> = [
+        dad.proc.HttpHeader { name: "Content-Type", value: "application/json" },
+        dad.proc.HttpHeader { name: "x-api-key", value: api_key.clone() },
+        dad.proc.HttpHeader { name: "anthropic-version", value: "2023-06-01" },
+    ]
+    let request = dad.proc.HttpRequest {
+        method: "POST"
+        url: "${base}/v1/messages"
+        headers: headers
+        body: .Some(payload)
+        timeout_secs: timeout_secs
+    }
+    let response = dad.proc.HttpClient.send(request)?
+    if response.status < 200 || response.status >= 300 {
+        fail dad.dad_err("Anthropic API ${response.status}: ${head_of(response.body.trim(), ERROR_SNIPPET_LEN)}")
+    }
+    let text_opt = anthropic_content_text(response.body)
+    let .Some(text) = text_opt else { fail dad.dad_err("Anthropic API returned empty content") }
+    let reported = json_root_str(response.body, "model") ?? model.clone()
+    ModelReply { text: text, backend: "anthropic", model: .Some(reported) }
+}
+
+fn run_openai_session(req: ModelRequest, timeout_secs: u64) -> ModelReply needs { std.sys.Env, dad.proc.HttpClient } fails { dad.DadError } {
+    let api_key = env_nonempty("OPENAI_API_KEY")
+    let custom_base = env_nonempty("OPENAI_BASE_URL")
+    if api_key is .None {
+        if custom_base is .None {
+            fail dad.dad_err("backend \"openai\" requires OPENAI_API_KEY (or OPENAI_BASE_URL for local endpoints)")
+        }
+    }
+    let base = match custom_base {
+        .Some(v) => trim_trailing_slashes(v)
+        .None => "https://api.openai.com/v1"
+    }
+    let model = resolve_model_name(req.model, "OPENAI_MODEL", DEFAULT_OPENAI_MODEL)
+    let system_text = if req.system.trim().len() > 0 { req.system.clone() } else { DIRECT_SYSTEM_PROMPT }
+    let messages: Vec<JsonMessage> = [
+        JsonMessage { role: "system", content: system_text },
+        JsonMessage { role: "user", content: req.prompt.clone() },
+    ]
+    let payload = std.json.encode(OpenAiBody { model: model.clone(), messages: messages })
+    let headers: Vec<dad.proc.HttpHeader> = []
+    headers.push(dad.proc.HttpHeader { name: "Content-Type", value: "application/json" })
+    if api_key is .Some(k) {
+        headers.push(dad.proc.HttpHeader { name: "Authorization", value: "Bearer ${k}" })
+    }
+    let request = dad.proc.HttpRequest {
+        method: "POST"
+        url: "${base}/chat/completions"
+        headers: headers
+        body: .Some(payload)
+        timeout_secs: timeout_secs
+    }
+    let response = dad.proc.HttpClient.send(request)?
+    if response.status < 200 || response.status >= 300 {
+        fail dad.dad_err("OpenAI API ${response.status}: ${head_of(response.body.trim(), ERROR_SNIPPET_LEN)}")
+    }
+    let text_opt = openai_content_text(response.body)
+    let .Some(text) = text_opt else { fail dad.dad_err("OpenAI API returned empty content") }
+    let reported = json_root_str(response.body, "model") ?? model.clone()
+    ModelReply { text: text, backend: "openai", model: .Some(reported) }
+}
+
+/// Runs one isolated model session against the selected backend.
+pub fn run_model_session(req: ModelRequest) -> ModelReply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient } fails { dad.DadError } {
+    let backend = resolve_backend(req.backend)?
+    let timeout_secs = if req.timeout_secs == 0 { SESSION_TIMEOUT_SECS } else { req.timeout_secs }
+    let timeout_ns = timeout_secs * 1_000_000_000
+    let full_prompt = if req.system.trim().len() > 0 {
+        "${req.system}\n\n${req.prompt}"
+    } else {
+        req.prompt.clone()
+    }
+
+    if backend == "pi" {
+        return run_pi_session(req, full_prompt, timeout_ns, timeout_secs)?
+    }
+    if backend == "claude" {
+        return run_claude_session(req, full_prompt, timeout_ns)?
+    }
+    if backend == "codex" {
+        return run_codex_session(req, full_prompt, timeout_ns)?
+    }
+    if backend == "anthropic" {
+        return run_anthropic_session(req, timeout_secs)?
+    }
+    run_openai_session(req, timeout_secs)?
+}

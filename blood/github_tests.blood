@@ -1,0 +1,616 @@
+namespace dad.github
+
+// ---------------------------------------------------------------------------
+// Mock Http layer: a path+accept routed fake backing dad.proc.HttpClient.
+// ---------------------------------------------------------------------------
+
+priv struct MockRoute {
+    accept: str
+    path: str
+    status: u64
+    body: str
+}
+
+priv struct MockHttpState {
+    routes: Vec<MockRoute> = []
+    requests: Vec<str> = []
+}
+
+priv shareable service MockHttp {
+    fn reset();
+    fn route(accept: str, path: str, status: u64, body: str);
+    fn requests() -> Vec<str>;
+    fn respond(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse;
+}
+
+priv fn mock_header_value(headers: Vec<dad.proc.HttpHeader>, name: str) -> str {
+    let want = std.text.ascii_lower_str(name)
+    let i: u64 = 0
+    while i < headers.len() {
+        let h = headers[i]
+        if std.text.ascii_lower_str(h.name) == want {
+            return h.value.clone()
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn mock_url_target(url: str) -> str {
+    let start: u64 = 0
+    if (try url.find("://")).ok() is .Some(scheme_end) {
+        let after = scheme_end + 3
+        if (try url[after..].find("/")).ok() is .Some(rel) {
+            start = after + rel
+        } else {
+            start = url.len()
+        }
+    }
+    url[start..].clone()
+}
+
+priv fn mock_url_path(url: str) -> str {
+    let target = mock_url_target(url)
+    if (try target.find("?")).ok() is .Some(q) {
+        target[..q].clone()
+    } else {
+        target
+    }
+}
+
+priv layer MockHttpMem: MockHttp {
+    let state: std.sync.Shared<std.sync.Mutex<MockHttpState>> = std.sync.Shared.new_mutex(MockHttpState {})
+    fn reset() {
+        state.with_mutex(|mut s: MockHttpState| {
+            s.routes = []
+            s.requests = []
+        })
+    }
+    fn route(accept: str, path: str, status: u64, body: str) {
+        state.with_mutex(|mut s: MockHttpState| {
+            s.routes.push(MockRoute {
+                accept: accept.clone()
+                path: path.clone()
+                status
+                body: body.clone()
+            })
+        })
+    }
+    fn requests() -> Vec<str> {
+        state.with_mutex(|mut s: MockHttpState| -> Vec<str> { s.requests.clone() })
+    }
+    fn respond(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse {
+        let accept = mock_header_value(req.headers, "Accept")
+        let target = mock_url_path(req.url)
+        let logged = mock_url_target(req.url)
+        let payload = match req.body {
+            .Some(p) => p.clone()
+            .None => ""
+        }
+        state.with_mutex(|mut s: MockHttpState| -> dad.proc.HttpResponse {
+            s.requests.push("${req.method} ${logged} ${payload}")
+            let status: u64 = 0
+            let body = ""
+            let i: u64 = 0
+            while i < s.routes.len() {
+                let r = s.routes[i]
+                if status == 0u64 && r.path == target && r.status > 0u64 && (r.accept.len() == 0 || r.accept == accept) {
+                    status = r.status
+                    body = r.body.clone()
+                }
+                i += 1
+            }
+            if status > 0u64 {
+                dad.proc.HttpResponse { status, body, etag: .None }
+            } else {
+                dad.proc.HttpResponse { status: 404u64, body: "{\"message\":\"Not Found\"}", etag: .None }
+            }
+        })
+    }
+}
+
+priv layer MockHttpClient: dad.proc.HttpClient needs { MockHttp } {
+    fn send(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse fails { dad.DadError } {
+        MockHttp.respond(req)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+priv const SAMPLE_DIFF: str = "diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,3 +1,4 @@\n line one\n+added line\n line two\n line three\n"
+
+priv const METADATA_JSON: str = "{\"number\":7,\"title\":\"Add widget sync\",\"body\":\"Fixes #12\",\"state\":\"open\",\"draft\":true,\"merged\":false,\"html_url\":\"https://github.com/acme/widgets/pull/7\",\"user\":{\"login\":\"octocat\"},\"head\":{\"ref\":\"feature\",\"sha\":\"sha123\"},\"base\":{\"ref\":\"main\"},\"updated_at\":\"2024-05-02T10:00:00Z\",\"additions\":5,\"deletions\":2,\"changed_files\":1}"
+
+priv const REVIEW_COMMENTS_JSON: str = "[{\"id\":41,\"user\":{\"login\":\"rev\"},\"body\":\"needs a test\",\"created_at\":\"2024-05-02T11:30:00Z\",\"updated_at\":\"2024-05-02T11:30:00Z\",\"path\":\"src/app.ts\",\"line\":2,\"original_line\":2,\"side\":\"RIGHT\",\"start_line\":null,\"in_reply_to_id\":null}]"
+
+priv const ISSUE_COMMENTS_JSON: str = "[{\"id\":42,\"user\":{\"login\":\"octocat\"},\"body\":\"thanks\",\"created_at\":\"2024-05-02T12:00:00Z\",\"updated_at\":\"2024-05-02T12:00:00Z\"}]"
+
+priv const REVIEWS_JSON: str = "[{\"id\":901,\"user\":{\"login\":\"rev\"},\"state\":\"COMMENTED\",\"body\":\"earlier\",\"submitted_at\":\"2024-05-01T09:00:00Z\"},{\"id\":900,\"user\":{\"login\":\"rev\"},\"state\":\"APPROVED\",\"body\":\"looks good\",\"submitted_at\":\"2024-05-02T11:00:00Z\"},{\"id\":902,\"user\":{\"login\":\"other\"},\"state\":\"WEIRD\",\"body\":\"\",\"submitted_at\":\"2024-05-01T09:00:00Z\"}]"
+
+priv const COMMITS_JSON: str = "[{\"sha\":\"sha123\",\"author\":{\"login\":\"octocat\"},\"commit\":{\"message\":\"Add widget sync\\nwith more detail\",\"author\":{\"name\":\"Octo Cat\",\"date\":\"2024-05-02T09:00:00Z\"},\"committer\":{\"date\":\"2024-05-02T09:30:00Z\"}}}]"
+
+priv const CHECKS_JSON: str = "{\"check_runs\":[{\"id\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"success\"},{\"id\":2,\"name\":\"lint\",\"status\":\"completed\",\"conclusion\":\"mystery\"}]}"
+
+priv const THREADS_JSON: str = "{\"data\":{\"repository\":{\"pullRequest\":{\"reviewThreads\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[{\"id\":\"THREAD_1\",\"isResolved\":true,\"comments\":{\"nodes\":[{\"databaseId\":41}]}}]}}}}}"
+
+priv const TIMELINE_JSON: str = "[{\"event\":\"head_ref_force_pushed\",\"actor\":{\"login\":\"octocat\"},\"before_commit\":{\"sha\":\"aaa\"},\"after_commit\":{\"sha\":\"bbb\"},\"created_at\":\"2024-05-02T13:00:00Z\"},{\"event\":\"labeled\",\"actor\":{\"login\":\"octocat\"}}]"
+
+priv const LINKED_ISSUE_JSON: str = "{\"number\":12,\"title\":\"Widget bug\",\"state\":\"open\",\"html_url\":\"https://github.com/acme/widgets/issues/12\",\"body\":\"broken\"}"
+
+priv const POSTED_COMMENT_JSON: str = "{\"id\":555,\"user\":{\"login\":\"octocat\"},\"body\":\"nit: rename\",\"created_at\":\"2024-05-02T14:00:00Z\",\"updated_at\":\"2024-05-02T14:00:00Z\",\"path\":\"src/app.ts\",\"line\":2,\"side\":\"RIGHT\"}"
+
+priv const SUBMITTED_REVIEW_JSON: str = "{\"id\":901,\"user\":{\"login\":\"octocat\"},\"state\":\"APPROVED\",\"body\":\"Solid work\",\"submitted_at\":\"2024-05-02T15:00:00Z\"}"
+
+priv const RESOLVE_OK_JSON: str = "{\"data\":{\"resolveReviewThread\":{\"thread\":{\"id\":\"THREAD_1\",\"isResolved\":true}}}}"
+
+priv const GRAPHQL_ERRORS_JSON: str = "{\"errors\":[{\"message\":\"boom: cannot resolve\"}]}"
+
+priv const SEARCH_JSON: str = "{\"total_count\":1,\"items\":[{\"number\":7,\"title\":\"Add widget sync\",\"html_url\":\"https://github.com/acme/widgets/pull/7\",\"repository_url\":\"https://api.github.com/repos/acme/widgets\",\"draft\":false,\"state\":\"open\",\"user\":{\"login\":\"octocat\"},\"updated_at\":\"2024-05-02T10:00:00Z\"}]}"
+
+priv fn fixture_pr() -> dad.ParsedPrRef {
+    dad.ParsedPrRef { owner: "acme", repo: "widgets", number: 7u64 }
+}
+
+priv fn fixture_files() -> Vec<dad.DiffFile> {
+    dad.diff.parse_diff(SAMPLE_DIFF)
+}
+
+// ---------------------------------------------------------------------------
+// Token resolution
+// ---------------------------------------------------------------------------
+
+test "resolve_github_token prefers DIFFDAD_GITHUB_TOKEN over every fallback" {
+    let base = std.sys.EnvMap.from([
+        ("DIFFDAD_GITHUB_TOKEN", "dad-token"),
+        ("GH_TOKEN", "gh-token"),
+        ("GITHUB_TOKEN", "gh-token-2"),
+    ])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Process.Test } {
+        assert resolve_github_token()? == "dad-token"
+    }
+}
+
+test "resolve_github_token falls back through GH_TOKEN and GITHUB_TOKEN" {
+    let gh_only = std.sys.EnvMap.from([("GH_TOKEN", "  gh-token  ")])?
+    provide { std.sys.Env.Fixed(move gh_only), std.sys.Process.Test } {
+        assert resolve_github_token()? == "gh-token"
+    }
+    let gh_actions = std.sys.EnvMap.from([("GITHUB_TOKEN", "actions-token")])?
+    provide { std.sys.Env.Fixed(move gh_actions), std.sys.Process.Test } {
+        assert resolve_github_token()? == "actions-token"
+    }
+}
+
+test "resolve_github_token explains how to authenticate when nothing is set" {
+    let base = std.sys.EnvMap.from([("PATH", "/usr/bin")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Process.Test } {
+        match try resolve_github_token() {
+            .Ok(_) => fail dad.dad_err("expected token resolution to fail")
+            .Err(e) => {
+                assert e.message.contains("No GitHub token found")
+                assert e.message.contains("gh auth login")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsing helpers
+// ---------------------------------------------------------------------------
+
+test "normalize_range sorts multi-line endpoints and drops single-line starts" {
+    let single = normalize_range(5u64, "RIGHT", .Some(5u64), .None)
+    assert single.line == 5u64
+    assert single.side == "RIGHT"
+    assert single.start_line is .None
+
+    let ordered = normalize_range(10u64, "RIGHT", .Some(4u64), .None)
+    assert ordered.line == 10u64
+    assert ordered.start_line is .Some(start) && start == 4u64
+    assert ordered.start_side is .Some(start_side) && start_side == "RIGHT"
+
+    let swapped = normalize_range(4u64, "RIGHT", .Some(10u64), .Some("LEFT"))
+    assert swapped.line == 10u64
+    assert swapped.side == "LEFT"
+    assert swapped.start_line is .Some(sl) && sl == 4u64
+    assert swapped.start_side is .Some(ss) && ss == "RIGHT"
+}
+
+test "parse_pr_metadata maps the GitHub pull payload" {
+    let pr = parse_pr_metadata(METADATA_JSON, "acme", "widgets", 7u64)
+    assert pr.owner == "acme"
+    assert pr.repo == "widgets"
+    assert pr.number == 7u64
+    assert pr.title == "Add widget sync"
+    assert pr.body == "Fixes #12"
+    assert pr.state == "open"
+    assert pr.draft
+    assert pr.author == "octocat"
+    assert pr.branch == "feature"
+    assert pr.base == "main"
+    assert pr.head_sha == "sha123"
+    assert pr.additions == 5u64
+    assert pr.deletions == 2u64
+    assert pr.changed_files == 1u64
+    assert pr.url == "https://github.com/acme/widgets/pull/7"
+}
+
+test "parse_pr_metadata reports merged and closed states" {
+    let merged = parse_pr_metadata("{\"number\":3,\"state\":\"closed\",\"merged\":true}", "a", "b", 3u64)
+    assert merged.state == "merged"
+    assert !merged.draft
+    assert merged.url == "https://github.com/a/b/pull/3"
+    let closed = parse_pr_metadata("{\"number\":4,\"state\":\"closed\",\"merged\":false}", "a", "b", 4u64)
+    assert closed.state == "closed"
+}
+
+test "parse_reviews keeps only the latest valid review per user" {
+    let reviews = parse_reviews(REVIEWS_JSON)
+    assert reviews.len() == 1u64
+    let r = reviews[0]
+    assert r.user == "rev"
+    assert r.state == "APPROVED"
+    assert r.id == 900
+    assert r.body is .Some(body) && body == "looks good"
+}
+
+test "parse_commits keeps the first message line and committer date" {
+    let commits = parse_commits(COMMITS_JSON)
+    assert commits.len() == 1u64
+    let c = commits[0]
+    assert c.sha == "sha123"
+    assert c.message == "Add widget sync"
+    assert c.author == "Octo Cat"
+    assert c.date == "2024-05-02T09:30:00Z"
+}
+
+test "parse_checks drops unknown conclusions" {
+    let checks = parse_checks(CHECKS_JSON)
+    assert checks.len() == 2u64
+    assert checks[0].name == "build"
+    assert checks[0].conclusion is .Some(v) && v == "success"
+    assert checks[1].conclusion is .None
+}
+
+test "url_encode escapes query punctuation" {
+    assert url_encode("is:pr is:open label:bug") == "is%3Apr%20is%3Aopen%20label%3Abug"
+    assert url_encode("a-b_c.d~e") == "a-b_c.d~e"
+    assert url_encode("a/b") == "a%2Fb"
+}
+
+test "mock http fixtures parse with the real diff parser" {
+    let files = fixture_files()
+    assert files.len() == 1u64
+    assert files[0].file == "src/app.ts"
+    assert dad.diff.validate_comment_range(files, "src/app.ts", 2u64, "RIGHT", .None, .None) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Local git
+// ---------------------------------------------------------------------------
+
+priv fn git_run(dir: str, args: Vec<str>) -> str needs { std.sys.Process } fails { dad.DadError } {
+    dad.proc.run_cmd_ok("git", args, dir)?
+}
+
+test "fetch_local_git_snapshot diffs a real repository against its base" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-github-local")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let app = std.path.join(dir, "app.txt")
+        let _ = git_run(dir, ["init", "-q", "-b", "main", "."])?
+        dad.proc.write_atomic_str(app, "one\n")?
+        let _ = git_run(dir, ["add", "app.txt"])?
+        let _ = git_run(dir, ["-c", "user.name=Dad Tester", "-c", "user.email=dad@example.com", "commit", "-q", "-m", "Seed commit"])?
+        let _ = git_run(dir, ["checkout", "-q", "-b", "feature"])?
+        dad.proc.write_atomic_str(app, "one\ntwo\n")?
+        let _ = git_run(dir, ["add", "app.txt"])?
+        let _ = git_run(dir, ["-c", "user.name=Dad Tester", "-c", "user.email=dad@example.com", "commit", "-q", "-m", "Add widget line"])?
+
+        let snapshot = fetch_local_git_snapshot(dir, .Some("main"))?
+        assert snapshot.source == "local"
+        assert snapshot.pr.owner != ""
+        assert snapshot.pr.number == 0u64
+        assert snapshot.pr.branch == "feature"
+        assert snapshot.pr.base == "main"
+        assert snapshot.base_ref is .Some(base) && base == "main"
+        assert snapshot.viewer_login is .Some(viewer) && viewer == "local"
+        assert snapshot.pr.title == "Add widget line"
+        assert snapshot.files.len() == 1u64
+        assert snapshot.files[0].file == "app.txt"
+        assert snapshot.pr.additions >= 1u64
+        assert snapshot.pr.changed_files == 1u64
+        assert snapshot.commits.len() >= 1u64
+        assert snapshot.commits[0].message == "Add widget line"
+        assert snapshot.raw_diff.contains("+two")
+        assert snapshot.comments.len() == 0u64
+        assert snapshot.checks.len() == 0u64
+    }
+}
+
+test "fetch_local_git_snapshot refuses a directory that is not a repository" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-github-norepo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        match try fetch_local_git_snapshot(dir, .None) {
+            .Ok(_) => fail dad.dad_err("expected a non-repository to fail")
+            .Err(e) => assert e.message.contains("Not a git repository")
+        }
+    }
+}
+
+test "infer_repo_from_git reads the origin remote" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-github-remote")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let _ = git_run(dir, ["init", "-q", "."])?
+        let _ = git_run(dir, ["remote", "add", "origin", "git@github.com:acme/widgets.git"])?
+        match infer_repo_from_git(dir) {
+            .Some(slug) => {
+                assert slug.owner == "acme"
+                assert slug.repo == "widgets"
+            }
+            .None => fail dad.dad_err("expected a repo slug from the origin remote")
+        }
+        match infer_repo_from_git("/nonexistent-dad-dir-xyz") {
+            .None => assert true
+            .Some(_) => fail dad.dad_err("expected no slug outside a repository")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot
+// ---------------------------------------------------------------------------
+
+priv fn register_snapshot_routes() needs { MockHttp } {
+    MockHttp.route(JSON_ACCEPT, "/user", 200u64, "{\"login\":\"octocat\"}")
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7", 200u64, METADATA_JSON)
+    MockHttp.route(DIFF_ACCEPT, "/repos/acme/widgets/pulls/7", 200u64, SAMPLE_DIFF)
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7/comments", 200u64, REVIEW_COMMENTS_JSON)
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/issues/7/comments", 200u64, ISSUE_COMMENTS_JSON)
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7/reviews", 200u64, REVIEWS_JSON)
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7/commits", 200u64, COMMITS_JSON)
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/commits/sha123/check-runs", 200u64, CHECKS_JSON)
+    MockHttp.route(JSON_ACCEPT, "/graphql", 200u64, THREADS_JSON)
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/issues/7/timeline", 200u64, TIMELINE_JSON)
+    MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/issues/12", 200u64, LINKED_ISSUE_JSON)
+}
+
+test "fetch_pr_snapshot assembles metadata, diff, threads and recap extras" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        register_snapshot_routes()
+        let snapshot = fetch_pr_snapshot(fixture_pr(), "tok", "https://api.test")?
+        assert snapshot.source == "github"
+        assert snapshot.pr.title == "Add widget sync"
+        assert snapshot.pr.head_sha == "sha123"
+        assert snapshot.base_ref is .Some(base) && base == "main"
+        assert snapshot.viewer_login is .Some(login) && login == "octocat"
+        assert snapshot.files.len() == 1u64
+        assert snapshot.files[0].file == "src/app.ts"
+        assert snapshot.raw_diff.contains("+added line")
+        assert snapshot.comments.len() == 2u64
+        assert snapshot.reviews.len() == 1u64
+        assert snapshot.reviews[0].state == "APPROVED"
+        assert snapshot.commits.len() == 1u64
+        assert snapshot.checks.len() == 2u64
+        assert snapshot.force_pushes.len() == 1u64
+        assert snapshot.force_pushes[0].actor == "octocat"
+        assert snapshot.force_pushes[0].after_sha == "bbb"
+        assert snapshot.linked_issues.len() == 1u64
+        assert snapshot.linked_issues[0].title == "Widget bug"
+        assert snapshot.linked_issues[0].body is .Some(b) && b == "broken"
+        assert snapshot.resolution_by_comment_id.len() == 1u64
+        let thread = snapshot.resolution_by_comment_id.get_cloned_str("41")
+        match thread {
+            .Some(t) => {
+                assert t.thread_node_id == "THREAD_1"
+                assert t.is_resolved
+            }
+            .None => fail dad.dad_err("expected a thread resolution for comment 41")
+        }
+    }
+}
+
+test "fetch_pr_snapshot surfaces REST failures" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/user", 200u64, "{\"login\":\"octocat\"}")
+        MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7", 500u64, "{\"message\":\"boom\"}")
+        match try fetch_pr_snapshot(fixture_pr(), "tok", "https://api.test") {
+            .Ok(_) => fail dad.dad_err("expected the snapshot fetch to fail")
+            .Err(e) => assert e.message.contains("GitHub API 500")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard search
+// ---------------------------------------------------------------------------
+
+test "search_dashboard_prs maps search items" {
+    provide { MockHttpMem, MockHttpClient } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/search/issues", 200u64, SEARCH_JSON)
+        let section = dad.DashboardSection {
+            id: "default-needs-review"
+            title: "Needs Review"
+            query: "is:pr is:open review-requested:@me"
+        }
+        let result = search_dashboard_prs(section, "tok", "https://api.test")
+        assert result.error is .None
+        assert result.prs.len() == 1u64
+        let pr = result.prs[0]
+        assert pr.owner == "acme"
+        assert pr.repo == "widgets"
+        assert pr.number == 7u64
+        assert pr.title == "Add widget sync"
+        assert pr.author == "octocat"
+        assert pr.url == "https://github.com/acme/widgets/pull/7"
+        let log = MockHttp.requests()
+        assert log.len() == 1u64
+        assert log[0].contains("is%3Apr%20is%3Aopen%20review-requested%3A%40me")
+    }
+}
+
+test "search_dashboard_prs reports rate limits as an error field" {
+    provide { MockHttpMem, MockHttpClient } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/search/issues", 403u64, "{\"message\":\"rate limited\"}")
+        let result = search_dashboard_prs(dad.DashboardSection { id: "x", title: "X", query: "is:pr" }, "tok", "https://api.test")
+        assert result.prs.len() == 0u64
+        assert result.error is .Some(message) && message.contains("403")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Writes
+// ---------------------------------------------------------------------------
+
+test "post_comment posts a validated inline comment" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7/comments", 201u64, POSTED_COMMENT_JSON)
+        let comment = post_comment(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), PostCommentInput {
+            body: "nit: rename"
+            path: .Some("src/app.ts")
+            line: .Some(2u64)
+        })?
+        assert comment.id == 555
+        assert comment.author == "octocat"
+        assert comment.path is .Some(p) && p == "src/app.ts"
+        assert comment.line is .Some(l) && l == 2u64
+        assert comment.side is .Some(s) && s == "RIGHT"
+        let log = MockHttp.requests()
+        assert log.len() == 1u64
+        assert log[0].contains("POST /repos/acme/widgets/pulls/7/comments")
+        assert log[0].contains("\"commit_id\":\"sha123\"")
+        assert log[0].contains("\"line\":2")
+        assert log[0].contains("\"side\":\"RIGHT\"")
+        assert !log[0].contains("start_line")
+    }
+}
+
+test "post_comment replies to an existing thread" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7/comments", 201u64, POSTED_COMMENT_JSON)
+        let comment = post_comment(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), PostCommentInput {
+            body: "agreed"
+            in_reply_to_id: .Some(41i64)
+        })?
+        assert comment.id == 555
+        let log = MockHttp.requests()
+        assert log.len() == 1u64
+        assert log[0].contains("\"in_reply_to\":41")
+        assert !log[0].contains("\"path\"")
+    }
+}
+
+test "post_comment refuses lines outside the current diff" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        match try post_comment(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), PostCommentInput {
+            body: "ghost line"
+            path: .Some("src/app.ts")
+            line: .Some(99u64)
+        }) {
+            .Ok(_) => fail dad.dad_err("expected an out-of-hunk comment to fail")
+            .Err(e) => assert e.message.contains("not part of any diff hunk")
+        }
+        assert MockHttp.requests().len() == 0u64
+    }
+}
+
+test "submit_review posts batched comments and returns optimistic entries" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/repos/acme/widgets/pulls/7/reviews", 200u64, SUBMITTED_REVIEW_JSON)
+        let posted = submit_review(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), SubmitReviewInput {
+            event: "APPROVE"
+            body: "Solid work"
+            comments: [
+                BatchedReviewComment { path: "src/app.ts", line: 2u64, side: "RIGHT", body: "nit: rename" }
+            ]
+        })?
+        assert posted.len() == 1u64
+        assert posted[0].id == -1i64
+        assert posted[0].author == "octocat"
+        assert posted[0].body == "nit: rename"
+        assert posted[0].created_at == "2024-05-02T15:00:00Z"
+        assert posted[0].path is .Some(p) && p == "src/app.ts"
+        assert posted[0].line is .Some(l) && l == 2u64
+        let log = MockHttp.requests()
+        assert log.len() == 1u64
+        assert log[0].contains("POST /repos/acme/widgets/pulls/7/reviews")
+        assert log[0].contains("\"event\":\"APPROVE\"")
+        assert log[0].contains("\"body\":\"Solid work\"")
+        assert log[0].contains("\"comments\":[")
+        assert log[0].contains("\"path\":\"src/app.ts\"")
+    }
+}
+
+test "submit_review refuses batched comments outside the diff" {
+    provide { MockHttpMem, MockHttpClient, std.sys.Clock.Fixed } {
+        MockHttp.reset()
+        match try submit_review(fixture_pr(), "tok", "https://api.test", "sha123", fixture_files(), SubmitReviewInput {
+            event: "REQUEST_CHANGES"
+            body: ""
+            comments: [BatchedReviewComment { path: "src/missing.ts", line: 1u64, side: "RIGHT", body: "nope" }]
+        }) {
+            .Ok(_) => fail dad.dad_err("expected an out-of-diff review comment to fail")
+            .Err(e) => assert e.message.contains("is not in the current PR diff")
+        }
+        assert MockHttp.requests().len() == 0u64
+    }
+}
+
+test "resolve_thread round-trips the GraphQL mutation" {
+    provide { MockHttpMem, MockHttpClient } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/graphql", 200u64, RESOLVE_OK_JSON)
+        assert resolve_thread("tok", "https://api.test", "THREAD_1", true)?
+        let log = MockHttp.requests()
+        assert log.len() == 1u64
+        assert log[0].contains("POST /graphql")
+        assert log[0].contains("resolveReviewThread")
+        assert log[0].contains("\"threadId\":\"THREAD_1\"")
+    }
+}
+
+test "resolve_thread surfaces GraphQL error messages" {
+    provide { MockHttpMem, MockHttpClient } {
+        MockHttp.reset()
+        MockHttp.route(JSON_ACCEPT, "/graphql", 200u64, GRAPHQL_ERRORS_JSON)
+        match try resolve_thread("tok", "https://api.test", "THREAD_1", false) {
+            .Ok(_) => fail dad.dad_err("expected a GraphQL error")
+            .Err(e) => assert e.message.contains("boom: cannot resolve")
+        }
+        let log = MockHttp.requests()
+        assert log[0].contains("unresolveReviewThread")
+    }
+}
+
+test "read_base_file fetches raw contents and rejects unsafe paths" {
+    provide { MockHttpMem, MockHttpClient } {
+        MockHttp.reset()
+        MockHttp.route(RAW_ACCEPT, "/repos/acme/widgets/contents/src/app.ts", 200u64, "const base = 1\n")
+        let contents = read_base_file(fixture_pr(), "tok", "https://api.test", "main", "/src/app.ts")
+        assert contents is .Some(text) && text == "const base = 1\n"
+        let log = MockHttp.requests()
+        assert log.len() == 1u64
+        assert log[0].contains("/repos/acme/widgets/contents/src/app.ts")
+        assert log[0].contains("ref=main")
+
+        assert read_base_file(fixture_pr(), "tok", "https://api.test", "main", "../secrets.txt") is .None
+        assert MockHttp.requests().len() == 1u64
+        assert read_base_file(fixture_pr(), "tok", "https://api.test", "main", "src/missing.ts") is .None
+        assert MockHttp.requests().len() == 2u64
+    }
+}
