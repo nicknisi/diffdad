@@ -577,7 +577,8 @@ priv fn run_interactive_workbench(
         cancel.cancel()
         std.sync.Channel.close(cmd_ch)
         if !return_to_dashboard && (state.loading || state.review_pending) {
-            // Terminal was already restored by tui.run; exit immediately without hanging on in-flight LLM subprocesses.
+            // Terminal was already restored by tui.run; stop in-flight child subprocesses and exit immediately.
+            dad.proc.terminate_child_processes()
             std.os.exit(0)
         }
         std.tasks.Task.join_ok(move worker)

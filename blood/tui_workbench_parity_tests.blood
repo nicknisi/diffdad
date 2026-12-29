@@ -504,6 +504,10 @@ test "overview shows GitHub threads, uncovered hunks, and [/]/V range comments" 
     assert state.compose_start_line.is_some()
     pdraw(mut app, mut state)
     assert app.contains("Compose Inline Comment")
+    assert app.contains("Ctrl+G $$EDITOR")
+    assert handle_workbench_event(mut state, pkey('g', terminal.MOD_CTRL))
+    assert state.pending_editor
+    state.pending_editor = false
     assert !handle_workbench_event(mut state, pkey(terminal.KEY_ESCAPE, 0))
     assert state.active_modal == ""
     assert paudit(app)

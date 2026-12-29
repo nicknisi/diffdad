@@ -10,19 +10,13 @@ const commands: Array<[string, string]> = [
   ['dad config [--edit]', 'Inspect or edit ~/.config/dad/config.json dashboard tabs and defaults'],
   ['dad doctor', 'Check GitHub auth, model backends, config, and XDG paths'],
   ['dad logo [--accent <name>]', 'Preview all 5 reactive pixel-art DadMark moods and terminal icons'],
+  ['dad --version', 'Print installed dad version'],
 ];
 
 const prFormats: Array<[string, string]> = [
   ['https://github.com/owner/repo/pull/123', 'Full GitHub pull request URL'],
   ['owner/repo#123', 'Repository + PR number shorthand'],
   ['#123  or  123', 'Bare PR number (inferred from current git remote)'],
-];
-
-const legacyWebCommands: Array<[string, string]> = [
-  ['dad web <pr>  (or --web)', 'Open a PR in the legacy local browser UI instead of the TUI'],
-  ['dad daemon [status|install|uninstall]', 'Run or manage the legacy web Command Center daemon (launchd on macOS)'],
-  ['dad web config / dad cache clear', 'Open legacy web settings or clear legacy web narrative cache'],
-  ['dad --version', 'Print installed dad version'],
 ];
 
 const flags: Array<[string, string]> = [
@@ -51,7 +45,7 @@ const backends: Array<[string, string]> = [
         Install once, bring your own backend, drive everything from the CLI.
       </h2>
       <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
-        Install a standalone macOS or Linux binary via Homebrew, mise, or GitHub Releases, or run the pure Node 22+ ESM package from source. Uses your existing GitHub CLI auth and coding-agent subscription with zero extra accounts.
+        Install a standalone native macOS or Linux binary via Homebrew, mise, or GitHub Releases, or compile directly from source with Blood. Uses your existing GitHub CLI auth and coding-agent subscription with zero extra accounts.
       </p>
     </div>
 
@@ -83,15 +77,15 @@ const backends: Array<[string, string]> = [
 
       <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
         <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-muted font-semibold mb-1.5">From source</div>
-        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Build from source (Bun or Node 22+)</h3>
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Build from source (Blood)</h3>
         <p class="text-sm text-ink-2 m-0 mb-4">
-          Clone the repo to compile the pure Node 22+ ESM workbench or build your own standalone <code class="font-mono text-ink">./dad</code> binary.
+          Clone the repo to compile the native <code class="font-mono text-ink">blood/dad</code> binary directly with <a href="https://blood-lang.org" target="_blank" rel="noreferrer" class="underline decoration-muted underline-offset-[3px] hover:text-accent">Blood</a>.
         </p>
         <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
           <div><span class="text-[#7e8da6]">$</span> git clone https://github.com/nicknisi/diffdad &amp;&amp; cd diffdad</div>
-          <div><span class="text-[#7e8da6]">$</span> bun install &amp;&amp; bun run build:tui</div>
-          <div><span class="text-[#7e8da6]">$</span> node packages/tui/dist/bin.js demo</div>
-          <div class="text-[#93a3bd]"># or compile standalone binary: bun run build:bin</div>
+          <div><span class="text-[#7e8da6]">$</span> bun run build</div>
+          <div><span class="text-[#7e8da6]">$</span> ./blood/dad demo</div>
+          <div class="text-[#93a3bd]"># runs blood build dad.main --release -o dad</div>
         </div>
       </div>
 
@@ -135,20 +129,6 @@ const backends: Array<[string, string]> = [
             prFormats.map(([fmt, desc]) => (
               <div class="grid grid-cols-1 sm:grid-cols-[245px_1fr] gap-x-4 gap-y-0.5">
                 <code class="text-[#fff6e6] font-semibold">{fmt}</code>
-                <span class="text-[#9fb0c9]">{desc}</span>
-              </div>
-            ))
-          }
-        </div>
-
-        <div class="font-mono text-xs uppercase tracking-[0.08em] text-[#93a3bd] pt-5 pb-3 mt-5 mb-4 border-t border-b border-white/10">
-          Legacy browser UI &amp; daemon
-        </div>
-        <div class="flex flex-col gap-2.5 text-[13px] leading-[1.55]">
-          {
-            legacyWebCommands.map(([cmd, desc]) => (
-              <div class="grid grid-cols-1 sm:grid-cols-[245px_1fr] gap-x-4 gap-y-0.5">
-                <code class="text-[#fff6e6] font-semibold">{cmd}</code>
                 <span class="text-[#9fb0c9]">{desc}</span>
               </div>
             ))

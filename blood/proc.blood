@@ -404,3 +404,128 @@ pub fn open_url_in_browser(url: str) -> bool needs { std.sys.Process, std.sys.En
         _ => false
     }
 }
+
+/// Launches `$VISUAL` / `$EDITOR` / `vi` on `path` with full inherited TTY stdin/stdout/stderr.
+pub fn run_editor_file(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let visual: str = match std.sys.Env.var("VISUAL") {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 { t.clone() } else { "" }
+        }
+        .None => ""
+    }
+    let chosen: str = if visual.len() > 0 {
+        visual
+    } else {
+        match std.sys.Env.var("EDITOR") {
+            .Some(v) => {
+                let t = v.trim()
+                if t.len() > 0 { t.clone() } else { "vi" }
+            }
+            .None => "vi"
+        }
+    }
+    let words = chosen.split_whitespace()
+    let argv: Vec<std.bytes.Bytes> = []
+    if words.len() == 0 {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str("vi")))
+    } else {
+        for w in words {
+            argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w)))
+        }
+    }
+    argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(path)))
+    let raw = std.sys.RawCommand { argv, cwd: "" }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: false
+        reset_sigpipe: true
+    }
+    match (try std.sys.run_raw_inherit(raw, opts)) {
+        .Ok(exit) => match exit {
+            .Code { code } => code == 0
+            _ => false
+        }
+        .Err(_) => {
+            // Fallback for mocked Process test layers where raw native spawn is denied.
+            let prog = if words.len() > 0 { words[0].clone() } else { "vi" }
+            let cmd = std.sys.command(prog)
+            let ai: u64 = 1
+            while ai < words.len() {
+                std.sys.arg(mut cmd, words[ai].clone())
+                ai += 1
+            }
+            std.sys.arg(mut cmd, path.clone())
+            let full = std.sys.Command { stdout: .Inherit, stderr: .Inherit, ..cmd }
+            match (try std.sys.Process.run_status(full)) {
+                .Ok(res) => match res.status {
+                    .Code { code } => code == 0
+                    _ => false
+                }
+                .Err(_) => false
+            }
+        }
+    }
+}
+
+/// Opens `initial` text in `$VISUAL` / `$EDITOR` / `vi` via a temp file, stripping `#` comment
+/// lines on save and returning the trimmed result (or `.None` if the editor fails).
+pub fn edit_text_in_editor(
+    initial: str,
+    header_comment: str,
+) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let tmp_dir = match std.sys.Env.var("TMPDIR") {
+        .Some(v) if v.trim().len() > 0 => v.trim().clone()
+        _ => "/tmp"
+    }
+    let clean_dir = if tmp_dir.ends_with("/") && tmp_dir.len() > 1 {
+        tmp_dir[..tmp_dir.len() - 1].clone()
+    } else {
+        tmp_dir
+    }
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let path = "${clean_dir}/dad-edit-${pid}-${now}.md"
+    let content = std.text.with_capacity(initial.len() + header_comment.len() + 128)
+    if initial.len() > 0 {
+        content.push(initial)
+        if !initial.ends_with("\n") {
+            content.push("\n")
+        }
+        content.push("\n")
+    }
+    content.push("# ${header_comment}\n")
+    content.push("# Lines starting with '#' are stripped. Save and quit to apply.\n")
+    let wrote = (try write_atomic_str(path.clone(), content)).is_ok()
+    if !wrote {
+        return .None
+    }
+    let ok = run_editor_file(path.clone())
+    let read_res = (try std.sys.Fs.read_text(path.clone())).ok()
+    let _ = try std.sys.Fs.remove(path)
+    if !ok {
+        return .None
+    }
+    let .Some(raw) = read_res else { return .None }
+    let kept: Vec<str> = []
+    for line in raw.split("\n") {
+        if !line.trim_start().starts_with("#") {
+            kept.push(line.clone())
+        }
+    }
+    .Some(std.text.join(kept, "\n").trim().clone())
+}
+
+/// Best-effort SIGTERM to direct child processes (e.g. in-flight `pi`/`claude`/`codex`/`curl`)
+/// before exiting immediately on user cancel.
+pub fn terminate_child_processes() needs { std.sys.Process } {
+    let self_pid = std.sys.Process.pid()
+    let cmd = std.sys.command("pkill")
+    std.sys.arg(mut cmd, "-TERM")
+    std.sys.arg(mut cmd, "-P")
+    std.sys.arg(mut cmd, "${self_pid}")
+    let full = std.sys.Command { stdout: .Null, stderr: .Null, timeout_ns: 1_000_000_000, ..cmd }
+    let _ = try std.sys.Process.run_status(full)
+}

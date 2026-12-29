@@ -166,6 +166,8 @@ pub struct WorkbenchState {
     pub compose_reply_to: Option<i64>
     pub diff_line_cursor: Option<u64>
     pub range_anchor: Option<u64>
+    pub pending_editor: bool
+    pub editor_header: str
     pub post_inline: u64
     pub post_summary: u64
     pub post_skipped: u64
@@ -943,6 +945,8 @@ priv fn blank_state(accent_id: str, color: bool, ascii: bool, is_demo: bool, sta
         compose_reply_to: .None
         diff_line_cursor: .None
         range_anchor: .None
+        pending_editor: false
+        editor_header: ""
         post_inline: 0
         post_summary: 0
         post_skipped: 0
@@ -2921,13 +2925,13 @@ priv fn draw_modal(s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.The
             v.text("Staged drafts attached: ${s.review_attach}", .{ foreground: th.text.foreground })
             v.text("Summary: ${s.modal_input}▏", .{ foreground: th.text.foreground })
             v.text(" ", .{})
-            v.text("Enter Submit · Esc Cancel", .{ foreground: accent, bold: true })
+            v.text("Ctrl+G $$EDITOR · Enter Submit · Esc Cancel", .{ foreground: accent, bold: true })
         } else if s.active_modal == MODAL_COMPOSE {
             if s.compose_reply_to is .Some(tid) {
                 v.text("Reply to GitHub Thread #${tid}", .{ foreground: th.title.foreground, bold: true })
                 v.text("Reply: ${s.modal_input}▏", .{ foreground: th.text.foreground })
                 v.text(" ", .{})
-                v.text("Enter Post Reply · Esc Cancel", .{ foreground: accent, bold: true })
+                v.text("Ctrl+G $$EDITOR · Enter Post Reply · Esc Cancel", .{ foreground: accent, bold: true })
             } else {
                 v.text("Compose Inline Comment", .{ foreground: th.title.foreground, bold: true })
                 let range_str = match s.compose_start_line {
@@ -2939,7 +2943,7 @@ priv fn draw_modal(s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.The
                 v.text("Mode: ${mode}", .{ foreground: accent, bold: true })
                 v.text("Comment: ${s.modal_input}▏", .{ foreground: th.text.foreground })
                 v.text(" ", .{})
-                v.text("Ctrl+S/Tab toggle · Enter save · Esc Cancel", .{ foreground: accent, bold: true })
+                v.text("Ctrl+G $$EDITOR · Ctrl+S/Tab toggle · Enter save · Esc Cancel", .{ foreground: accent, bold: true })
             }
         }
     }
@@ -4469,6 +4473,11 @@ priv fn handle_modal_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
         return false
     }
     if s.active_modal == MODAL_REVIEW {
+        if key(ev, 'g', terminal.MOD_CTRL) {
+            s.pending_editor = true
+            s.editor_header = "Editing ${s.review_event} review summary"
+            return true
+        }
         if key(ev, '1', 0) {
             s.review_event = REVIEW_APPROVE.clone()
             return false
@@ -4500,6 +4509,14 @@ priv fn handle_modal_key(mut s: WorkbenchState, ev: terminal.Event) -> bool {
         return false
     }
     if s.active_modal == MODAL_COMPOSE {
+        if key(ev, 'g', terminal.MOD_CTRL) {
+            s.pending_editor = true
+            s.editor_header = match s.compose_reply_to {
+                .Some(tid) => "Editing reply to GitHub thread #${tid}"
+                .None => "Editing inline comment for ${one_line(s.compose_path)}:${s.compose_line}"
+            }
+            return true
+        }
         if key(ev, 's', terminal.MOD_CTRL) || key(ev, terminal.KEY_TAB, 0) {
             s.compose_stage_local = !s.compose_stage_local
             return false
@@ -4788,22 +4805,39 @@ pub fn run_workbench_tui(
     }
     let title = "dad - ${one_line(state.snapshot.pr.title)}"
     let config = tui.RunConfig { title, tick_ms: TICK_MS }
-    let rt = tui.Runtime.new<WorkbenchMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<WorkbenchMsg>(16)
     defer std.sync.Channel.release(inbox)
 
-    let status = tui.run(
-        mut rt,
-        mut state,
-        config,
-        wake,
-        inbox,
-        { mut s, mut v => draw_workbench(mut s, mut v) },
-        { mut s, move msg => update_workbench(mut s, move msg) },
-        { mut s, ev, _ => event_action(mut s, ev) },
-    )
+    let status: i32 = 0
+    while true {
+        let rt = tui.Runtime.new<WorkbenchMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        status = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            inbox,
+            { mut s, mut v => draw_workbench(mut s, mut v) },
+            { mut s, move msg => update_workbench(mut s, move msg) },
+            { mut s, ev, _ => event_action(mut s, ev) },
+        )
+        if state.pending_editor {
+            state.pending_editor = false
+            match dad.proc.edit_text_in_editor(state.modal_input.clone(), state.editor_header.clone()) {
+                .Some(edited) => {
+                    state.modal_input = edited
+                    state.status_msg = "Updated text from $$EDITOR."
+                }
+                .None => {
+                    state.status_msg = "Editor exited without saving."
+                }
+            }
+            continue
+        }
+        break
+    }
     if status == 0 {
         std.sys.Stdio.write_out("Measure twice, merge once.\n") catch {
             std.sys.IoError { .. } => return 0u8
@@ -4845,24 +4879,40 @@ pub fn run_workbench_session(
         "dad - ${one_line(state.snapshot.pr.title)}"
     }
     let config = tui.RunConfig { title, tick_ms: TICK_MS }
-    let rt = tui.Runtime.new<WorkbenchMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-    if state.loading {
-        rt.set_progress(terminal.ProgressState.Indeterminate)
+    while true {
+        let rt = tui.Runtime.new<WorkbenchMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        if state.loading {
+            rt.set_progress(terminal.ProgressState.Indeterminate)
+        }
+        let _ = tui.run(
+            mut rt,
+            mut state,
+            config,
+            wake,
+            inbox,
+            { mut s, mut v => draw_workbench(mut s, mut v) },
+            { mut s, move msg => {
+                let act = update_workbench(mut s, move msg)
+                flush_workbench_command(mut s, cmd_sink)
+                act
+            } },
+            { mut s, ev, _ => session_event_action(mut s, ev, cmd_sink) },
+        )
+        if state.pending_editor {
+            state.pending_editor = false
+            match dad.proc.edit_text_in_editor(state.modal_input.clone(), state.editor_header.clone()) {
+                .Some(edited) => {
+                    state.modal_input = edited
+                    state.status_msg = "Updated text from $$EDITOR."
+                }
+                .None => {
+                    state.status_msg = "Editor exited without saving."
+                }
+            }
+            continue
+        }
+        break
     }
-    let _ = tui.run(
-        mut rt,
-        mut state,
-        config,
-        wake,
-        inbox,
-        { mut s, mut v => draw_workbench(mut s, mut v) },
-        { mut s, move msg => {
-            let act = update_workbench(mut s, move msg)
-            flush_workbench_command(mut s, cmd_sink)
-            act
-        } },
-        { mut s, ev, _ => session_event_action(mut s, ev, cmd_sink) },
-    )
     let _ = cmd_sink.try_send(move WorkbenchCommand.Shutdown)
     std.sync.Sink.release(move cmd_sink)
     if state.exit_reason == "back" {

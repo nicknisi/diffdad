@@ -1125,42 +1125,7 @@ fn render_doctor(
 }
 
 fn launch_editor(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
-    let visual: str = match std.sys.Env.var("VISUAL") {
-        .Some(v) => {
-            let t = v.trim()
-            if t.len() > 0 { t.clone() } else { "" }
-        }
-        .None => ""
-    }
-    let chosen: str = if visual.len() > 0 {
-        visual
-    } else {
-        match std.sys.Env.var("EDITOR") {
-            .Some(v) => {
-                let t = v.trim()
-                if t.len() > 0 { t.clone() } else { "vi" }
-            }
-            .None => "vi"
-        }
-    }
-    let words = chosen.split_whitespace()
-    let program: str = if words.len() > 0 { words[0].clone() } else { "vi" }
-    let cmd = std.sys.command(program)
-    let arg_i: u64 = 1
-    while arg_i < words.len() {
-        std.sys.arg(mut cmd, words[arg_i].clone())
-        arg_i = arg_i + 1
-    }
-    std.sys.arg(mut cmd, path.clone())
-    let full = std.sys.Command { stdout: .Inherit, stderr: .Inherit, ..cmd }
-    let outcome = try std.sys.Process.run_status(full)
-    match outcome {
-        .Ok(res) => match res.status {
-            .Code { code } => code == 0
-            _ => false
-        }
-        .Err(_) => false
-    }
+    dad.proc.run_editor_file(path)
 }
 
 fn detect_truecolor() -> bool needs { std.sys.Env } {
@@ -1290,7 +1255,7 @@ pub fn dispatch_cli(
     // 1. `dad logo`
     if sub == "logo" {
         let rendered = dad.art.render_dad_logo(parsed.accent.clone(), color, truecolor, parsed.ascii)
-        write_stdout("${rendered}\n")
+        write_stdout(rendered)
         return InteractiveRequest.None(0)
     }
 
