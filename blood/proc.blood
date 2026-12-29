@@ -20,6 +20,7 @@ pub struct HttpResponse {
     pub status: u64
     pub body: str
     pub etag: Option<str> = .None
+    pub rate_limit_remaining: Option<u64> = .None
 }
 
 pub shareable service HttpClient default CurlHttpClient {
@@ -52,6 +53,7 @@ priv fn parse_curl_response(raw: str) -> HttpResponse fails { dad.DadError } {
     // Parse final HTTP header block (handling redirects / 100 Continue) followed by body.
     let status: u64 = 0
     let etag: Option<str> = .None
+    let rate_limit_remaining: Option<u64> = .None
     let sep = "\r\n\r\n"
     let pos: u64 = 0
     let body_start: u64 = 0
@@ -66,6 +68,7 @@ priv fn parse_curl_response(raw: str) -> HttpResponse fails { dad.DadError } {
         let header_block = rest[..end_rel].clone()
         found_header = true
         etag = .None
+        rate_limit_remaining = .None
         let lines = header_block.split("\r\n")
         if lines.len() > 0 {
             let status_parts = lines[0].split(" ")
@@ -79,6 +82,11 @@ priv fn parse_curl_response(raw: str) -> HttpResponse fails { dad.DadError } {
                     let v = line[5..].trim()
                     if v.len() > 0 {
                         etag = .Some(v)
+                    }
+                } else if lower.starts_with("x-ratelimit-remaining:") {
+                    let v = line[22..].trim()
+                    if (try std.num.parse_u64(v)).ok() is .Some(rem) {
+                        rate_limit_remaining = .Some(rem)
                     }
                 }
             }
@@ -105,6 +113,11 @@ priv fn parse_curl_response(raw: str) -> HttpResponse fails { dad.DadError } {
                     if lower.starts_with("etag:") {
                         let v = line[5..].trim()
                         if v.len() > 0 { etag = .Some(v) }
+                    } else if lower.starts_with("x-ratelimit-remaining:") {
+                        let v = line[22..].trim()
+                        if (try std.num.parse_u64(v)).ok() is .Some(rem) {
+                            rate_limit_remaining = .Some(rem)
+                        }
                     }
                 }
             }
@@ -113,7 +126,7 @@ priv fn parse_curl_response(raw: str) -> HttpResponse fails { dad.DadError } {
     }
 
     let body = if body_start <= raw.len() { raw[body_start..].clone() } else { "" }
-    HttpResponse { status, body, etag }
+    HttpResponse { status, body, etag, rate_limit_remaining }
 }
 
 pub layer CurlHttpClient: HttpClient needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {

@@ -23,6 +23,8 @@ priv fn sample_pr() -> dad.OpenPrSummary {
         additions: 139
         deletions: 617
         updated_at: "2026-12-28T20:00:00Z"
+        body: "Bumps workspace package versions for release."
+        labels: ["release"]
     }
 }
 
@@ -81,6 +83,7 @@ test "async dashboard updates tab counts, local badges, and preserves memory" {
             error: .None
             rate_limit: .Some(4950u64)
             local_states: local_map
+            now_unix_ns: (try std.time.parse_rfc3339("2026-12-28T20:02:00Z"))?.ns
         },
     )
     assert act == .Redraw
@@ -94,8 +97,12 @@ test "async dashboard updates tab counts, local badges, and preserves memory" {
     assert out.contains("Review Requested (1)")
     assert out.contains("API rem: 4950")
     assert out.contains("workos/riker#1836")
+    assert out.contains("2m ago")
     assert out.contains("1 ch")
     assert out.contains("1 draft")
+    assert out.contains("Description")
+    assert out.contains("Bumps workspace package versions")
+    assert out.contains("Labels: release")
 
     let mem = dad.ui.dashboard.state_to_memory(s)
     assert mem.active_section_id == "review-requested"

@@ -468,3 +468,48 @@ test "host-driven Tick messages advance the live stage timers" {
     assert app.contains("17.7s")
     assert paudit(app)
 }
+
+test "overview shows GitHub threads, uncovered hunks, and [/]/V range comments" {
+    let bundle = dad.fixture.build_demo_bundle(false)
+    let state = make_workbench_state(
+        bundle.snapshot,
+        bundle.review,
+        bundle.story,
+        bundle.recap,
+        bundle.traces,
+        dad.empty_local_state(),
+        "overview",
+        "dadcore",
+        true,
+        false,
+        true,
+    )
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert app.contains("2 unresolved")
+    assert app.contains("GitHub Threads")
+    assert app.contains("Not in the story")
+    assert app.contains("Verified Findings")
+    assert paudit(app)
+
+    // Move diff cursor with ] twice, anchor range with V, advance with ], open C compose modal.
+    assert !handle_workbench_event(mut state, pkey(']', 0))
+    assert !handle_workbench_event(mut state, pkey('V', 0))
+    assert !handle_workbench_event(mut state, pkey(']', 0))
+    assert !handle_workbench_event(mut state, pkey(']', 0))
+    assert state.range_anchor == .Some(0u64)
+    assert state.diff_line_cursor == .Some(2u64)
+    assert !handle_workbench_event(mut state, pkey('C', 0))
+    assert state.active_modal == "compose"
+    assert state.compose_start_line.is_some()
+    pdraw(mut app, mut state)
+    assert app.contains("Compose Inline Comment")
+    assert !handle_workbench_event(mut state, pkey(terminal.KEY_ESCAPE, 0))
+    assert state.active_modal == ""
+    assert paudit(app)
+
+    // Recap tab `g` refreshes recap.
+    assert !handle_workbench_event(mut state, pkey('3', 0))
+    assert !handle_workbench_event(mut state, pkey('g', 0))
+    assert state.last_command == .Some(.GenerateRecap)
+}

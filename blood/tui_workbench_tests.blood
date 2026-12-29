@@ -92,12 +92,12 @@ test "tab keys and Tab/Shift+Tab cycle findings, overview, and recap" {
     assert app.contains("Goal")
     assert app.contains("State of Play")
     assert app.contains("Decisions")
-    assert app.contains("Blockers")
-    // Scroll to the tail of the recap: mental model, help, and verified traces.
-    assert handle_workbench_event(mut state, key_press('G', 0)) == false
-    draw_once(mut app, mut state)
     assert app.contains("Mental Model")
     assert app.contains("How to Help")
+    // Scroll to the tail of the recap: blockers and verified traces.
+    assert handle_workbench_event(mut state, key_press('G', 0)) == false
+    draw_once(mut app, mut state)
+    assert app.contains("Blockers")
     assert app.contains("Local Session Traces")
     // Unverified local prompts must never be rendered.
     assert !app.contains("UNVERIFIED PROMPT")
@@ -197,7 +197,7 @@ test "overview Space/v toggle chapter review and F switches to All Files" {
     assert state.local_state.reviewed_chapter_keys.len() == 1
     assert state.dirty
     draw_once(mut app, mut state)
-    assert app.contains("[x]")
+    assert app.contains("[✓]")
 
     assert handle_workbench_event(mut state, key_press(' ', 0)) == false
     assert state.local_state.reviewed_chapter_keys.len() == 0

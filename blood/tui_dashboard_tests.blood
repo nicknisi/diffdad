@@ -93,7 +93,8 @@ test "dashboard renders the mascot, numbered tabs, PR rows, and a clean frame" {
     assert app.contains("2 threads")
     assert app.contains("2 ch")
     assert app.contains("1 triaged")
-    assert app.contains("Preview")
+    assert app.contains("Local dad state")
+    assert app.contains("Description")
     assert app.contains("2 PRs")
 
     let layout_issues = tui.lint_layout(app.rt.view.decl, app.rt.laid)

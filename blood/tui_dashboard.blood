@@ -32,6 +32,7 @@ pub enum DashboardMsg {
         error: Option<str>
         rate_limit: Option<u64>
         local_states: Map<str, dad.LocalReviewState>
+        now_unix_ns: i64 = 0
     }
 }
 
@@ -73,6 +74,7 @@ pub struct DashboardState {
     pub pending_load: Option<(dad.DashboardSection, bool)>
     pub anim_anchor_ns: u64
     pub anim_tick: u64
+    pub now_unix_ns: i64
     pub status_msg: str
     pub outcome: Option<DashboardOutcome>
 }
@@ -119,6 +121,7 @@ fn make_dashboard_state(
         pending_load: .None
         anim_anchor_ns: 0
         anim_tick: 0
+        now_unix_ns: 0
         status_msg: ""
         outcome: .None
     }
@@ -309,8 +312,75 @@ priv fn pr_ref(p: dad.OpenPrSummary) -> str {
     "${p.owner}/${p.repo}#${p.number}"
 }
 
+priv fn format_relative_age(iso: str, now_unix_ns: i64) -> str {
+    if iso.trim().len() == 0 {
+        return ""
+    }
+    if now_unix_ns <= 0 {
+        return ""
+    }
+    match (try std.time.parse_rfc3339(iso.trim())).ok() {
+        .Some(ts) => {
+            let diff_ns = if now_unix_ns > ts.ns { now_unix_ns - ts.ns } else { 0i64 }
+            let diff_sec = (diff_ns / 1_000_000_000i64).to_u64()
+            if diff_sec < 60 { return "${diff_sec}s" }
+            let diff_min = diff_sec / 60
+            if diff_min < 60 { return "${diff_min}m" }
+            let diff_hr = diff_min / 60
+            if diff_hr < 48 { return "${diff_hr}h" }
+            "${diff_hr / 24}d"
+        }
+        .None => ""
+    }
+}
+
+priv fn wrap_preview_lines(raw: str, max_w: u64, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let clean = dad.sanitize.sanitize_terminal_text(raw).trim()
+    if clean.len() == 0 {
+        return out
+    }
+    let width = if max_w < 16 { 16 } else { max_w }
+    for para in clean.split("\n") {
+        if out.len() >= max_lines { break }
+        let trimmed = para.trim()
+        if trimmed.len() == 0 {
+            if out.len() > 0 && out[out.len() - 1].len() > 0 {
+                out.push("")
+            }
+            continue
+        }
+        let line = ""
+        for word in trimmed.split(" ") {
+            if word.len() == 0 { continue }
+            let w = dad.sanitize.visible_width(word)
+            if line.len() == 0 {
+                line = if w > width { dad.sanitize.truncate_plain(word, width) } else { word.clone() }
+            } else if dad.sanitize.visible_width(line) + 1 + w <= width {
+                line.push(" ")
+                line.push(word)
+            } else {
+                out.push(line)
+                if out.len() >= max_lines {
+                    line = ""
+                    break
+                }
+                line = if w > width { dad.sanitize.truncate_plain(word, width) } else { word.clone() }
+            }
+        }
+        if line.len() > 0 && out.len() < max_lines {
+            out.push(line)
+        }
+    }
+    out
+}
+
 priv fn pr_search_text(p: dad.OpenPrSummary) -> str {
-    "${p.owner}/${p.repo}#${p.number} ${p.title} ${p.author}"
+    let base = "${p.owner}/${p.repo}#${p.number} ${p.title} ${p.author}"
+    if p.labels.len() > 0 {
+        return "${base} ${std.text.join(p.labels, " ")}"
+    }
+    base
 }
 
 priv fn section_title(s: DashboardState) -> str {
@@ -574,16 +644,27 @@ priv fn draw_pr_row(
     v.col_keyed("pr_${index}", .{ width: .Fill, background: bg, selected: is_sel }) { mut v =>
         v.rich(.{ width: .Fill, background: bg }) { mut v =>
             v.span(ptr, .{ foreground: accent, background: bg, bold: true })
-            if p.draft {
+            if p.state == "merged" {
+                v.span("[merged] ", .{ foreground: dad.ui.art.info_color(s.color), background: bg })
+            } else if p.state == "closed" {
+                v.span("[closed] ", .{ foreground: th.quiet.foreground, background: bg, dim: true })
+            } else if p.draft {
                 v.span("[draft] ", .{ foreground: th.quiet.foreground, background: bg, dim: true })
             }
             v.span(ref_txt, .{ foreground: accent, background: bg, bold: true })
             v.span("  ", .{ background: bg })
             v.span(title, .{ foreground: row_fg, background: bg, bold: is_sel })
         }
+        let age = format_relative_age(p.updated_at, s.now_unix_ns)
         v.rich(.{ width: .Fill, background: bg }) { mut v =>
             v.span("    ", .{ background: bg })
-            v.span("@${author} +${p.additions}/-${p.deletions}", .{ foreground: th.quiet.foreground, background: bg })
+            v.span("@${author}", .{ foreground: th.quiet.foreground, background: bg })
+            if age.len() > 0 {
+                v.span(" · ${age} ago", .{ foreground: th.quiet.foreground, background: bg })
+            }
+            if p.additions > 0 || p.deletions > 0 {
+                v.span("  +${p.additions}/-${p.deletions}", .{ foreground: th.quiet.foreground, background: bg })
+            }
             if p.ci_status is .Some(ci) {
                 if ci == "success" { v.span("  ci:ok", .{ foreground: th.ok.foreground, background: bg }) }
                 else if ci == "failure" { v.span("  ci:fail", .{ foreground: th.danger.foreground, background: bg }) }
@@ -598,6 +679,14 @@ priv fn draw_pr_row(
                 if threads > 0 { v.span("  ${threads} threads", .{ foreground: th.danger.foreground, background: bg }) }
             }
             if local.len() > 0 { v.span("  [${local}]", .{ foreground: th.link.foreground, background: bg }) }
+            if p.labels.len() > 0 {
+                let lim = if p.labels.len() > 2 { 2 } else { p.labels.len() }
+                let li: u64 = 0
+                while li < lim {
+                    v.span("  [${dad.sanitize.sanitize_one_line(p.labels[li])}]", .{ foreground: th.faint.foreground, background: bg, dim: true })
+                    li += 1
+                }
+            }
         }
     }
 }
@@ -663,30 +752,46 @@ priv fn draw_pr_preview(
     sel: Option<dad.OpenPrSummary>,
     th: tui.Theme,
     accent: tui.Color,
+    preview_w: u64,
 ) {
-    v.text("Preview", .{ foreground: th.title.foreground, bold: true })
     match sel {
         .None => {
+            v.text("Preview", .{ foreground: th.title.foreground, bold: true })
             v.text("Select a PR to inspect its summary and local dad review progress.", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
         }
         .Some(p) => {
             let ref_txt = pr_ref(p)
             let author = dad.sanitize.sanitize_one_line(p.author)
+            let age = format_relative_age(p.updated_at, s.now_unix_ns)
             v.text(dad.sanitize.sanitize_one_line(p.title), .{ foreground: th.text.foreground, bold: true, width: .Fill })
             v.rich(.{ width: .Fill }) { mut v =>
                 v.span(ref_txt, tui.Style { foreground: accent, bold: true })
                 v.span("  ", tui.Style.plain())
-                if p.draft {
+                if p.state == "merged" {
+                    v.span("[MERGED]", tui.Style { foreground: dad.ui.art.info_color(s.color) })
+                } else if p.state == "closed" {
+                    v.span("[CLOSED]", tui.Style { foreground: th.quiet.foreground, dim: true })
+                } else if p.draft {
                     v.span("[DRAFT]", tui.Style { foreground: dad.ui.art.warn_color(s.color) })
                 } else {
                     v.span("[OPEN]", tui.Style { foreground: dad.ui.art.ok_color(s.color) })
                 }
                 v.span("  @${author}", tui.Style { foreground: th.quiet.foreground })
+                if age.len() > 0 {
+                    v.span("  updated ${age} ago", tui.Style { foreground: th.faint.foreground, dim: true })
+                }
             }
-            v.text("+${p.additions}/-${p.deletions}", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
-            if p.updated_at.len() > 0 { v.text("updated ${dad.sanitize.sanitize_one_line(p.updated_at)}", .{ foreground: th.faint.foreground, dim: true, width: .Fill }) }
-            if p.url.len() > 0 { v.text(dad.sanitize.sanitize_one_line(p.url), .{ foreground: th.link.foreground, width: .Fill }) }
-            v.divider(foreground: th.border, border: .Single)
+            if p.additions > 0 || p.deletions > 0 {
+                v.text("+${p.additions}/-${p.deletions}", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
+            }
+            if p.branch.len() > 0 && p.base.len() > 0 {
+                v.text("Branch: ${dad.sanitize.sanitize_one_line(p.branch)} -> ${dad.sanitize.sanitize_one_line(p.base)}", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
+            }
+            if p.labels.len() > 0 {
+                v.text("Labels: ${dad.sanitize.sanitize_one_line(std.text.join(p.labels, ", "))}", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
+            }
+            if p.url.len() > 0 { v.text(dad.sanitize.sanitize_one_line(p.url), .{ foreground: th.faint.foreground, dim: true, width: .Fill }) }
+            v.text("", .{ width: .Fill })
             v.text("Local dad state (zero LLM calls)", .{ foreground: accent, bold: true })
             let local = local_badge_text(s, ref_txt)
             if local.len() > 0 {
@@ -694,13 +799,28 @@ priv fn draw_pr_preview(
             } else {
                 v.text("  Not opened locally yet. Press Enter to start review.", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
             }
+            v.text("", .{ width: .Fill })
+            v.text("Description", .{ foreground: accent, bold: true })
+            let desc_w = if preview_w > 4 { preview_w - 4 } else { 20 }
+            let desc_lines = wrap_preview_lines(p.body, desc_w, 12)
+            if desc_lines.len() == 0 {
+                v.text("  (no description)", .{ foreground: th.quiet.foreground, dim: true, width: .Fill })
+            } else {
+                for dl in desc_lines {
+                    if dl.len() == 0 {
+                        v.text("", .{ width: .Fill })
+                    } else {
+                        v.text("  ${dl}", .{ foreground: th.text.foreground, width: .Fill })
+                    }
+                }
+            }
         }
     }
 }
 
-/// Bordered, horizontally padded pane used by both the PR list and the preview.
-priv fn panel_box(width: tui.Sizing, th: tui.Theme) -> tui.Box {
-    tui.Box { width, height: .Fill, border: .Rounded, border_color: th.border, padding: .x(1), clip: true }
+/// Frameless padded pane matching the clean vertical `│` split in TS `dad`.
+priv fn split_pane_box(width: tui.Sizing) -> tui.Box {
+    tui.Box { width, height: .Fill, padding: .x(1), clip: true }
 }
 
 priv fn dashboard_hints(cols: u64) -> Vec<tui.kit.KeyHint> {
@@ -822,21 +942,24 @@ pub fn draw_dashboard(s: DashboardState, mut v: tui.View<DashboardMsg>) {
 
         v.row(.{ width: .Fill, height: .Fill }) { mut v =>
             if cols >= 96 {
-                let list_w: u16 = ((cols * 62) / 100).to_u16()
-                let pane_w = if list_w.to_u64() > 4 { list_w.to_u64() - 4 } else { 1 }
-                v.col_keyed("dash_list", panel_box(.Fixed(list_w), th)) { mut v =>
+                let list_w: u16 = ((cols * 52) / 100).to_u16()
+                let pane_w = if list_w.to_u64() > 2 { list_w.to_u64() - 2 } else { 1 }
+                let preview_w = if cols > list_w.to_u64() + 3 { cols - list_w.to_u64() - 3 } else { 20 }
+                v.col_keyed("dash_list", split_pane_box(.Fixed(list_w))) { mut v =>
                     draw_pr_list(mut v, s, list, th, accent, loading, tick, list_vp, pane_w)
                 }
-                v.col_keyed("dash_preview", panel_box(.Fill, th)) { mut v =>
-                    draw_pr_preview(mut v, s, sel_pr, th, accent)
+                v.divider(.{ foreground: dad.ui.art.border_color(s.color), border: .Single, axis: .Vertical })
+                v.col_keyed("dash_preview", split_pane_box(.Fill)) { mut v =>
+                    draw_pr_preview(mut v, s, sel_pr, th, accent, preview_w)
                 }
             } else {
-                let pane_w = if cols > 4 { cols - 4 } else { 1 }
-                v.col_keyed("dash_list", panel_box(.Fill, th)) { mut v =>
+                let pane_w = if cols > 2 { cols - 2 } else { 1 }
+                v.col_keyed("dash_list", split_pane_box(.Fill)) { mut v =>
                     draw_pr_list(mut v, s, list, th, accent, loading, tick, list_vp, pane_w)
                 }
             }
         }
+        v.divider(foreground: dad.ui.art.border_color(s.color), border: .Single)
 
         tui.kit.key_hints(mut v, "dash_hints", dashboard_hints(cols))
 
@@ -1129,7 +1252,7 @@ pub fn update_dashboard(mut s: DashboardState, msg: DashboardMsg) -> tui.Action 
             s.loading_section_id = .Some(section_id.clone())
             .Redraw
         }
-        .SectionLoaded { section_id, prs, error, rate_limit, local_states } => {
+        .SectionLoaded { section_id, prs, error, rate_limit, local_states, now_unix_ns } => {
             s.prs_by_section.insert(section_id.clone(), prs.clone())
             match error {
                 .Some(err_msg) => { s.errors_by_section.insert(section_id.clone(), err_msg.clone()) }
@@ -1138,6 +1261,9 @@ pub fn update_dashboard(mut s: DashboardState, msg: DashboardMsg) -> tui.Action 
             s.loaded_sections.insert(section_id.clone())
             if rate_limit is .Some(rem) {
                 s.rate_limit_remaining = .Some(rem)
+            }
+            if now_unix_ns > 0 {
+                s.now_unix_ns = now_unix_ns
             }
             for (k, v) in local_states.entries() {
                 s.local_states.insert(k.clone(), v.clone())
@@ -1208,6 +1334,7 @@ pub fn run_dashboard_session(
     std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
+    state.now_unix_ns = std.sys.Clock.wall().ns
     flush_pending_load(mut state, cmd_sink)
     let config = tui.RunConfig { title: "dad - PR Dashboard", tick_ms: 100u64 }
     let rt = tui.Runtime.new<DashboardMsg>(120, 36, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)

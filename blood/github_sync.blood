@@ -41,6 +41,7 @@ pub struct SearchSectionResult {
     pub section: dad.DashboardSection
     pub prs: Vec<dad.OpenPrSummary>
     pub error: Option<str> = .None
+    pub rate_limit_remaining: Option<u64> = .None
 }
 
 // --- Wire payloads (encoded with std.Json) ---
@@ -638,6 +639,28 @@ priv fn parse_search_items(raw: str) -> Vec<dad.OpenPrSummary> {
         i += 1
         let repo_url = jstr(item, "repository_url")
         let .Some(slug) = parse_repo_from_api_url(repo_url) else { continue }
+        let raw_state = std.text.ascii_lower_str(jstr(item, "state"))
+        let merged_at = match jfield(item, "pull_request") {
+            .Some(pr_obj) => jstr(pr_obj, "merged_at")
+            .None => ""
+        }
+        let state = if merged_at.len() > 0 {
+            "merged"
+        } else if raw_state == "closed" {
+            "closed"
+        } else {
+            "open"
+        }
+        let labels: Vec<str> = []
+        let li: u64 = 0
+        while true {
+            let .Some(lbl) = jelem(item, "labels", li) else { break }
+            li += 1
+            let name = jstr(lbl, "name")
+            if name.len() > 0 {
+                labels.push(name)
+            }
+        }
         out.push(dad.OpenPrSummary {
             owner: slug.owner.clone()
             repo: slug.repo.clone()
@@ -652,6 +675,11 @@ priv fn parse_search_items(raw: str) -> Vec<dad.OpenPrSummary> {
             review_decision: .None
             ci_status: .None
             unresolved_threads: .None
+            state: state
+            body: jstr(item, "body")
+            labels: labels
+            branch: ""
+            base: ""
         })
     }
     out
@@ -1270,11 +1298,13 @@ pub fn search_dashboard_prs(
             section: section.clone()
             prs: parse_search_items(res.body)
             error: .None
+            rate_limit_remaining: res.rate_limit_remaining
         }
         .Err(err) => SearchSectionResult {
             section: section.clone()
             prs: []
             error: .Some(err.message.clone())
+            rate_limit_remaining: .None
         }
     }
 }

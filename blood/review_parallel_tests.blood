@@ -318,3 +318,52 @@ test "story parallel: live story reports start and done progress" {
         assert ParallelMockHttp.calls() == 1u64
     }
 }
+
+test "review parallel: impact model rubric and second-look verification emit stages" {
+    if std.os.target() == .Wasm { return }
+    let env = p_env()?
+    provide {
+        std.sys.Env.Fixed(move env),
+        std.sys.SystemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ParallelMockHttpMem,
+        ParallelMockClient,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        // Reply carries both impact level and a P1 blocker so both rubric & second-look run.
+        let p1_reply = "{\"level\":5,\"band\":\"high\",\"reason\":\"auth critical\",\"findings\":[{\"priority\":\"P1\",\"type\":\"logic\",\"path\":\"src/auth/session.ts\",\"line\":2,\"title\":\"Bypassed token check\",\"why\":\"Allows invalid session token to pass authentication.\",\"fix\":\"Reject missing token.\"}],\"verified\":[]}"
+        ParallelMockHttp.reset()
+        ParallelMockHttp.set_reply(p1_reply)
+
+        let events_ch = std.sync.Channel.new<dad.progress.ProgressEvent>(0u64)
+        let events_sink = events_ch.sink()
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+
+        let snapshot = p_snapshot("src/auth/session.ts")
+        let outcome = try run_live_review_parallel(
+            snapshot,
+            ReviewOptions { cwd: "", impact_mode: "model", quick: true },
+            LiveModelConfig { backend: "openai" },
+            events_sink,
+            waker,
+        )
+
+        std.sync.Sink.release(move events_sink)
+        let events = std.sync.Channel.into_vec(move events_ch)
+        terminal.WakeChannel.close(move wake)
+
+        let .Ok((review, _)) = outcome else { fail dad.dad_err("impact/second-look review failed") }
+        assert review.impact.level == 5
+        assert review.impact.by == "model"
+        assert review.sources.contains("second-look")
+        assert event_state(events.clone(), "impact") is .Some("done")
+        assert event_state(events.clone(), "second-look") is .Some("done")
+        // 1 impact + 1 quick general lens + 1 second-look = 3 calls.
+        assert ParallelMockHttp.calls() == 3u64
+    }
+}

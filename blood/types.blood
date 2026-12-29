@@ -222,6 +222,16 @@ pub struct OpenPrSummary {
     pub ci_status: Option<str> = .None
     @std.Json(omit_empty: true)
     pub unresolved_threads: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub state: str = "open"
+    @std.Json(omit_empty: true)
+    pub body: str = ""
+    @std.Json(omit_empty: true)
+    pub labels: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub branch: str = ""
+    @std.Json(omit_empty: true)
+    pub base: str = ""
 }
 
 // --- Story / Comprehension Types ---

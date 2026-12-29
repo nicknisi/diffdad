@@ -1410,6 +1410,199 @@ priv fn finalize_parallel_review(
     (review, state)
 }
 
+priv fn evaluate_impact_rubric_live(
+    snapshot: dad.PrSnapshot,
+    diff_text: str,
+    base_impact: dad.ImpactSummary,
+    cfg: LiveModelConfig,
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+) -> dad.ImpactSummary needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    terminal.TermWakeSys,
+} {
+    emit_live_progress(sink, waker, "impact", "evaluating impact rubric", "start")
+    let system = "You evaluate PR change impact on a 1..5 rubric. Return strict JSON: {\"level\":1..5,\"band\":\"low\"|\"medium\"|\"high\",\"reason\":\"short explanation\"}."
+    let snippet = if diff_text.len() > 16000 { diff_text[..std.text.floor_char_boundary(diff_text, 16000)].clone() } else { diff_text.clone() }
+    let user = "PR: ${snapshot.pr.title}\nFiles: ${snapshot.files.len()}\n\nDiff:\n${snippet}"
+    let req = dad.backends.ModelRequest {
+        backend: cfg.backend.clone()
+        prompt: user
+        system: system
+        cwd: cfg.cwd.clone()
+        model: cfg.model.clone()
+        thinking: cfg.thinking.clone()
+        tools: []
+        max_tool_turns: 4
+        timeout_secs: 120
+    }
+    let reply = match (try dad.backends.run_model_session(req)) {
+        .Ok(r) => r.text
+        .Err(_) => {
+            emit_live_progress(sink, waker, "impact", "impact rubric failed; using diff signals", "fail")
+            return base_impact.clone()
+        }
+    }
+    let .Some(cur) = json_object_of(reply) else {
+        emit_live_progress(sink, waker, "impact", "impact rubric failed; using diff signals", "fail")
+        return base_impact.clone()
+    }
+    let lvl_opt: Option<u64> = match (try cur.get_field("level")).ok() {
+        .Some(.Some(v)) => (try v.as_u64()).ok()
+        _ => .None
+    }
+    let .Some(lvl) = lvl_opt else {
+        emit_live_progress(sink, waker, "impact", "impact rubric failed; using diff signals", "fail")
+        return base_impact.clone()
+    }
+    if lvl < 1 || lvl > 5 {
+        emit_live_progress(sink, waker, "impact", "impact rubric failed; using diff signals", "fail")
+        return base_impact.clone()
+    }
+    let band = if lvl >= 4 { "high" } else if lvl >= 2 { "medium" } else { "low" }
+    let reason = match (try cur.get_field("reason")).ok() {
+        .Some(.Some(v)) => (try v.as_str()).ok() ?? "model impact rubric"
+        _ => "model impact rubric"
+    }
+    let reasons = base_impact.reasons.clone()
+    reasons.push(dad.ImpactSignal { signal: "impact-rubric", detail: reason, from: "model" })
+    emit_live_progress(sink, waker, "impact", "impact ${lvl}/5 (${band})", "done")
+    dad.ImpactSummary { level: lvl, band, by: "model", reasons }
+}
+
+priv fn run_second_look_live(
+    snapshot: dad.PrSnapshot,
+    diff_text: str,
+    findings: Vec<dad.VerifiedFinding>,
+    cfg: LiveModelConfig,
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+) -> (Vec<dad.VerifiedFinding>, bool) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    terminal.TermWakeSys,
+} {
+    let blockers: Vec<dad.VerifiedFinding> = []
+    for f in findings {
+        if f.priority == "P0" || f.priority == "P1" {
+            blockers.push(f.clone())
+        }
+    }
+    if blockers.len() == 0 {
+        return (findings.clone(), false)
+    }
+    let b_word = if blockers.len() == 1 { "blocker" } else { "blockers" }
+    emit_live_progress(sink, waker, "second-look", "verifying ${blockers.len()} ${b_word}", "start")
+
+    let candidate_lines: Vec<str> = []
+    for b in blockers {
+        let loc = match b.line {
+            .Some(l) => "${b.path}:${l}"
+            .None => b.path.clone()
+        }
+        candidate_lines.push("- [${b.fingerprint}] ${b.priority} ${loc}: ${b.title} — ${b.why}")
+    }
+    let snippet = if diff_text.len() > 24000 { diff_text[..std.text.floor_char_boundary(diff_text, 24000)].clone() } else { diff_text.clone() }
+    let system = "You are a skeptical second-look reviewer verifying P0/P1 blockers. Return strict JSON: {\"verified\":[{\"fingerprint\":\"...\",\"keep\":true|false,\"priority\":\"P0\"|\"P1\"|\"P2\",\"check\":\"verification note\"}]}."
+    let user = "PR: ${snapshot.pr.title}\n\nCandidate blockers:\n${std.text.join(candidate_lines, "\n")}\n\nDiff:\n${snippet}"
+    let req = dad.backends.ModelRequest {
+        backend: cfg.backend.clone()
+        prompt: user
+        system: system
+        cwd: cfg.cwd.clone()
+        model: cfg.model.clone()
+        thinking: cfg.thinking.clone()
+        tools: cfg.tools.clone()
+        max_tool_turns: 6
+        timeout_secs: 180
+    }
+    let reply = match (try dad.backends.run_model_session(req)) {
+        .Ok(r) => r.text
+        .Err(_) => {
+            emit_live_progress(sink, waker, "second-look", "second look failed", "fail")
+            return (findings.clone(), false)
+        }
+    }
+    let .Some(cur) = json_object_of(reply) else {
+        emit_live_progress(sink, waker, "second-look", "second look failed", "fail")
+        return (findings.clone(), false)
+    }
+    let arr_opt: Option<std.json.Cursor> = match (try cur.get_field("verified")).ok() {
+        .Some(.Some(v)) => .Some(v)
+        _ => .None
+    }
+    let .Some(arr) = arr_opt else {
+        emit_live_progress(sink, waker, "second-look", "second look failed", "fail")
+        return (findings.clone(), false)
+    }
+
+    let drop_fps: Set<str> = Set.new()
+    let new_prio: Map<str, str> = Map.new()
+    let check_notes: Map<str, str> = Map.new()
+    let it = arr
+    loop {
+        let elem = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(item) = elem else { break }
+        let fp = match (try item.get_field("fingerprint")).ok() {
+            .Some(.Some(v)) => (try v.as_str()).ok() ?? ""
+            _ => ""
+        }
+        if fp.len() == 0 { continue }
+        let keep = match (try item.get_field("keep")).ok() {
+            .Some(.Some(v)) => (try v.as_bool()).ok() ?? true
+            _ => true
+        }
+        if !keep {
+            drop_fps.insert(fp)
+            continue
+        }
+        if (try item.get_field("priority")).ok() is .Some(.Some(pv)) {
+            if (try pv.as_str()).ok() is .Some(ps) {
+                let up = std.text.ascii_upper_str(ps.trim())
+                if up == "P0" || up == "P1" || up == "P2" {
+                    new_prio.insert(fp.clone(), up)
+                }
+            }
+        }
+        if (try item.get_field("check")).ok() is .Some(.Some(cv)) {
+            if (try cv.as_str()).ok() is .Some(cs) {
+                if cs.trim().len() > 0 {
+                    check_notes.insert(fp.clone(), cs.trim().clone())
+                }
+            }
+        }
+    }
+
+    let out: Vec<dad.VerifiedFinding> = []
+    let kept_blockers: u64 = 0
+    for f in findings {
+        if drop_fps.contains(f.fingerprint) {
+            continue
+        }
+        let next_f = f.clone()
+        if new_prio.lookup(f.fingerprint) is .Some(np) && np != next_f.priority {
+            next_f.was = .Some(next_f.priority.clone())
+            next_f.priority = np
+        }
+        if check_notes.lookup(f.fingerprint) is .Some(note) {
+            next_f.check = .Some(note)
+        }
+        if next_f.priority == "P0" || next_f.priority == "P1" {
+            kept_blockers += 1
+        }
+        out.push(next_f)
+    }
+    emit_live_progress(sink, waker, "second-look", "second look: ${kept_blockers}/${blockers.len()} verified", "done")
+    (out, true)
+}
+
 /// Full review pass with every lens running concurrently against the real backend, reporting
 /// the same `ProgressEvent` stages the TUI loading card consumes.
 pub fn run_live_review_parallel(
@@ -1518,6 +1711,10 @@ pub fn run_live_review_parallel(
         }
     }
 
+    if opts.impact_mode == "model" && !std.tasks.scope_cancelled() {
+        impact = evaluate_impact_rubric_live(snapshot, noise.diff, impact, cfg, sink, waker)
+    }
+
     let specs = lens_plan(opts.types.clone(), opts.quick)
     let lens_list = lens_names(specs.clone())
     emit_live_progress(
@@ -1604,11 +1801,25 @@ pub fn run_live_review_parallel(
         findings,
         impact,
         effort,
-        noise,
+        noise.clone(),
         rules_block,
         impact_block,
         prior_opt,
     )
+    let (verified_findings, ran_second_look) = if !std.tasks.scope_cancelled() {
+        run_second_look_live(snapshot, noise.diff, review.findings.clone(), cfg, sink, waker)
+    } else {
+        (review.findings.clone(), false)
+    }
+    if ran_second_look {
+        let new_score = compute_score(verified_findings.clone(), review.impact.level)
+        review.findings = verified_findings.clone()
+        review.score = new_score
+        review.sources.push("second-look")
+        state.findings = verified_findings
+        state.score = new_score
+        state.sources.push("second-look")
+    }
     let fnd_word = if review.findings.len() == 1 { "finding" } else { "findings" }
     emit_live_progress(
         sink,

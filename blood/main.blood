@@ -457,7 +457,53 @@ priv fn run_interactive_workbench(
                 w_cancel,
             )
             while !w_cancel.is_cancelled() {
-                match (try cmd_ch.recv()) {
+                let recv_res: Result<dad.ui.workbench.WorkbenchCommand, str> = if tk_copy == "pr" && parsed_copy.poll_seconds > 0 {
+                    let poll_ns = parsed_copy.poll_seconds * 1_000_000_000u64
+                    match cmd_ch.recv_timeout(poll_ns) {
+                        .Ok(c) => .Ok(c)
+                        .Err(.Timeout) => {
+                            if w_cancel.is_cancelled() {
+                                break
+                            }
+                            if (try fetch_snapshot_for_target(tk_copy, pr_copy, parsed_copy.base.clone(), cwd_copy)).ok() is .Some(polled) {
+                                let changed = match loaded_ctx {
+                                    .Some((prev_s, _)) => {
+                                        prev_s.pr.head_sha != polled.pr.head_sha
+                                            || prev_s.comments.len() != polled.comments.len()
+                                            || prev_s.reviews.len() != polled.reviews.len()
+                                            || prev_s.checks.len() != polled.checks.len()
+                                    }
+                                    .None => false
+                                }
+                                if changed {
+                                    let prev_traces: Option<Vec<dad.TraceSessionSummary>> = match loaded_ctx {
+                                        .Some((_, tr)) => .Some(tr.clone())
+                                        .None => .None
+                                    }
+                                    if prev_traces is .Some(tr_owned) {
+                                        loaded_ctx = .Some((polled.clone(), tr_owned))
+                                    }
+                                    send_wb(
+                                        w_sink,
+                                        waker,
+                                        dad.ui.workbench.WorkbenchMsg.SyncReady {
+                                            snapshot: polled
+                                            reason: "Synced background poll"
+                                        },
+                                    )
+                                }
+                            }
+                            continue
+                        }
+                        .Err(.Closed) => .Err("closed")
+                    }
+                } else {
+                    match (try cmd_ch.recv()) {
+                        .Ok(c) => .Ok(c)
+                        .Err(_) => .Err("closed")
+                    }
+                }
+                match recv_res {
                     .Ok(.Shutdown) => break
                     .Ok(.RetryLoad) => {
                         loaded_ctx = run_workbench_worker_attempt(
@@ -625,8 +671,9 @@ priv fn run_dashboard_loop(
                                             section_id: section.id.clone()
                                             prs: res.prs
                                             error: res.error
-                                            rate_limit: .None
+                                            rate_limit: res.rate_limit_remaining
                                             local_states: local_map
+                                            now_unix_ns: std.sys.Clock.wall().ns
                                         },
                                     )
                                 }
@@ -640,6 +687,7 @@ priv fn run_dashboard_loop(
                                             error: .None
                                             rate_limit: .None
                                             local_states: local_map
+                                            now_unix_ns: std.sys.Clock.wall().ns
                                         },
                                     )
                                 }
