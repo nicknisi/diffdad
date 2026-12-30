@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="packages/site/public/icon-512x512.png" width="120" height="120" alt="Diff Dad" />
+  <img src="packages/site/public/icon-512x512.png" width="120" height="120" alt="Dad" />
 </p>
 
-<h1 align="center">Diff Dad (<code>dad</code>)</h1>
+<h1 align="center">Dad (<code>dad</code>)</h1>
 
 <p align="center">
   Measure twice, merge once.<br/>
