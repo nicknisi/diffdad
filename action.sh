@@ -170,7 +170,7 @@ case "${SOURCE:-review}" in
         context="${PR_TITLE:-}${PR_BODY:-}"
       fi
     fi
-    [ -z "${CONTEXT:-}" ] || args+=("--context=$context")
+    [ -z "$context" ] || args+=("--context=$context")
     # Strip all GitHub tokens while reviewing untrusted PR code inside the detached worktree.
     env -u GH_TOKEN -u GITHUB_TOKEN -u DIFFDAD_GITHUB_TOKEN \
       DAD_ACTION_PR="$GITHUB_REPOSITORY#$PR" \
