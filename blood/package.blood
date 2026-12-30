@@ -1,6 +1,6 @@
 Package {
     name: "dad"
-    version: "1.0.0" // x-release-please-version
+    version: "1.1.0" // x-release-please-version
     entry: "dad.main"
     ffi: Ffi {}
     deps: [

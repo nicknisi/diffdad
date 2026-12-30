@@ -1,6 +1,6 @@
 {
   "name": "@nicknisi/dad",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Native terminal workbench, MCP server, and Pi extension for reviewing GitHub pull requests and local changes.",
   "keywords": [
     "code-review",
