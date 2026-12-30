@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/nicknisi/dad/compare/v0.22.0...v1.0.0) (2026-12-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* rewrite dad CLI, TUI, review engine, and MCP server in Blood ([#106](https://github.com/nicknisi/dad/issues/106))
+
+### Features
+
+* rewrite dad CLI, TUI, review engine, and MCP server in Blood ([#106](https://github.com/nicknisi/dad/issues/106)) ([145266b](https://github.com/nicknisi/dad/commit/145266bab19839e51abb5d2a1a60c4807b7af3ce))
+
 ## [0.22.0](https://github.com/nicknisi/diffdad/compare/v0.21.2...v0.22.0) (2026-12-28)
 
 
