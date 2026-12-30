@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -567,7 +576,8 @@ describe('A5: Model subprocess confinement and GitHub token sanitization', () =>
   it('strips GH_TOKEN, GITHUB_TOKEN, and DIFFDAD_GITHUB_TOKEN from spawned pi CLI and passes isolation flags', () => {
     const repo = createSampleGitRepo();
     const binDir = makeTempDir('dad-accept-fakebin-');
-    const logPath = join(binDir, 'pi-capture.json');
+    const logDir = join(binDir, 'pi-captures');
+    mkdirSync(logDir, { recursive: true });
     const xdg = makeTempDir('dad-accept-xdg-');
     try {
       const fakePi = join(binDir, 'pi');
@@ -575,6 +585,7 @@ describe('A5: Model subprocess confinement and GitHub token sanitization', () =>
         fakePi,
         `#!/usr/bin/env node
 const fs = require('node:fs');
+const path = require('node:path');
 const payload = {
   argv: process.argv.slice(2),
   leakedTokens: {
@@ -583,7 +594,8 @@ const payload = {
     DIFFDAD_GITHUB_TOKEN: process.env.DIFFDAD_GITHUB_TOKEN ?? null,
   },
 };
-fs.writeFileSync(${JSON.stringify(logPath)}, JSON.stringify(payload));
+const out = path.join(${JSON.stringify(logDir)}, process.pid + '-' + Date.now() + '.json');
+fs.writeFileSync(out, JSON.stringify(payload));
 const reply = JSON.stringify({
   type: 'message_end',
   message: {
@@ -616,19 +628,26 @@ process.stdout.write(reply + '\\n');
         },
       );
       assert.equal(res.status, 0, res.stderr);
-      assert.ok(existsSync(logPath), 'fake pi executable was never invoked');
-      const captured = JSON.parse(readFileSync(logPath, 'utf8')) as {
-        argv: string[];
-        leakedTokens: Record<string, string | null>;
-      };
-      assert.equal(captured.leakedTokens.GH_TOKEN, null, 'GH_TOKEN leaked to model subprocess');
-      assert.equal(captured.leakedTokens.GITHUB_TOKEN, null, 'GITHUB_TOKEN leaked to model subprocess');
-      assert.equal(captured.leakedTokens.DIFFDAD_GITHUB_TOKEN, null, 'DIFFDAD_GITHUB_TOKEN leaked to model subprocess');
-      for (const flag of ['--no-session', '--no-extensions', '--no-skills', '--no-mcp', '--no-tools']) {
-        assert.ok(
-          captured.argv.includes(flag),
-          `expected isolation flag ${flag} in pi argv: ${captured.argv.join(' ')}`,
+      const captureFiles = readdirSync(logDir).filter((f) => f.endsWith('.json'));
+      assert.ok(captureFiles.length > 0, 'fake pi executable was never invoked');
+      for (const file of captureFiles) {
+        const captured = JSON.parse(readFileSync(join(logDir, file), 'utf8')) as {
+          argv: string[];
+          leakedTokens: Record<string, string | null>;
+        };
+        assert.equal(captured.leakedTokens.GH_TOKEN, null, 'GH_TOKEN leaked to model subprocess');
+        assert.equal(captured.leakedTokens.GITHUB_TOKEN, null, 'GITHUB_TOKEN leaked to model subprocess');
+        assert.equal(
+          captured.leakedTokens.DIFFDAD_GITHUB_TOKEN,
+          null,
+          'DIFFDAD_GITHUB_TOKEN leaked to model subprocess',
         );
+        for (const flag of ['--no-session', '--no-extensions', '--no-skills', '--no-mcp', '--no-tools']) {
+          assert.ok(
+            captured.argv.includes(flag),
+            `expected isolation flag ${flag} in pi argv: ${captured.argv.join(' ')}`,
+          );
+        }
       }
     } finally {
       repo.cleanup();
@@ -728,5 +747,124 @@ describe('A7: Blood toolchain and compiled binary gates', () => {
     const elapsedMs = performance.now() - t0;
     assert.equal(ver.status, 0, ver.stderr);
     assert.ok(elapsedMs < 500, `expected native binary cold start < 500ms, got ${elapsedMs.toFixed(1)}ms`);
+  });
+});
+
+describe('A8: Second Look parity (progress JSONL, models, doctor --json, saved reviews)', () => {
+  it('emits NDJSON progress events on stderr and enriched JsonReport on stdout for demo', () => {
+    const res = runTarget(['demo', '--progress-jsonl', '--json', '--no-color']);
+    assert.equal(res.status, 0, res.stderr);
+    const events = res.stderr
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as { type: string; stage: string; state: string });
+    assert.ok(events.some((e) => e.type === 'progress' && e.stage === 'pr' && e.state === 'done'));
+    assert.ok(events.some((e) => e.type === 'progress' && e.stage === 'review' && e.state === 'done'));
+    const json = JSON.parse(res.stdout) as { coverage?: { files: number }; scope?: { kind: string } };
+    assert.ok((json.coverage?.files ?? 0) > 0);
+    assert.equal(json.scope?.kind, 'pr');
+  });
+
+  it('persists per-role reviewer assignments via models and reports them in doctor --json', () => {
+    const xdgCfg = makeTempDir('dad-a8-cfg-');
+    try {
+      const env = { XDG_CONFIG_HOME: xdgCfg };
+      const setRes = runTarget(['models', 'verify', '--backend', 'claude', '--model', 'sonnet', '--thinking', 'high'], {
+        env,
+      });
+      assert.equal(setRes.status, 0, setRes.stderr);
+      assert.ok(setRes.stdout.includes('verify'));
+      assert.ok(setRes.stdout.includes('claude'));
+      assert.ok(setRes.stdout.includes('sonnet'));
+
+      const docRes = runTarget(['doctor', '--json'], { env });
+      assert.equal(docRes.status, 0, docRes.stderr);
+      const doc = JSON.parse(docRes.stdout) as { reviewers: { role: string; backend: string; model?: string }[] };
+      const verify = doc.reviewers.find((r) => r.role === 'verify');
+      assert.equal(verify?.backend, 'claude');
+      assert.equal(verify?.model, 'sonnet');
+
+      const resetRes = runTarget(['models', 'verify', '--reset', '--json'], { env });
+      assert.equal(resetRes.status, 0, resetRes.stderr);
+      const lineup = JSON.parse(resetRes.stdout) as { role: string; backend: string }[];
+      assert.equal(lineup.find((r) => r.role === 'verify')?.backend, 'auto');
+    } finally {
+      rmSync(xdgCfg, { recursive: true, force: true });
+    }
+  });
+
+  it('saves local reviews and serves history, status, show, findings, and again', () => {
+    const repoDir = makeTempDir('dad-a8-repo-');
+    const xdgState = makeTempDir('dad-a8-state-');
+    const xdgCfg = makeTempDir('dad-a8-cfg2-');
+    try {
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' });
+      git('init', '-q', '-b', 'main');
+      writeFileSync(join(repoDir, 'app.ts'), 'export const x = 1;\n');
+      git('add', 'app.ts');
+      git(
+        '-c',
+        'commit.gpgsign=false',
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=t@e.com',
+        'commit',
+        '-q',
+        '-m',
+        'init',
+      );
+      git('checkout', '-q', '-b', 'feat/parity');
+      writeFileSync(join(repoDir, 'app.ts'), 'export const x = 2;\n');
+      git('add', 'app.ts');
+      git(
+        '-c',
+        'commit.gpgsign=false',
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=t@e.com',
+        'commit',
+        '-q',
+        '-m',
+        'update x',
+      );
+
+      const env = { XDG_STATE_HOME: xdgState, XDG_CONFIG_HOME: xdgCfg };
+      const rev = runTarget(['local', '--no-ai', '--json', '--progress-jsonl'], { cwd: repoDir, env });
+      assert.equal(rev.status, 0, rev.stderr);
+      assert.ok(rev.stderr.includes('"stage":"local"'));
+
+      const hist = runTarget(['history', '--json'], { cwd: repoDir, env });
+      assert.equal(hist.status, 0, hist.stderr);
+      const histItems = JSON.parse(hist.stdout) as { label: string }[];
+      assert.equal(histItems.length, 1);
+      assert.ok(histItems[0]?.label.includes('feat/parity'));
+
+      const st = runTarget(['status', '--json'], { cwd: repoDir, env });
+      assert.equal(st.status, 0, st.stderr);
+      const statusObj = JSON.parse(st.stdout) as { stale: boolean; score: number };
+      assert.equal(statusObj.stale, false);
+      assert.ok(statusObj.score >= 1 && statusObj.score <= 5);
+
+      // Edit file to verify staleness detection
+      writeFileSync(join(repoDir, 'app.ts'), 'export const x = 3;\n');
+      const st2 = runTarget(['status', '--json'], { cwd: repoDir, env });
+      assert.equal(st2.status, 0, st2.stderr);
+      assert.equal((JSON.parse(st2.stdout) as { stale: boolean }).stale, true);
+
+      const show = runTarget(['show', '--json'], { cwd: repoDir, env });
+      assert.equal(show.status, 0, show.stderr);
+      assert.ok(JSON.parse(show.stdout).review);
+
+      const again = runTarget(['again', '--no-ai', '--plain', '--no-color'], { cwd: repoDir, env });
+      assert.equal(again.status, 0, again.stderr);
+      assert.ok(again.stdout.includes('feat/parity'));
+    } finally {
+      rmSync(repoDir, { recursive: true, force: true });
+      rmSync(xdgState, { recursive: true, force: true });
+      rmSync(xdgCfg, { recursive: true, force: true });
+    }
   });
 });

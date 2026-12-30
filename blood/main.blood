@@ -208,10 +208,57 @@ priv fn run_workbench_worker_attempt(
     )
 
     let local_state = dad.state.load_local_state(pr_key.clone())
+
+    // For GitHub PRs, check out into an isolated temporary worktree/clone so codebase tools,
+    // base-ref rules, and repo impact inspect the exact PR head without touching the caller's tree.
+    let checkout_opt: Option<dad.github.PrCheckout> = if target_kind == "pr" {
+        if pr_ref is .Some(ref_pr) {
+            let sha12 = if snapshot.pr.head_sha.len() > 12 { snapshot.pr.head_sha[..12].clone() } else { snapshot.pr.head_sha.clone() }
+            send_wb(
+                msg_sink,
+                waker,
+                dad.ui.workbench.WorkbenchMsg.Progress(dad.progress.ProgressEvent {
+                    stage: "pr"
+                    label: "checking out ${pr_key} (${sha12})"
+                    state: "start"
+                }),
+            )
+            let co = dad.github.prepare_pr_checkout(ref_pr, snapshot.pr.head_sha, snapshot.pr.base, cwd)
+            if co.is_some() {
+                send_wb(
+                    msg_sink,
+                    waker,
+                    dad.ui.workbench.WorkbenchMsg.Progress(dad.progress.ProgressEvent {
+                        stage: "pr"
+                        label: "checked out ${pr_key} (${sha12})"
+                        state: "done"
+                    }),
+                )
+            }
+            co
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    defer {
+        if checkout_opt is .Some(co) {
+            dad.github.cleanup_pr_checkout(co)
+        }
+    }
+
     let ctx = dad.cli.prepare_live_context(snapshot, parsed, local_state, cwd, false)
     let opts = ctx.0
     let allow_local_repo = ctx.1
     let traces = ctx.2
+    let review_cwd = if allow_local_repo { cwd.clone() } else { "" }
+    if checkout_opt is .Some(co) {
+        opts.cwd = co.dir.clone()
+        opts.no_tools = parsed.no_tools
+        allow_local_repo = true
+        review_cwd = co.dir.clone()
+    }
 
     let resolved_res = try dad.cli.resolve_live_backend(parsed)
     let resolved: Option<str> = match resolved_res {
@@ -261,12 +308,19 @@ priv fn run_workbench_worker_attempt(
         } else {
             ["read", "grep", "find"]
         }
+        let loaded_cfg = dad.config.load_config()
+        let routes = dad.config.resolve_reviewer_routes(
+            loaded_cfg.config,
+            parsed.forced_runner,
+            parsed.raw_thinking_flag.clone(),
+        )
         let cfg = dad.review.LiveModelConfig {
             backend: backend
             model: parsed.model.clone()
             thinking: parsed.thinking.clone()
             tools: tools
-            cwd: if allow_local_repo { cwd.clone() } else { "" }
+            cwd: review_cwd.clone()
+            routes: routes
         }
         let preliminary = dad.review.build_preliminary_review(snapshot)
 
@@ -849,6 +903,501 @@ priv fn run_dashboard_loop(
     0u8
 }
 
+priv fn emit_jsonl_if(enabled: bool, stage: str, label: str, state: str) needs { std.sys.Stdio } {
+    if enabled {
+        dad.progress.emit_progress_jsonl(dad.progress.ProgressEvent {
+            stage: stage.clone()
+            label: label.clone()
+            state: state.clone()
+        })
+    }
+}
+
+priv fn short_sha_12(sha: str) -> str {
+    let trimmed = sha.trim()
+    if trimmed.len() > 12 { trimmed[..12].clone() } else { trimmed.clone() }
+}
+
+priv fn run_headless_review(
+    target_kind: str,
+    pr_ref: Option<dad.ParsedPrRef>,
+    resolve_current_pr: bool,
+    parsed: dad.cli.CliParsed,
+    color: bool,
+    truecolor: bool,
+    cwd: str,
+) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    dad.proc.HttpClient,
+    std.tasks.Tasks,
+} {
+    let started_ms = dad.progress.now_ms()
+    let emit = parsed.progress_jsonl
+    let active_pr: Option<dad.ParsedPrRef> = pr_ref.clone()
+    let token_opt: Option<str> = .None
+
+    if target_kind == "pr" {
+        let tok = match (try dad.github.resolve_github_token()) {
+            .Ok(v) => v
+            .Err(e) => {
+                std.sys.Stdio.eprintln("dad: ${e.message}")
+                return 1u8
+            }
+        }
+        token_opt = .Some(tok.clone())
+        if resolve_current_pr {
+            emit_jsonl_if(emit, "pr", "resolving pull request for current branch", "start")
+            match (try dad.github.resolve_current_branch_pr(cwd, tok, GITHUB_API)) {
+                .Ok(resolved_pr) => active_pr = .Some(resolved_pr)
+                .Err(e) => {
+                    emit_jsonl_if(emit, "pr", "failed to resolve current branch PR", "fail")
+                    std.sys.Stdio.eprintln("dad: ${e.message}")
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    let snapshot: dad.PrSnapshot = if target_kind == "pr" {
+        let .Some(target) = active_pr.clone() else {
+            std.sys.Stdio.eprintln("dad: missing pull request reference")
+            return 2u8
+        }
+        let tok = token_opt.clone() ?? ""
+        emit_jsonl_if(emit, "pr", "fetching pull request #${target.number} (${target.owner}/${target.repo})", "start")
+        match (try dad.github.fetch_pr_snapshot_parallel(target, tok, GITHUB_API)) {
+            .Ok(s) => s
+            .Err(e) => {
+                emit_jsonl_if(emit, "pr", "failed to fetch pull request #${target.number}", "fail")
+                std.sys.Stdio.eprintln("dad: ${e.message}")
+                return 1u8
+            }
+        }
+    } else {
+        emit_jsonl_if(emit, "local", "reading local branch diff", "start")
+        match (try dad.github.fetch_local_git_snapshot(cwd, parsed.base.clone())) {
+            .Ok(s) => {
+                let fw = if s.files.len() == 1 { "file" } else { "files" }
+                emit_jsonl_if(
+                    emit,
+                    "local",
+                    "read ${s.pr.branch} vs ${s.pr.base} (${s.files.len()} ${fw}, +${s.pr.additions}/-${s.pr.deletions})",
+                    "done",
+                )
+                s
+            }
+            .Err(e) => {
+                emit_jsonl_if(emit, "local", "failed to read local diff", "fail")
+                std.sys.Stdio.eprintln("dad local: ${e.message}")
+                return 1u8
+            }
+        }
+    }
+
+    let pr_key = dad.pr_key(snapshot.pr.owner.clone(), snapshot.pr.repo.clone(), snapshot.pr.number)
+
+    // Isolated PR checkout (temporary git worktree for matching repo, blobless clone for foreign repo).
+    let checkout_opt: Option<dad.github.PrCheckout> = if target_kind == "pr" {
+        if active_pr is .Some(target) {
+            let sha12 = short_sha_12(snapshot.pr.head_sha)
+            emit_jsonl_if(emit, "pr", "checking out ${pr_key} (${sha12})", "start")
+            let co = dad.github.prepare_pr_checkout(target, snapshot.pr.head_sha, snapshot.pr.base, cwd)
+            if co.is_some() {
+                emit_jsonl_if(emit, "pr", "checked out ${pr_key} (${sha12})", "done")
+            } else {
+                let fw = if snapshot.files.len() == 1 { "file" } else { "files" }
+                emit_jsonl_if(emit, "pr", "fetched ${pr_key} (${snapshot.files.len()} ${fw})", "done")
+            }
+            co
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    defer {
+        if checkout_opt is .Some(co) {
+            dad.github.cleanup_pr_checkout(co)
+        }
+    }
+
+    let local_state = dad.state.load_local_state(pr_key.clone())
+    let ctx = dad.cli.prepare_live_context(snapshot, parsed, local_state, cwd, true)
+    let opts = ctx.0
+    let allow_local_repo = ctx.1
+    let traces = ctx.2
+    let review_cwd = if allow_local_repo { cwd.clone() } else { "" }
+    if checkout_opt is .Some(co) {
+        opts.cwd = co.dir.clone()
+        opts.no_tools = parsed.no_tools
+        allow_local_repo = true
+        review_cwd = co.dir.clone()
+    }
+
+    let resolved: Option<str> = match (try dad.cli.resolve_live_backend(parsed)) {
+        .Ok(b) => b
+        .Err(e) => {
+            std.sys.Stdio.eprintln("dad: ${e.message}")
+            return 1u8
+        }
+    }
+
+    let section = dad.cli.section_for(parsed)
+    let need_live_story = parsed.comment || section == "all" || section == "overview"
+    let need_live_recap = section == "all" || section == "recap"
+
+    let review_o: Option<dad.ReviewResult> = .None
+    let story_o: Option<dad.StoryDocument> = .None
+    let recap_o: Option<dad.RecapDocument> = .None
+    let core_state_o: Option<dad.CoreReviewState> = .None
+    let from_cache = false
+    let runs: u64 = 0
+
+    if resolved is .Some(backend) {
+        let cache_key: Option<str> = if !parsed.no_cache && parsed.state.is_none() {
+            .Some(dad.cli.review_cache_key(backend.clone(), parsed, snapshot))
+        } else {
+            .None
+        }
+        if cache_key is .Some(key) {
+            if dad.cli.load_cached_review(key) is .Some(hit) {
+                let reanchored = dad.reanchor.reanchor_story(hit.1, snapshot.files, snapshot.pr.head_sha)
+                review_o = .Some(hit.0)
+                story_o = .Some(reanchored.story)
+                recap_o = .Some(hit.2)
+                from_cache = true
+                emit_jsonl_if(emit, "review", "loaded cached review (${snapshot.files.len()} files)", "done")
+            }
+        }
+
+        if review_o.is_none() {
+            let tools: Vec<str> = if parsed.no_tools || !allow_local_repo {
+                []
+            } else {
+                ["read", "grep", "find"]
+            }
+            let loaded_cfg = dad.config.load_config()
+            let routes = dad.config.resolve_reviewer_routes(
+                loaded_cfg.config,
+                parsed.forced_runner,
+                parsed.raw_thinking_flag.clone(),
+            )
+            let cfg = dad.review.LiveModelConfig {
+                backend: backend.clone()
+                model: parsed.model.clone()
+                thinking: parsed.thinking.clone()
+                tools: tools
+                cwd: review_cwd.clone()
+                routes: routes
+            }
+            let wake = terminal.WakeChannel.open()
+            let waker = wake.waker()
+            let prog_ch = std.sync.Channel.new<dad.progress.ProgressEvent>(0u64)
+            let prog_sink = prog_ch.sink()
+
+            let snap_r = snapshot.clone()
+            let opts_r = opts.clone()
+            let cfg_r = cfg.clone()
+            let snap_s = snapshot.clone()
+            let prelim_s = dad.review.build_preliminary_review(snapshot)
+            let cfg_s = cfg.clone()
+            let snap_rc = snapshot.clone()
+            let traces_rc = traces.clone()
+            let parsed_rc = parsed.clone()
+            let cwd_rc = review_cwd.clone()
+            let do_story = need_live_story
+            let do_recap = need_live_recap
+
+            let rev_res_o: Option<Result<(dad.ReviewResult, dad.CoreReviewState), dad.DadError>> = .None
+            let story_res_o: Option<dad.StoryDocument> = .None
+            let recap_res_o: Option<dad.RecapDocument> = .None
+
+            scope {
+                let fwd_task = fork {
+                    while true {
+                        match (try prog_ch.recv()) {
+                            .Ok(ev) => {
+                                if emit {
+                                    dad.progress.emit_progress_jsonl(ev)
+                                }
+                            }
+                            .Err(_) => break
+                        }
+                    }
+                }
+                let review_task = fork {
+                    let r_sink = std.sync.Sink.share(prog_sink)
+                    defer std.sync.Sink.release(move r_sink)
+                    try dad.review.run_live_review_parallel(
+                        snap_r,
+                        opts_r,
+                        cfg_r,
+                        r_sink,
+                        waker,
+                    )
+                }
+                let story_task = fork {
+                    let s_sink = std.sync.Sink.share(prog_sink)
+                    defer std.sync.Sink.release(move s_sink)
+                    let out_story: Option<dad.StoryDocument> = if do_story {
+                        .Some(dad.story.generate_live_story_with_progress(
+                            snap_s,
+                            prelim_s,
+                            cfg_s,
+                            s_sink,
+                            waker,
+                        ))
+                    } else {
+                        .None
+                    }
+                    out_story
+                }
+                let recap_task = fork {
+                    let rc_sink = std.sync.Sink.share(prog_sink)
+                    defer std.sync.Sink.release(move rc_sink)
+                    let out_recap: Option<dad.RecapDocument> = if do_recap {
+                        dad.progress.emit_progress(rc_sink, waker, "recap", "building PR recap", "start")
+                        let rdoc = generate_recap_for_session(snap_rc, traces_rc, parsed_rc, cwd_rc)
+                        dad.progress.emit_progress(rc_sink, waker, "recap", "recap ready", "done")
+                        .Some(rdoc)
+                    } else {
+                        .None
+                    }
+                    out_recap
+                }
+
+                rev_res_o = .Some(std.tasks.Task.join_ok(move review_task))
+                story_res_o = std.tasks.Task.join_ok(move story_task)
+                recap_res_o = std.tasks.Task.join_ok(move recap_task)
+                std.sync.Channel.close(prog_ch)
+                std.tasks.Task.join_ok(move fwd_task)
+            }
+            std.sync.Sink.release(move prog_sink)
+            std.sync.Channel.release(move prog_ch)
+            terminal.WakeChannel.close(move wake)
+
+            let rev_res: Result<(dad.ReviewResult, dad.CoreReviewState), dad.DadError> = match rev_res_o {
+                .Some(r) => r
+                .None => .Err(dad.dad_err("review task returned no result"))
+            }
+            let (review, core_state) = match rev_res {
+                .Ok(pair) => pair
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("dad: ${e.message}")
+                    return 1u8
+                }
+            }
+            let story = match story_res_o {
+                .Some(s) => dad.review.reconcile_story_verdict(s, review)
+                .None => dad.review.reconcile_story_verdict(dad.story.build_heuristic_story(snapshot, review), review)
+            }
+            let recap = match recap_res_o {
+                .Some(r) => r
+                .None => dad.recap.build_heuristic_recap(snapshot, traces)
+            }
+            if cache_key is .Some(key) {
+                dad.cli.save_cached_review(key, review, story, recap, snapshot.files.len())
+            }
+            let lens_runs: u64 = if parsed.quick { 1 } else { 3 }
+            runs = lens_runs + (if do_story { 1 } else { 0 }) + (if do_recap { 1 } else { 0 })
+            review_o = .Some(review)
+            story_o = .Some(story)
+            recap_o = .Some(recap)
+            core_state_o = .Some(core_state)
+        }
+    } else {
+        let parsed_no_ai = parsed.clone()
+        parsed_no_ai.no_ai = true
+        let h_bundle = match (try dad.cli.run_review_pipeline(snapshot, parsed_no_ai, review_cwd)) {
+            .Ok(b) => b
+            .Err(e) => {
+                std.sys.Stdio.eprintln("dad: ${e.message}")
+                return 1u8
+            }
+        }
+        let fnd_word = if h_bundle.review.findings.len() == 1 { "finding" } else { "findings" }
+        emit_jsonl_if(emit, "review", "review complete · score ${h_bundle.review.score}/5 (${h_bundle.review.findings.len()} ${fnd_word})", "done")
+        review_o = .Some(h_bundle.review)
+        story_o = .Some(h_bundle.story)
+        recap_o = .Some(h_bundle.recap)
+        core_state_o = .None
+    }
+
+    let .Some(review) = review_o else {
+        std.sys.Stdio.eprintln("dad: review pipeline produced no result")
+        return 1u8
+    }
+    let .Some(story) = story_o else {
+        std.sys.Stdio.eprintln("dad: review pipeline produced no story")
+        return 1u8
+    }
+    let .Some(recap) = recap_o else {
+        std.sys.Stdio.eprintln("dad: review pipeline produced no recap")
+        return 1u8
+    }
+
+    if parsed.state is .Some(st_path) {
+        let cs = match core_state_o {
+            .Some(v) => v
+            .None => dad.CoreReviewState {
+                head: review.head.clone()
+                score: review.score
+                impact: review.impact.clone()
+                effort: review.effort.clone()
+                findings: review.findings.clone()
+                sources: review.sources.clone()
+                files_reviewed: snapshot.files.len()
+                total_files: snapshot.files.len()
+            }
+        }
+        match (try dad.state.save_core_state_atomic(st_path, cs)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("dad: ${e.message}")
+                return 1u8
+            }
+        }
+    }
+
+    // Optional --post summary|inline
+    let posted_opt: Option<dad.PostResult> = .None
+    if parsed.post_mode is .Some(mode) {
+        let post_tok = match token_opt.clone() {
+            .Some(t) => t
+            .None => match (try dad.github.resolve_github_token()) {
+                .Ok(t) => t
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("dad --post: ${e.message}")
+                    return 1u8
+                }
+            }
+        }
+        let post_pr: dad.ParsedPrRef = match active_pr.clone() {
+            .Some(p) => p
+            .None => match (try dad.github.resolve_current_branch_pr(cwd, post_tok.clone(), GITHUB_API)) {
+                .Ok(p) => p
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("dad --post: ${e.message}")
+                    return 1u8
+                }
+            }
+        }
+        let post_label = "${post_pr.owner}/${post_pr.repo}#${post_pr.number}"
+        emit_jsonl_if(emit, "post", "posting ${mode} to ${post_label}", "start")
+        let post_res = if mode == "summary" {
+            let md = dad.ci.format_pr_comment_markdown(snapshot, review, story)
+            try dad.github.post_pr_summary(post_pr, post_tok, GITHUB_API, md)
+        } else {
+            let post_snap = if target_kind == "pr" {
+                snapshot.clone()
+            } else {
+                match (try dad.github.fetch_pr_snapshot_parallel(post_pr.clone(), post_tok.clone(), GITHUB_API)) {
+                    .Ok(s) => s
+                    .Err(e) => {
+                        emit_jsonl_if(emit, "post", "failed to post to ${post_label}", "fail")
+                        std.sys.Stdio.eprintln("dad --post: ${e.message}")
+                        return 1u8
+                    }
+                }
+            }
+            try dad.github.post_pr_inline(post_pr, post_tok, GITHUB_API, post_snap, review.findings.clone())
+        }
+        match post_res {
+            .Ok(pr_post) => {
+                emit_jsonl_if(emit, "post", dad.cli.format_post_summary(pr_post.clone()), "done")
+                posted_opt = .Some(pr_post)
+            }
+            .Err(e) => {
+                emit_jsonl_if(emit, "post", "failed to post to ${post_label}", "fail")
+                std.sys.Stdio.eprintln("dad --post: ${e.message}")
+                return 1u8
+            }
+        }
+    }
+
+    // Persist saved review entry for `show`, `findings`, `fix`, `dismiss`, `again`, `history`, `status`, `post`.
+    let base_for_key = parsed.base.clone() ?? snapshot.pr.base.clone()
+    let saved_label = if target_kind == "pr" {
+        pr_key.clone()
+    } else {
+        "${snapshot.pr.branch} (vs ${snapshot.pr.base})"
+    }
+    let saved_entry = dad.saved.SavedReviewEntry {
+        key: dad.saved.make_entry_key(target_kind.clone(), snapshot.pr.clone(), cwd.clone(), base_for_key.clone())
+        kind: target_kind.clone()
+        label: saved_label
+        workspace: cwd.clone()
+        reviewed_at: dad.proc.now_iso_utc()
+        diff_hash: dad.hash.sha12_str(snapshot.raw_diff.clone())
+        pr: snapshot.pr.clone()
+        review: review.clone()
+        story: story.clone()
+        recap: recap.clone()
+        triage: local_state.finding_triage.clone()
+        posted_fingerprints: []
+        last_post: posted_opt.clone()
+        options: dad.saved.SavedReviewOptions {
+            quick: parsed.quick
+            sweep: parsed.sweep
+            no_tools: parsed.no_tools
+            no_ai: parsed.no_ai
+            impact: parsed.impact.clone()
+            types: parsed.types.clone()
+            context: parsed.context.clone()
+            backend: if parsed.forced_runner { .Some(parsed.backend.clone()) } else { .None }
+            model: if parsed.forced_runner { parsed.model.clone() } else { .None }
+            thinking: parsed.raw_thinking_flag.clone()
+            base: parsed.base.clone()
+        }
+    }
+    let _ = try dad.saved.upsert_entry(saved_entry)
+
+    let (threads, round) = dad.cli.build_threads_and_round(snapshot, story)
+    let bundle = dad.cli.ReviewBundle {
+        snapshot: snapshot.clone()
+        review: review.clone()
+        story: story
+        recap: recap
+        traces: traces
+        threads: threads
+        round: round
+        local_state: local_state
+    }
+    let elapsed_ms = dad.progress.now_ms() - started_ms
+    let total_files = snapshot.files.len()
+    let coverage = dad.ReviewCoverage {
+        files: total_files
+        reviewed: if from_cache { 0 } else { total_files }
+        cached: if from_cache { total_files } else { 0 }
+    }
+    let usage = dad.ReviewUsage { runs, ms: elapsed_ms }
+    let scope = dad.ReviewScope {
+        kind: target_kind.clone()
+        label: if target_kind == "pr" { pr_key.clone() } else { snapshot.pr.branch.clone() }
+        base: snapshot.pr.base.clone()
+        base_ref: parsed.base.clone() ?? snapshot.pr.base.clone()
+        pr: if target_kind == "pr" { .Some(pr_key.clone()) } else { .None }
+    }
+    dad.cli.emit_bundle_with_meta(
+        bundle,
+        parsed,
+        color,
+        truecolor,
+        section,
+        posted_opt,
+        .Some(usage),
+        .Some(coverage),
+        .Some(scope),
+    )
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -881,6 +1430,12 @@ pub fn main() -> u8 {
                         .BackToDashboard { .. } => 0u8
                         .Error(code) => code
                     }
+                }
+            }
+            .RunHeadlessReview { target_kind, pr_ref, resolve_current_pr, parsed, color, truecolor, cwd: h_cwd } => {
+                let env_map = snapshot_env_map()
+                provide { std.sys.Env.Fixed(move env_map) } {
+                    run_headless_review(target_kind, pr_ref, resolve_current_pr, parsed, color, truecolor, h_cwd)
                 }
             }
             .RunDashboard { sections, accent_id, color, ascii, cwd: dash_cwd, repo_label, config_path, config_warning, backend_label } => {
