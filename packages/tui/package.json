@@ -1,6 +1,6 @@
 {
   "name": "@diffdad/tui",
-  "version": "0.22.0",
+  "version": "1.0.0",
   "private": true,
   "description": "Pi extension shim and GitHub Action wrapper for the native Blood dad CLI/TUI",
   "type": "module",
