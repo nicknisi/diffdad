@@ -7,7 +7,7 @@ namespace dad.cli
 // in by dad.main, so this module never imports them: every interactive path returns an
 // InteractiveRequest instead.
 
-pub const DAD_VERSION: str = "1.0.0" // x-release-please-version
+pub const DAD_VERSION: str = "1.1.0" // x-release-please-version
 
 pub const CLI_USAGE: str = """
 dad - Measure twice, merge once.

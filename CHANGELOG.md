@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.0](https://github.com/nicknisi/dad/compare/v1.0.0...v1.1.0) (2026-12-30)
+
+
+### Features
+
+* add full Second Look Pi and CLI parity ([#111](https://github.com/nicknisi/dad/issues/111)) ([937e37d](https://github.com/nicknisi/dad/commit/937e37dea531ac66baad1427d583e4d5579ad08c))
+* distribute native dad releases through npm and Homebrew ([#108](https://github.com/nicknisi/dad/issues/108)) ([b1f9c15](https://github.com/nicknisi/dad/commit/b1f9c1586d1e7917dd0683cfd8e0691c0f8ce47f))
+
+
+### Bug Fixes
+
+* pass the default PR description to the native reviewer ([#110](https://github.com/nicknisi/dad/issues/110)) ([53a5612](https://github.com/nicknisi/dad/commit/53a561273b6c2df45b1fc24b87cf87b11fad2e46))
+
 ## [1.0.0](https://github.com/nicknisi/dad/compare/v0.22.0...v1.0.0) (2026-12-30)
 
 
