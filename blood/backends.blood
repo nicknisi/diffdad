@@ -937,8 +937,8 @@ fn resolve_model_name(explicit: Option<str>, env_name: str, fallback: str) -> st
 
 // --- Subprocess runners ---
 
-fn run_pi_rpc(args: Vec<str>, cwd: str, prompt: str, max_tool_turns: u64, timeout_secs: u64) -> str needs { std.sys.Env, std.sys.Process } fails { dad.DadError } {
-    let cmd = std.sys.command("pi")
+fn run_pi_rpc(args: Vec<str>, cwd: str, prompt: str, max_tool_turns: u64, timeout_secs: u64, program: str = "pi") -> str needs { std.sys.Env, std.sys.Process } fails { dad.DadError } {
+    let cmd = std.sys.command(program)
     if cwd.len() > 0 {
         std.sys.in_dir(mut cmd, cwd)
     }
@@ -981,6 +981,7 @@ fn run_pi_rpc(args: Vec<str>, cwd: str, prompt: str, max_tool_turns: u64, timeou
             break
         }
         transcript.push_bytes(chunk.view_of())
+        pending.push_bytes(chunk.view_of())
         let scanning = true
         while scanning {
             let newline: Option<u64> = .None

@@ -113,7 +113,10 @@ priv fn generate_recap_for_session(
     let resolved = (try dad.cli.resolve_live_backend(parsed)).ok() ?? .None
     if resolved is .Some(backend) {
         let model = parsed.model.clone()
-        let thinking = parsed.thinking.clone()
+        let thinking: Option<str> = match parsed.thinking.clone() {
+            .Some(v) if v.trim().len() > 0 => .Some(v)
+            _ => .Some("low")
+        }
         return dad.recap.generate_live_recap(snapshot, traces, |system, prompt| {
             let req = dad.backends.ModelRequest {
                 backend: backend.clone()
@@ -205,7 +208,7 @@ priv fn run_workbench_worker_attempt(
     )
 
     let local_state = dad.state.load_local_state(pr_key.clone())
-    let ctx = dad.cli.prepare_live_context(snapshot, parsed, local_state, cwd)
+    let ctx = dad.cli.prepare_live_context(snapshot, parsed, local_state, cwd, false)
     let opts = ctx.0
     let allow_local_repo = ctx.1
     let traces = ctx.2
@@ -227,6 +230,9 @@ priv fn run_workbench_worker_attempt(
         }
         if cache_key is .Some(key) {
             if dad.cli.load_cached_review(key) is .Some(hit) {
+                if allow_local_repo {
+                    traces = dad.trace.scan_local_traces(cwd, 3)
+                }
                 let reanchored = dad.reanchor.reanchor_story(hit.1, snapshot.files, snapshot.pr.head_sha)
                 let story = reanchored.story
                 let (threads, round) = dad.cli.build_threads_and_round(snapshot, story)
@@ -264,7 +270,7 @@ priv fn run_workbench_worker_attempt(
         }
         let preliminary = dad.review.build_preliminary_review(snapshot)
 
-        // Bridge ProgressEvent channel -> WorkbenchMsg.Progress while story and 3 review lenses run in parallel.
+        // Bridge ProgressEvent channel -> WorkbenchMsg.Progress while story, traces, and 3 review lenses run in parallel.
         let prog_ch = std.sync.Channel.new<dad.progress.ProgressEvent>(0u64)
         let prog_sink = prog_ch.sink()
 
@@ -274,6 +280,7 @@ priv fn run_workbench_worker_attempt(
         let snap_for_story = snapshot.clone()
         let prelim_for_story = preliminary.clone()
         let cfg_for_story = cfg.clone()
+        let trace_cwd = cwd.clone()
 
         scope {
             let fwd_task = fork {
@@ -286,6 +293,13 @@ priv fn run_workbench_worker_attempt(
                         .Ok(ev) => send_wb(fwd_sink, waker, dad.ui.workbench.WorkbenchMsg.Progress(ev))
                         .Err(_) => break
                     }
+                }
+            }
+            let trace_task = fork {
+                if allow_local_repo {
+                    dad.trace.scan_local_traces(trace_cwd, 3)
+                } else {
+                    []
                 }
             }
             let review_task = fork {
@@ -312,6 +326,7 @@ priv fn run_workbench_worker_attempt(
             }
 
             let story = std.tasks.Task.join_ok(move story_task)
+            traces = std.tasks.Task.join_ok(move trace_task)
             if !cancel.is_cancelled() {
                 let (threads, round) = dad.cli.build_threads_and_round(snapshot, story)
                 send_wb(
@@ -361,6 +376,9 @@ priv fn run_workbench_worker_attempt(
     }
 
     // Deterministic (--no-ai or no backend available)
+    if allow_local_repo {
+        traces = dad.trace.scan_local_traces(cwd, 3)
+    }
     let (review, core_state) = dad.review.run_heuristic_review(snapshot, opts)
     if parsed.state is .Some(st_path) {
         let _ = try dad.state.save_core_state_atomic(st_path, core_state)

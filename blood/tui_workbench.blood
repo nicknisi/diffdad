@@ -1353,7 +1353,34 @@ priv fn finding_detail_rows(s: WorkbenchState, width: u64) -> Vec<DiffRow> {
     let rows: Vec<DiffRow> = []
     let picked = selected_finding_index(s)
     let .Some(idx) = picked else {
-        rows.push(mk_row(.Quiet, "No finding selected. Press j/k to move, f to change the filter.", false))
+        if s.review_pending && s.review.findings.len() == 0 {
+            rows.push(mk_row(.Title, "Multi-lens review running in the background", false))
+            rows.push(mk_row(.Blank, " ", false))
+            wrap_rows(
+                "Findings will appear here automatically as soon as the review lenses and blocker verifier settle.",
+                width,
+                .Body,
+                mut rows,
+            )
+            rows.push(mk_row(.Blank, " ", false))
+            rows.push(mk_row(.Section, "While you wait", false))
+            rows.push(mk_row(.Body, "  Press 2   Read Overview chapters and full PR diff right now", false))
+            rows.push(mk_row(.Body, "  Press 3   View PR Recap and local session intent", false))
+            rows.push(mk_row(.Body, "  Press ?   See all keyboard shortcuts", false))
+            return rows
+        }
+        if !s.review_pending && s.review.findings.len() == 0 {
+            rows.push(mk_row(.Ok, "✓ Clean diff. Not a scratch on it.", false))
+            rows.push(mk_row(.Blank, " ", false))
+            wrap_rows(
+                "Verified 0 findings (score ${s.review.score}/5). Press 2 to walk the Overview chapters, 3 for Recap, or W to submit your GitHub review.",
+                width,
+                .Body,
+                mut rows,
+            )
+            return rows
+        }
+        rows.push(mk_row(.Quiet, "No findings match filter (${s.finding_filter}). Press f to cycle filters.", false))
         return rows
     }
     let f = s.review.findings[idx]
@@ -2363,6 +2390,36 @@ priv fn unanchored_findings_count(s: WorkbenchState) -> u64 {
     n
 }
 
+priv fn draw_pending_findings_list(s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.Theme, width: tui.Sizing, pane_w: u64) {
+    let accent = accent_color(s, th)
+    let spin = dad.ui.art.spinner_glyph(s.anim_tick, s.ascii)
+    let elapsed = dad.progress.format_elapsed_short(loading_elapsed_ms(s))
+    v.col_keyed("findings_list", .{
+        width
+        height: .Fill
+        padding: .x(1)
+        clip: true
+    }) { mut v =>
+        v.rich(.{ width: .Fill, height: .fixed(1) }) { mut v =>
+            v.span("${spin} ", tui.Style { foreground: accent, bold: true })
+            v.span("Reviewing pull request...", tui.Style { foreground: th.title.foreground, bold: true })
+            v.span("  ${elapsed}", tui.Style { foreground: th.quiet.foreground, dim: true })
+        }
+        v.spacer(.Fill, .fixed(1))
+        let rail_w = if pane_w > 4 { std.num.min(pane_w - 2, 38) } else { 16 }
+        dad.ui.art.draw_comet_rail(mut v, rail_w, s.anim_tick, s.accent_id, s.color, s.ascii)
+        v.spacer(.Fill, .fixed(1))
+        let i: u64 = 0
+        while i < s.load_stages.len() {
+            let entry = s.load_stages[i]
+            v.rich(.{ width: .Fill, height: .fixed(1) }) { mut v =>
+                push_stage_row(s, mut v, th, entry, spin)
+            }
+            i += 1
+        }
+    }
+}
+
 priv fn draw_findings(mut s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: tui.Theme) {
     let body_w = v.width().to_u64()
     let left_w = list_width(body_w)
@@ -2372,19 +2429,33 @@ priv fn draw_findings(mut s: WorkbenchState, mut v: tui.View<WorkbenchMsg>, th: 
     s.list_total = list_rows.len()
     s.detail_len = detail_rows.len()
     ensure_list_visible(mut s, s.selected_finding * 2)
-    clamp_scroll(mut s)
+    clamp_selection(mut s)
     let open_n = open_findings_count(s)
     let chk_n = checked_count(s)
     let unanch = unanchored_findings_count(s)
     let unanch_tag = if unanch > 0 { " · ${unanch} unanchored" } else { "" }
-    let summary_bar = "Verified Findings (filter: ${s.finding_filter} · ${open_n} open of ${s.review.findings.len()} · ${chk_n} checked${unanch_tag})  Space/A check · c copy (${chk_n}) · p post (${chk_n}) · y 1"
+    let summary_bar = if s.review_pending && s.review.findings.len() == 0 {
+        let spin = dad.ui.art.spinner_glyph(s.anim_tick, s.ascii)
+        "${spin} Reviewing PR in background...  2 Overview chapters · 3 Recap · ? help"
+    } else {
+        "Verified Findings (filter: ${s.finding_filter} · ${open_n} open of ${s.review.findings.len()} · ${chk_n} checked${unanch_tag})  Space/A check · c copy (${chk_n}) · p post (${chk_n}) · y 1"
+    }
     let border_c = dad.ui.art.border_color(s.color)
     let header: Vec<DiffRow> = []
     v.col(.{ width: .Fill, height: .Fill }) { mut v =>
         v.text(summary_bar, .{ foreground: accent_color(s, th), bold: true, width: .Fill })
         v.divider(foreground: border_c, border: .Single)
         v.row(.{ width: .Fill, height: .Fill }) { mut v =>
-            draw_list_pane(mut s, mut v, th, "findings_list", "", header, list_rows, .Fixed(left_w))
+            if s.review_pending && s.review.findings.len() == 0 {
+                draw_pending_findings_list(s, mut v, th, .Fixed(left_w), left_w.to_u64())
+            } else if !s.review_pending && s.review.findings.len() == 0 {
+                v.col_keyed("findings_list", .{ width: .Fixed(left_w), height: .Fill, padding: .x(1), clip: true }) { mut v =>
+                    v.text("✓ Clean diff. Not a scratch on it.", .{ foreground: dad.ui.art.ok_color(s.color), bold: true })
+                    v.text("Press 2 for Overview chapters.", .{ foreground: th.quiet.foreground, dim: true })
+                }
+            } else {
+                draw_list_pane(mut s, mut v, th, "findings_list", "", header, list_rows, .Fixed(left_w))
+            }
             v.divider(.{ foreground: border_c, border: .Single, axis: .Vertical })
             draw_pane(mut s, mut v, th, "findings_detail", "", detail_rows, .Fill, false)
         }
@@ -2486,7 +2557,7 @@ priv fn advance_anim(mut s: WorkbenchState, now_ns: u64) {
     }
     s.anim_tick += delta
     s.tick_anchor_ns += delta * TICK_NS
-    if s.loading && s.load_error.is_none() {
+    if (s.loading || s.review_pending) && s.load_error.is_none() {
         s.now_ms += delta * TICK_MS
     }
 }
@@ -3140,6 +3211,7 @@ pub fn update_workbench(mut s: WorkbenchState, move msg: WorkbenchMsg) -> tui.Ac
         }
         .ReviewSettled { review } => {
             s.review = review
+            s.story = dad.review.reconcile_story_verdict(s.story, s.review)
             s.review_pending = false
             s.review_error = .None
             s.background_review_note = ""

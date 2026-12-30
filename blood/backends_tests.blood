@@ -349,6 +349,32 @@ test "doctor_backends lists every backend and detects nothing" {
     }
 }
 
+test "run_pi_rpc closes stdin immediately on agent_settled instead of waiting for timeout" {
+    provide { std.sys.Host, std.sys.FsSys, dad.proc.CurlHttpClient } {
+        let dir = "/tmp/dad-pi-rpc-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        let fake_pi = "${dir}/pi"
+        let script = "#!/bin/sh\nIFS= read -r _line\nprintf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"fake-model\",\"content\":[{\"type\":\"text\",\"text\":\"rpc-ok\"}]}}'\nprintf '%s\\n' '{\"type\":\"agent_settled\"}'\n# Block reading stdin until the parent closes it; without agent_settled detection this hangs.\nwhile IFS= read -r _more; do :; done\n"
+        std.sys.Fs.write_atomic(fake_pi.clone(), script)?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_pi.clone())
+        let _ = std.sys.Process.run_status(chmod_cmd)?
+        defer {
+            let _ = try std.sys.Fs.remove(fake_pi)
+            let _ = try std.sys.Fs.remove(dir)
+        }
+
+        let t0 = std.sys.Clock.now()
+        let out = run_pi_rpc(["--mode", "rpc"], dir.clone(), "hello", 4, 15, fake_pi.clone())?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        let (text, model) = parse_pi_json_reply(out)
+        assert text == "rpc-ok"
+        assert model == .Some("fake-model")
+        assert elapsed_ms < 5000
+    }
+}
+
 test "doctor_backends reports configured api backends" {
     let base = std.sys.EnvMap.from([("PATH", ""), ("ANTHROPIC_API_KEY", "sk-ant-test")])?
     provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {

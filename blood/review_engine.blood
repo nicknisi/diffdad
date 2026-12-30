@@ -1429,13 +1429,17 @@ priv fn evaluate_impact_rubric_live(
     let system = "You evaluate PR change impact on a 1..5 rubric. Return strict JSON: {\"level\":1..5,\"band\":\"low\"|\"medium\"|\"high\",\"reason\":\"short explanation\"}."
     let snippet = if diff_text.len() > 16000 { diff_text[..std.text.floor_char_boundary(diff_text, 16000)].clone() } else { diff_text.clone() }
     let user = "PR: ${snapshot.pr.title}\nFiles: ${snapshot.files.len()}\n\nDiff:\n${snippet}"
+    let impact_thinking: Option<str> = match cfg.thinking.clone() {
+        .Some(v) if v.trim().len() > 0 => .Some(v)
+        _ => .Some("minimal")
+    }
     let req = dad.backends.ModelRequest {
         backend: cfg.backend.clone()
         prompt: user
         system: system
         cwd: cfg.cwd.clone()
         model: cfg.model.clone()
-        thinking: cfg.thinking.clone()
+        thinking: impact_thinking
         tools: []
         max_tool_turns: 4
         timeout_secs: 120

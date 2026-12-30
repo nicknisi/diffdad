@@ -647,13 +647,17 @@ pub fn generate_live_story_with_progress(
     }
 
     let prompt = build_story_prompt(snapshot, review)
+    let story_thinking: Option<str> = match cfg.thinking.clone() {
+        .Some(v) if v.trim().len() > 0 => .Some(v)
+        _ => .Some("minimal")
+    }
     let request = dad.backends.ModelRequest {
         backend: cfg.backend.clone()
         prompt: prompt
         system: STORY_SYSTEM.clone()
         cwd: cfg.cwd.clone()
         model: cfg.model.clone()
-        thinking: cfg.thinking.clone()
+        thinking: story_thinking
         tools: []
         max_tool_turns: 4
         timeout_secs: 300

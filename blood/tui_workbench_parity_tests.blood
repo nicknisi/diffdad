@@ -597,3 +597,63 @@ test "Overview C targets current chapter/file rather than stale tab-1 finding" {
     assert state.active_modal == "compose"
     assert state.compose_path == expected_file
 }
+
+test "review_pending Findings tab renders live progress checklist and settles to Clean diff" {
+    let bundle = demo_bundle()
+    let prelim = provide { std.sys.SystemProcess, std.sys.SystemFs } {
+        dad.review.build_preliminary_review(bundle.snapshot)
+    }
+    let state = make_loading_workbench_state(
+        "workos/riker#2024",
+        "fix(mobile): toasts",
+        "pi",
+        "findings",
+        "dadcore",
+        true,
+        false,
+        false,
+        false,
+        1000u64,
+    )
+    let _ = update_workbench(
+        mut state,
+        .Progress(dad.progress.ProgressEvent { stage: "lens:general", label: "general: reviewing 17 files", state: "start" }),
+    )
+    let _ = update_workbench(
+        mut state,
+        .Loaded {
+            snapshot: bundle.snapshot.clone()
+            review: prelim
+            story: bundle.story.clone()
+            recap: .None
+            traces: []
+            threads: []
+            round: blank_round()
+            local_state: dad.empty_local_state()
+            pr_key: "workos/riker#2024"
+            review_pending: true
+        },
+    )
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    pdraw(mut app, mut state)
+    assert app.contains("Reviewing pull request...")
+    assert app.contains("general: reviewing 17 files")
+    assert app.contains("Press 2")
+    assert !app.contains("Nothing selected.")
+    assert paudit(app)
+
+    // Settling with 0 findings shows the clean-diff message instead of "Nothing selected."
+    let clean_review = dad.ReviewResult {
+        head: bundle.snapshot.pr.head_sha.clone()
+        score: 5
+        impact: bundle.review.impact.clone()
+        effort: bundle.review.effort.clone()
+        findings: []
+        sources: ["pi"]
+    }
+    let _ = update_workbench(mut state, .ReviewSettled { review: clean_review })
+    pdraw(mut app, mut state)
+    assert app.contains("Clean diff. Not a scratch on it.")
+    assert !app.contains("Nothing selected.")
+    assert paudit(app)
+}

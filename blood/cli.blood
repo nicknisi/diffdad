@@ -682,6 +682,7 @@ pub fn prepare_live_context(
     parsed: CliParsed,
     local_state: dad.LocalReviewState,
     cwd: str,
+    scan_traces: bool = true,
 ) -> (dad.review.ReviewOptions, bool, Vec<dad.TraceSessionSummary>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let prior_state: Option<dad.CoreReviewState> = match parsed.state.clone() {
         .Some(path) => dad.state.load_core_state(path)
@@ -693,7 +694,7 @@ pub fn prepare_live_context(
     }
     let allow_local_repo = can_use_local_repo_for_snapshot(snapshot, cwd)
     let effective_cwd = if allow_local_repo { cwd.clone() } else { "" }
-    let traces: Vec<dad.TraceSessionSummary> = if allow_local_repo {
+    let traces: Vec<dad.TraceSessionSummary> = if allow_local_repo && scan_traces {
         dad.trace.scan_local_traces(cwd, 3)
     } else {
         []
