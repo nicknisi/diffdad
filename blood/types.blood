@@ -557,6 +557,17 @@ pub struct DashboardSection {
 
 @derive(std.Json, Eq)
 @std.Json(rename_all: "camelCase")
+pub struct ReviewerOverride {
+    @std.Json(omit_empty: true)
+    pub backend: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub model: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub thinking: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
 pub struct DadConfig {
     @std.Json(omit_empty: true)
     pub accent: Option<str> = .None
@@ -568,10 +579,55 @@ pub struct DadConfig {
     pub thinking: Option<str> = .None
     @std.Json(omit_empty: true)
     pub poll_seconds: Option<u64> = .None
-    @std.Json(omit_empty: true)
+    @std.Json(rename: "includeDefaults", omit_empty: true)
     pub include_default_sections: Option<bool> = .None
     @std.Json(omit_empty: true)
     pub sections: Option<Vec<DashboardSection>> = .None
+    @std.Json(omit_empty: true)
+    pub reviewers: Option<Map<str, ReviewerOverride>> = .None
+}
+
+// --- Post / Usage / Coverage Metadata ---
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PostResult {
+    pub mode: str // "summary" | "inline"
+    pub url: str
+    @std.Json(omit_empty: true)
+    pub updated: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub posted: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub skipped: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub fallback: Option<u64> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewUsage {
+    pub runs: u64
+    pub ms: u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewCoverage {
+    pub files: u64
+    pub reviewed: u64
+    pub cached: u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewScope {
+    pub kind: str // "local" | "pr"
+    pub label: str
+    pub base: str
+    pub base_ref: str
+    @std.Json(omit_empty: true)
+    pub pr: Option<str> = .None
 }
 
 // --- Composite --json Output ---
@@ -587,6 +643,14 @@ pub struct JsonReport {
     pub recap: RecapDocument
     pub traces: Vec<TraceSessionSummary>
     pub threads: Vec<InlineThread>
+    @std.Json(omit_empty: true)
+    pub posted: Option<PostResult> = .None
+    @std.Json(omit_empty: true)
+    pub usage: Option<ReviewUsage> = .None
+    @std.Json(omit_empty: true)
+    pub coverage: Option<ReviewCoverage> = .None
+    @std.Json(omit_empty: true)
+    pub scope: Option<ReviewScope> = .None
 }
 
 pub fn pr_key(owner: str, repo: str, number: u64) -> str {

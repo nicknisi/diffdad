@@ -1,11 +1,34 @@
 namespace dad.progress
 
 /// Structured progress event emitted by GitHub fetch, review lenses, story, and recap pipelines.
-@derive(std.Eq, std.Show)
+@derive(std.Json, std.Eq, std.Show)
+@std.Json(rename_all: "camelCase")
 pub struct ProgressEvent {
     pub stage: str
     pub label: str
     pub state: str
+}
+
+/// Wire envelope emitted on stderr when `--progress-jsonl` is enabled.
+@derive(std.Json, std.Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ProgressLine {
+    @std.Json(rename: "type")
+    pub kind: str
+    pub stage: str
+    pub label: str
+    pub state: str
+}
+
+/// Writes one structured NDJSON progress line to stderr for Pi / CLI callers.
+pub fn emit_progress_jsonl(ev: ProgressEvent) needs { std.sys.Stdio } {
+    let line = ProgressLine {
+        kind: "progress"
+        stage: ev.stage.clone()
+        label: ev.label.clone()
+        state: ev.state.clone()
+    }
+    std.sys.Stdio.eprintln(std.json.encode(line))
 }
 
 /// Live loading checklist row rendered inside the `Reading PR` card.

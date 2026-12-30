@@ -1233,6 +1233,46 @@ pub struct LiveModelConfig {
     pub thinking: Option<str> = .None
     pub tools: Vec<str> = []
     pub cwd: str = ""
+    pub routes: Map<str, dad.ReviewerOverride> = Map.new()
+}
+
+priv fn route_for_role(
+    cfg: LiveModelConfig,
+    role: str,
+    default_thinking: Option<str>,
+) -> (str, Option<str>, Option<str>) needs { std.sys.Env, std.sys.Fs } {
+    let ov_opt: Option<dad.ReviewerOverride> = match cfg.routes.get_view_str(role.clone()) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let backend = match ov_opt.clone() {
+        .Some(ov) => match ov.backend {
+            .Some(b) => {
+                if b == "auto" {
+                    cfg.backend.clone()
+                } else {
+                    (try dad.backends.resolve_backend(b.clone())).ok() ?? cfg.backend.clone()
+                }
+            }
+            .None => cfg.backend.clone()
+        }
+        .None => cfg.backend.clone()
+    }
+    let model: Option<str> = match ov_opt.clone() {
+        .Some(ov) => match ov.model {
+            .Some(m) => .Some(m)
+            .None => if backend == cfg.backend { cfg.model.clone() } else { .None }
+        }
+        .None => cfg.model.clone()
+    }
+    let thinking: Option<str> = match ov_opt {
+        .Some(ov) => match ov.thinking {
+            .Some(t) => .Some(t)
+            .None => default_thinking.clone()
+        }
+        .None => default_thinking.clone()
+    }
+    (backend, model, thinking)
 }
 
 priv fn lens_names(specs: Vec<LensSpec>) -> str {
@@ -1285,13 +1325,14 @@ priv fn run_lens_session(
         "${spec_name}: reviewing ${total} ${f_word}",
         "start",
     )
+    let (role_backend, role_model, role_thinking) = route_for_role(cfg.clone(), spec_name.clone(), cfg.thinking.clone())
     let request = dad.backends.ModelRequest {
-        backend: cfg.backend.clone()
+        backend: role_backend
         prompt: user.clone()
         system: system.clone()
         cwd: cfg.cwd.clone()
-        model: cfg.model.clone()
-        thinking: cfg.thinking.clone()
+        model: role_model
+        thinking: role_thinking
         tools: cfg.tools.clone()
         max_tool_turns: 10
         timeout_secs: 300
@@ -1433,13 +1474,14 @@ priv fn evaluate_impact_rubric_live(
         .Some(v) if v.trim().len() > 0 => .Some(v)
         _ => .Some("minimal")
     }
+    let (role_backend, role_model, role_thinking) = route_for_role(cfg.clone(), "impact", impact_thinking)
     let req = dad.backends.ModelRequest {
-        backend: cfg.backend.clone()
+        backend: role_backend
         prompt: user
         system: system
         cwd: cfg.cwd.clone()
-        model: cfg.model.clone()
-        thinking: impact_thinking
+        model: role_model
+        thinking: role_thinking
         tools: []
         max_tool_turns: 4
         timeout_secs: 120
@@ -1516,13 +1558,14 @@ priv fn run_second_look_live(
     let snippet = if diff_text.len() > 24000 { diff_text[..std.text.floor_char_boundary(diff_text, 24000)].clone() } else { diff_text.clone() }
     let system = "You are a skeptical second-look reviewer verifying P0/P1 blockers. Return strict JSON: {\"verified\":[{\"fingerprint\":\"...\",\"keep\":true|false,\"priority\":\"P0\"|\"P1\"|\"P2\",\"check\":\"verification note\"}]}."
     let user = "PR: ${snapshot.pr.title}\n\nCandidate blockers:\n${std.text.join(candidate_lines, "\n")}\n\nDiff:\n${snippet}"
+    let (role_backend, role_model, role_thinking) = route_for_role(cfg.clone(), "verify", cfg.thinking.clone())
     let req = dad.backends.ModelRequest {
-        backend: cfg.backend.clone()
+        backend: role_backend
         prompt: user
         system: system
         cwd: cfg.cwd.clone()
-        model: cfg.model.clone()
-        thinking: cfg.thinking.clone()
+        model: role_model
+        thinking: role_thinking
         tools: cfg.tools.clone()
         max_tool_turns: 6
         timeout_secs: 180

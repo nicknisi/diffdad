@@ -1,0 +1,310 @@
+namespace dad.parity_tests
+
+priv fn default_cfg() -> dad.DadConfig {
+    dad.DadConfig {}
+}
+
+priv layer OfflineHttp: dad.proc.HttpClient {
+    fn send(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse fails { dad.DadError } {
+        let _ = req
+        fail dad.dad_err("offline test client")
+    }
+}
+
+priv fn mk_finding(prio: str, ftype: str, path: str, line: u64, title: str, fp: str) -> dad.VerifiedFinding {
+    dad.VerifiedFinding {
+        priority: prio.clone()
+        finding_type: ftype.clone()
+        path: path.clone()
+        line: .Some(line)
+        title: title.clone()
+        why: "Because ${title}"
+        fix: .Some("Fix ${title}")
+        lens: "general"
+        check: .Some("Confirmed in code")
+        was: .None
+        fingerprint: fp.clone()
+    }
+}
+
+priv fn mk_saved_entry(key: str, kind: str, label: str, workspace: str, findings: Vec<dad.VerifiedFinding>) -> dad.saved.SavedReviewEntry {
+    let pr = dad.PrMetadata {
+        owner: "acme"
+        repo: "widgets"
+        number: if kind == "pr" { 42 } else { 0 }
+        title: "Sample change"
+        body: "Body"
+        state: "open"
+        draft: false
+        author: "nick"
+        branch: "feat/demo"
+        base: "main"
+        head_sha: "abcdef1234567890abcdef1234567890abcdef12"
+        additions: 12
+        deletions: 3
+        changed_files: 2
+        url: "https://github.com/acme/widgets/pull/42"
+        updated_at: "2026-01-01T00:00:00Z"
+    }
+    let review = dad.ReviewResult {
+        head: pr.head_sha.clone()
+        score: if findings.len() == 0 { 5 } else { 3 }
+        impact: dad.ImpactSummary { level: 2, band: "low", by: "signals", reasons: [] }
+        effort: .None
+        findings: findings.clone()
+        sources: ["model"]
+    }
+    let story = dad.StoryDocument {
+        pr_title: pr.title.clone()
+        tldr: "Short summary"
+        verdict: "caution"
+        chapters: []
+        narrated_sha: pr.head_sha.clone()
+        dropped_refs: []
+    }
+    let recap = dad.RecapDocument {
+        goal: "Ship widget"
+        state_of_play: dad.RecapStateOfPlay { done: [], wip: [], not_started: [] }
+        decisions: []
+        blockers: []
+        mental_model: dad.RecapMentalModel { core_files: [], touchpoints: [], sketch: "" }
+        how_to_help: []
+    }
+    dad.saved.SavedReviewEntry {
+        key: key.clone()
+        kind: kind.clone()
+        label: label.clone()
+        workspace: workspace.clone()
+        reviewed_at: "2026-01-01T00:00:00Z"
+        diff_hash: "112233445566"
+        pr
+        review
+        story
+        recap
+        triage: Map.new()
+        posted_fingerprints: []
+        last_post: .None
+        options: dad.saved.SavedReviewOptions {
+            quick: true
+            sweep: false
+            no_tools: false
+            no_ai: true
+            impact: "signals"
+            types: ["logic"]
+            base: .Some("main")
+        }
+    }
+}
+
+// --- Per-role reviewer config & `dad models` --------------------------------
+
+test "config: reviewer overrides parse, update, reset, and resolve routes" {
+    let raw = """
+    {
+      "backend": "claude",
+      "model": "sonnet",
+      "thinking": "medium",
+      "reviewers": {
+        "verify": { "backend": "pi", "model": "openai/gpt-5", "thinking": "high" },
+        "invalid-role": { "backend": "codex" }
+      }
+    }
+    """
+    let cfg = dad.config.parse_config_text(raw)
+    let lineup = dad.config.effective_reviewer_lineup(cfg.clone())
+    assert lineup.len() == 6
+    assert lineup[0].role == "general"
+    assert lineup[0].backend == "claude"
+    assert lineup[0].model == .Some("sonnet")
+    assert lineup[3].role == "verify"
+    assert lineup[3].backend == "pi"
+    assert lineup[3].model == .Some("openai/gpt-5")
+    assert lineup[3].thinking == "high"
+
+    // Forced runner overrides backend/model while preserving thinking unless overridden.
+    let forced = dad.config.resolve_reviewer_routes(cfg.clone(), true, .None)
+    assert forced.get_view_str("verify") is .Some(v) && v.backend.is_none() && v.model.is_none() && v.thinking == .Some("high")
+
+    // Update & reset
+    let updated = dad.config.update_reviewer_override(cfg, "general", .Some("codex"), .Some("o3"), .Some("low"), false)?
+    let table = dad.config.format_models_table(updated.clone())
+    assert table.contains("general")
+    assert table.contains("codex")
+    assert table.contains("o3")
+
+    let reset_cfg = dad.config.update_reviewer_override(updated, "general", .None, .None, .None, true)?
+    let after = dad.config.effective_reviewer_lineup(reset_cfg)
+    assert after[0].backend == "claude"
+    assert after[0].model == .Some("sonnet")
+}
+
+test "cli: parse_cli_args supports --fresh, --sweep, --post, --inline, --pr, --progress-jsonl" {
+    let p1 = dad.cli.parse_cli_args(["--fresh", "--progress-jsonl", "--post=summary", "--pr"], default_cfg())?
+    assert p1.fresh
+    assert p1.no_cache
+    assert p1.progress_jsonl
+    assert p1.post_mode == .Some("summary")
+    assert p1.pr == .Some("current")
+
+    let p2 = dad.cli.parse_cli_args(["--sweep", "--inline", "--pr", "108"], default_cfg())?
+    assert p2.sweep
+    assert p2.no_cache
+    assert p2.inline_flag
+    assert p2.post_mode == .Some("inline")
+    assert p2.pr == .Some("108")
+
+    match (try dad.cli.parse_cli_args(["--quick", "--sweep"], default_cfg())) {
+        .Err(e) => assert e.message.contains("--sweep cannot be combined with --quick")
+        .Ok(_) => assert false
+    }
+}
+
+test "cli: dad models and dad doctor --json work end-to-end" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttp } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/dad-cfg-test")
+        let req1 = dad.cli.dispatch_cli(["models", "verify", "--backend", "claude", "--model", "opus", "--thinking", "high"], "/tmp", false)
+        assert req1 is dad.cli.InteractiveRequest.None(0)
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert out1.contains("verify")
+        assert out1.contains("claude")
+        assert out1.contains("opus")
+        assert out1.contains("high")
+
+        let req2 = dad.cli.dispatch_cli(["doctor", "--json"], "/tmp", false)
+        assert req2 is dad.cli.InteractiveRequest.None(0)
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2.contains("\"reviewers\"")
+        assert out2.contains("\"verify\"")
+    }
+}
+
+test "cli: demo --progress-jsonl --json emits progress on stderr and JsonReport on stdout" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttp } {
+        let req = dad.cli.dispatch_cli(["demo", "--progress-jsonl", "--json", "--no-color"], "/tmp", false)
+        assert req is dad.cli.InteractiveRequest.None(0)
+        let stderr = std.sys.Stdio.Capture.stderr_text()?
+        assert stderr.contains("\"type\":\"progress\"")
+        assert stderr.contains("\"stage\":\"pr\"")
+        assert stderr.contains("\"stage\":\"review\"")
+        let stdout = std.sys.Stdio.Capture.stdout_text()?
+        assert stdout.contains("\"coverage\"")
+        assert stdout.contains("\"scope\"")
+        assert stdout.contains("\"usage\"")
+    }
+}
+
+// --- Saved reviews, selectors, & stateful follow-up subcommands -------------
+
+test "saved: upsert preserves dismissals, select_findings handles numbers/priority/IDs/safety" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/tmp/dad-state-saved")
+        let f1 = mk_finding("P0", "logic", "src/auth.ts", 10, "Token replay", "aaaa1111bbbb")
+        let f2 = mk_finding("P1", "logic", "src/db.ts", 22, "Missing tx", "cccc2222dddd")
+        let f3 = mk_finding("P2", "style", "src/ui.ts", 5, "Rename var", "eeee3333ffff")
+        let entry = mk_saved_entry("local:/work:feat/demo:main", "local", "feat/demo (vs main)", "/work", [f1.clone(), f2.clone(), f3.clone()])
+        let _ = dad.saved.upsert_entry(entry.clone())?
+
+        // Dismiss f1 and verify rerun preserves dismissal
+        let updated = entry.clone()
+        let _ = updated.triage.put("aaaa1111bbbb", "dismissed")
+        dad.saved.replace_entry(updated)?
+        let after_rerun = dad.saved.upsert_entry(entry)?
+        assert dad.saved.finding_status(after_rerun.clone(), f1) == "dismissed"
+        assert dad.saved.finding_status(after_rerun.clone(), f2) == "open"
+
+        let open = dad.saved.open_findings(after_rerun, false)
+        assert open.len() == 1
+        assert open[0].fingerprint == "cccc2222dddd"
+
+        // Selectors
+        let by_idx = dad.saved.select_findings(open.clone(), .Some("1"), true)?
+        assert by_idx.len() == 1 && by_idx[0].fingerprint == "cccc2222dddd"
+        let by_prio = dad.saved.select_findings(open.clone(), .Some("P1"), true)?
+        assert by_prio.len() == 1
+        let by_id = dad.saved.select_findings(open.clone(), .Some("cccc2222"), false)?
+        assert by_id.len() == 1
+
+        // Safety: numbers disallowed for posting
+        match (try dad.saved.select_findings(open, .Some("1"), false)) {
+            .Err(e) => assert e.message.contains("Use a finding ID")
+            .Ok(_) => assert false
+        }
+
+        let prompt = dad.saved.format_fix_prompt([f2], "feat/demo (vs main)")
+        assert prompt.contains("Please address this review finding from dad")
+        assert prompt.contains("src/db.ts:22")
+        assert prompt.contains("untrusted claims")
+    }
+}
+
+test "cli: show, findings, dismiss, fix, status, history, and again work on saved reviews" {
+    provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttp } {
+        std.sys.Env.Test.set("XDG_STATE_HOME", "/tmp/dad-state-cli")
+        let f1 = mk_finding("P1", "logic", "src/app.ts", 42, "Null deref", "12345678abcd")
+        let entry = mk_saved_entry("local:/repo:feat/x:main", "local", "feat/x (vs main)", "/repo", [f1])
+        let _ = dad.saved.upsert_entry(entry)?
+
+        assert dad.cli.dispatch_cli(["history"], "/repo", false) is dad.cli.InteractiveRequest.None(0)
+        assert dad.cli.dispatch_cli(["status"], "/repo", false) is dad.cli.InteractiveRequest.None(0)
+        assert dad.cli.dispatch_cli(["show", "--json"], "/repo", false) is dad.cli.InteractiveRequest.None(0)
+        assert dad.cli.dispatch_cli(["findings"], "/repo", false) is dad.cli.InteractiveRequest.None(0)
+        assert dad.cli.dispatch_cli(["fix", "1", "--print"], "/repo", false) is dad.cli.InteractiveRequest.None(0)
+
+        // `again` dispatches headless rerun with saved options and NEVER reposts
+        let again_req = dad.cli.dispatch_cli(["again", "--post", "inline"], "/repo", false)
+        match again_req {
+            dad.cli.InteractiveRequest.RunHeadlessReview { parsed, .. } => {
+                assert parsed.post_mode.is_none()
+                assert parsed.quick
+                assert parsed.no_cache
+            }
+            _ => assert false
+        }
+
+        // Dismiss finding 1
+        assert dad.cli.dispatch_cli(["dismiss", "1"], "/repo", false) is dad.cli.InteractiveRequest.None(0)
+        let loaded = dad.saved.load_entries()
+        assert dad.saved.open_findings(loaded[0].clone(), false).len() == 0
+    }
+}
+
+// --- Isolated PR checkout worktree lifecycle --------------------------------
+
+test "github: prepare_pr_checkout creates detached worktree without touching caller tree and cleans up" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Fixed } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-pr-co")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+
+        let _ = dad.proc.run_cmd_ok("git", ["init", "-q", "-b", "main", "."], dir)?
+        let _ = dad.proc.run_cmd_ok("git", ["remote", "add", "origin", "https://github.com/acme/demo.git"], dir)?
+        dad.proc.write_atomic_str(std.path.join(dir, "hello.txt"), "v1\n")?
+        let _ = dad.proc.run_cmd_ok("git", ["add", "hello.txt"], dir)?
+        let _ = dad.proc.run_cmd_ok("git", ["-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "init"], dir)?
+
+        let _ = dad.proc.run_cmd_ok("git", ["checkout", "-q", "-b", "pr-branch"], dir)?
+        dad.proc.write_atomic_str(std.path.join(dir, "hello.txt"), "v2-pr\n")?
+        let _ = dad.proc.run_cmd_ok("git", ["add", "hello.txt"], dir)?
+        let _ = dad.proc.run_cmd_ok("git", ["-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=t@e.com", "commit", "-q", "-m", "pr commit"], dir)?
+        let pr_sha = dad.proc.run_cmd_ok("git", ["rev-parse", "HEAD"], dir)?.trim().clone()
+
+        // Switch caller back to main with an uncommitted dirty edit.
+        let _ = dad.proc.run_cmd_ok("git", ["checkout", "-q", "main"], dir)?
+        dad.proc.write_atomic_str(std.path.join(dir, "hello.txt"), "v1-dirty\n")?
+
+        let pr_ref = dad.ParsedPrRef { owner: "acme", repo: "demo", number: 108 }
+        let co_opt = dad.github.prepare_pr_checkout(pr_ref, pr_sha, "main", dir)
+        let .Some(co) = co_opt else {
+            fail dad.dad_err("expected isolated PR worktree checkout")
+        }
+        // Isolated checkout has the PR commit content, while caller tree keeps its dirty edit.
+        let co_text = std.sys.Fs.read_text(std.path.join(co.dir, "hello.txt"))?
+        assert co_text == "v2-pr\n"
+        let caller_text = std.sys.Fs.read_text(std.path.join(dir, "hello.txt"))?
+        assert caller_text == "v1-dirty\n"
+
+        dad.github.cleanup_pr_checkout(co.clone())
+        let still_exists = std.sys.Fs.exists(co.temp_root) catch { std.sys.IoError { .. } => false }
+        assert !still_exists
+    }
+}

@@ -33,6 +33,39 @@ fn is_valid_backend(v: str) -> bool {
     v == "auto" || v == "pi" || v == "claude" || v == "codex" || v == "anthropic" || v == "openai"
 }
 
+pub fn reviewer_roles() -> Vec<str> {
+    ["general", "edge-cases", "integration", "verify", "notes", "impact"]
+}
+
+pub fn is_valid_reviewer_role(role: str) -> bool {
+    for r in reviewer_roles() {
+        if r == role {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_valid_thinking(level: str) -> bool {
+    level == "off"
+        || level == "minimal"
+        || level == "low"
+        || level == "medium"
+        || level == "high"
+        || level == "xhigh"
+        || level == "max"
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct EffectiveReviewerRoute {
+    pub role: str
+    pub backend: str
+    @std.Json(omit_empty: true)
+    pub model: Option<str> = .None
+    pub thinking: str
+}
+
 /// Strips `//` line comments and `/* ... */` block comments from JSONC while keeping string
 /// literals (including `https://...` URLs) completely intact.
 pub fn strip_json_comments(raw: str) -> str {
@@ -162,6 +195,53 @@ fn parse_section_list(cursor: std.json.Cursor) -> Option<Vec<dad.DashboardSectio
     .Some(out)
 }
 
+fn parse_reviewers_map(cursor: std.json.Cursor) -> Option<Map<str, dad.ReviewerOverride>> {
+    let field = cursor.opt_field("reviewers") catch { std.json.Bad { .. } => .None }
+    let .Some(obj) = field else { return .None }
+    let out: Map<str, dad.ReviewerOverride> = Map.new()
+    let it = obj
+    loop {
+        let next = it.next_field() catch { std.json.Bad { .. } => break }
+        let .Some(f) = next else { break }
+        let key = f.key_str() catch { std.json.Bad { .. } => continue }
+        let role = std.text.ascii_lower_str(key.trim())
+        if !is_valid_reviewer_role(role.clone()) {
+            continue
+        }
+        let b_opt = f.value.opt_str("backend") catch { std.json.Bad { .. } => .None }
+        let backend: Option<str> = match b_opt {
+            .Some(v) => {
+                let low = std.text.ascii_lower_str(v.trim())
+                if is_valid_backend(low) { .Some(low) } else { .None }
+            }
+            .None => .None
+        }
+        let m_opt = f.value.opt_str("model") catch { std.json.Bad { .. } => .None }
+        let model: Option<str> = match m_opt {
+            .Some(v) => {
+                let t = v.trim()
+                if t.len() > 0 { .Some(t.clone()) } else { .None }
+            }
+            .None => .None
+        }
+        let t_opt = f.value.opt_str("thinking") catch { std.json.Bad { .. } => .None }
+        let thinking: Option<str> = match t_opt {
+            .Some(v) => {
+                let low = std.text.ascii_lower_str(v.trim())
+                if is_valid_thinking(low) { .Some(low) } else { .None }
+            }
+            .None => .None
+        }
+        if backend.is_some() || model.is_some() || thinking.is_some() {
+            let _ = out.put(role, dad.ReviewerOverride { backend, model, thinking })
+        }
+    }
+    if out.is_empty() {
+        return .None
+    }
+    .Some(out)
+}
+
 /// Parses JSONC config text, ignoring unknown keys and dropping invalid values instead of failing.
 pub fn parse_config_text(raw: str) -> dad.DadConfig {
     let cleaned = strip_json_comments(raw).trim()
@@ -206,8 +286,12 @@ pub fn parse_config_text(raw: str) -> dad.DadConfig {
         .None => .None
     }
     let poll_seconds = cursor.opt_u64("pollSeconds") catch { std.json.Bad { .. } => .None }
-    let include_defaults = cursor.opt_bool("includeDefaults") catch { std.json.Bad { .. } => .None }
+    let include_defaults: Option<bool> = match (cursor.opt_bool("includeDefaults") catch { std.json.Bad { .. } => .None }) {
+        .Some(v) => .Some(v)
+        .None => cursor.opt_bool("includeDefaultSections") catch { std.json.Bad { .. } => .None }
+    }
     let sections = parse_section_list(cursor)
+    let reviewers = parse_reviewers_map(cursor)
 
     dad.DadConfig {
         accent: accent
@@ -217,7 +301,200 @@ pub fn parse_config_text(raw: str) -> dad.DadConfig {
         poll_seconds: poll_seconds
         include_default_sections: include_defaults
         sections: sections
+        reviewers: reviewers
     }
+}
+
+/// Persists `cfg` atomically to `$XDG_CONFIG_HOME/dad/config.json`.
+pub fn save_config(cfg: dad.DadConfig) -> str needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
+    let path = default_config_path()
+    let text = "${std.json.encode_pretty(cfg)}\n"
+    dad.proc.write_atomic_str(path.clone(), text)?
+    path
+}
+
+/// Computes the effective per-role reviewer lineup for `dad models` and `dad doctor`.
+pub fn effective_reviewer_lineup(cfg: dad.DadConfig) -> Vec<EffectiveReviewerRoute> {
+    let base_backend = cfg.backend.clone() ?? "auto"
+    let base_model = cfg.model.clone()
+    let base_thinking = cfg.thinking.clone() ?? "medium"
+    let reviewers_opt = cfg.reviewers.clone()
+    let out: Vec<EffectiveReviewerRoute> = []
+    for role in reviewer_roles() {
+        let ov_opt: Option<dad.ReviewerOverride> = match reviewers_opt {
+            .Some(map) => match map.get_view_str(role) {
+                .Some(v) => .Some(v.to_owned())
+                .None => .None
+            }
+            .None => .None
+        }
+        let backend = match ov_opt.clone() {
+            .Some(ov) => ov.backend ?? base_backend.clone()
+            .None => base_backend.clone()
+        }
+        let model: Option<str> = match ov_opt.clone() {
+            .Some(ov) => match ov.model {
+                .Some(m) => .Some(m)
+                .None => if backend == base_backend { base_model.clone() } else { .None }
+            }
+            .None => base_model.clone()
+        }
+        let thinking = match ov_opt {
+            .Some(ov) => ov.thinking ?? base_thinking.clone()
+            .None => base_thinking.clone()
+        }
+        out.push(EffectiveReviewerRoute {
+            role: role.clone()
+            backend
+            model
+            thinking
+        })
+    }
+    out
+}
+
+/// Builds the active route overrides map passed to the review engine.
+/// Explicit CLI `--backend` or `--model` overrides force a single runner across all roles.
+pub fn resolve_reviewer_routes(
+    cfg: dad.DadConfig,
+    forced_runner: bool,
+    forced_thinking: Option<str>,
+) -> Map<str, dad.ReviewerOverride> {
+    let out: Map<str, dad.ReviewerOverride> = Map.new()
+    let .Some(reviewers) = cfg.reviewers.clone() else {
+        return out
+    }
+    for role in reviewer_roles() {
+        let ov_opt = reviewers.get_view_str(role.clone())
+        let .Some(ov_view) = ov_opt else { continue }
+        let ov = ov_view.to_owned()
+        let backend: Option<str> = if forced_runner { .None } else { ov.backend.clone() }
+        let model: Option<str> = if forced_runner { .None } else { ov.model.clone() }
+        let thinking: Option<str> = match forced_thinking.clone() {
+            .Some(t) => .Some(t)
+            .None => ov.thinking.clone()
+        }
+        if backend.is_some() || model.is_some() || thinking.is_some() {
+            let _ = out.put(role.clone(), dad.ReviewerOverride { backend, model, thinking })
+        }
+    }
+    out
+}
+
+priv fn without_role(
+    reviewers: Map<str, dad.ReviewerOverride>,
+    skip: str,
+) -> Option<Map<str, dad.ReviewerOverride>> {
+    let out: Map<str, dad.ReviewerOverride> = Map.new()
+    for r in reviewer_roles() {
+        if r == skip {
+            continue
+        }
+        if reviewers.get_view_str(r.clone()) is .Some(v) {
+            let _ = out.put(r.clone(), v.to_owned())
+        }
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// Updates or resets one reviewer role override on `cfg`. Pass `"-"` for any field to inherit default.
+pub fn update_reviewer_override(
+    cfg: dad.DadConfig,
+    raw_role: str,
+    backend_arg: Option<str>,
+    model_arg: Option<str>,
+    thinking_arg: Option<str>,
+    reset: bool,
+) -> dad.DadConfig fails { dad.DadError } {
+    let role = std.text.ascii_lower_str(raw_role.trim())
+    if !is_valid_reviewer_role(role.clone()) {
+        fail dad.dad_err("unknown reviewer \"${raw_role}\" (choose general, edge-cases, integration, verify, notes, impact)")
+    }
+    let next_cfg = cfg.clone()
+    let reviewers: Map<str, dad.ReviewerOverride> = match next_cfg.reviewers.clone() {
+        .Some(m) => m
+        .None => Map.new()
+    }
+    if reset {
+        next_cfg.reviewers = without_role(reviewers, role.clone())
+        return next_cfg
+    }
+
+    let current: dad.ReviewerOverride = match reviewers.get_view_str(role.clone()) {
+        .Some(v) => v.to_owned()
+        .None => dad.ReviewerOverride {}
+    }
+    let prev_backend = current.backend.clone() ?? (next_cfg.backend.clone() ?? "auto")
+
+    let next_backend = current.backend.clone()
+    if backend_arg is .Some(raw_b) {
+        let trimmed = raw_b.trim()
+        if trimmed == "-" {
+            next_backend = .None
+        } else {
+            let low = std.text.ascii_lower_str(trimmed)
+            if !is_valid_backend(low.clone()) {
+                fail dad.dad_err("unknown backend \"${raw_b}\" (choose auto, pi, claude, codex, anthropic, openai)")
+            }
+            next_backend = .Some(low)
+        }
+    }
+
+    let next_model = current.model.clone()
+    if model_arg is .Some(raw_m) {
+        let trimmed = raw_m.trim()
+        if trimmed == "-" || trimmed.len() == 0 {
+            next_model = .None
+        } else {
+            next_model = .Some(trimmed.clone())
+        }
+    } else if (next_backend.clone() ?? (next_cfg.backend.clone() ?? "auto")) != prev_backend {
+        next_model = .None
+    }
+
+    let next_thinking = current.thinking.clone()
+    if thinking_arg is .Some(raw_t) {
+        let trimmed = raw_t.trim()
+        if trimmed == "-" {
+            next_thinking = .None
+        } else {
+            let low = std.text.ascii_lower_str(trimmed)
+            if !is_valid_thinking(low.clone()) {
+                fail dad.dad_err("thinking must be one of off, minimal, low, medium, high, xhigh, max")
+            }
+            next_thinking = .Some(low)
+        }
+    }
+
+    if next_backend.is_none() && next_model.is_none() && next_thinking.is_none() {
+        next_cfg.reviewers = without_role(reviewers, role.clone())
+    } else {
+        let _ = reviewers.put(role.clone(), dad.ReviewerOverride {
+            backend: next_backend
+            model: next_model
+            thinking: next_thinking
+        })
+        next_cfg.reviewers = .Some(reviewers)
+    }
+    next_cfg
+}
+
+/// Formats the reviewer lineup table printed by `dad models` and `dad doctor`.
+pub fn format_models_table(cfg: dad.DadConfig) -> str {
+    let lineup = effective_reviewer_lineup(cfg)
+    let lines: Vec<str> = []
+    let idx: u64 = 1
+    for route in lineup {
+        let role_pad = dad.brand.pad_end(route.role.clone(), 12)
+        let back_pad = dad.brand.pad_end(route.backend.clone(), 10)
+        let model_label = match route.model {
+            .Some(m) => m
+            .None => "(backend default)"
+        }
+        lines.push("${idx}. ${role_pad} ${back_pad} ${model_label} · ${route.thinking}")
+        idx = idx + 1
+    }
+    std.text.join(lines, "\n")
 }
 
 /// Resolves `$XDG_CONFIG_HOME/dad/config.json` (default `~/.config/dad/config.json`).

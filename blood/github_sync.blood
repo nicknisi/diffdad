@@ -825,15 +825,28 @@ pub fn fetch_local_git_snapshot(
         .None => "local"
     }
 
-    let three_dot = git_diff_raw(cwd, "${base}...HEAD")
-    let raw_diff = if three_dot.trim().len() > 0 {
-        three_dot
-    } else {
-        let two_dot = git_diff_raw(cwd, base)
-        if two_dot.trim().len() > 0 {
-            two_dot
-        } else {
-            git_diff_raw(cwd, "HEAD")
+    let merge_base_opt = git_ok(cwd, ["merge-base", base.clone(), "HEAD"])
+    let raw_diff = match merge_base_opt {
+        .Some(mb) if mb.trim().len() > 0 => {
+            let mb_diff = git_diff_raw(cwd, mb.trim().clone())
+            if mb_diff.trim().len() > 0 {
+                mb_diff
+            } else {
+                git_diff_raw(cwd, "HEAD")
+            }
+        }
+        _ => {
+            let three_dot = git_diff_raw(cwd, "${base}...HEAD")
+            if three_dot.trim().len() > 0 {
+                three_dot
+            } else {
+                let two_dot = git_diff_raw(cwd, base)
+                if two_dot.trim().len() > 0 {
+                    two_dot
+                } else {
+                    git_diff_raw(cwd, "HEAD")
+                }
+            }
         }
     }
     let files = dad.diff.parse_diff(raw_diff)
@@ -1522,6 +1535,386 @@ pub fn resolve_thread(
     let .Some(node) = jfield(data, mutation_key) else { return true }
     let .Some(thread) = jfield(node, "thread") else { return true }
     jbool(thread, "isResolved")
+}
+
+pub const STICKY_MARKER: str = "<!-- dad -->"
+priv const LEGACY_STICKY_MARKER: str = "<!-- secondlook -->"
+
+@derive(std.Json)
+priv struct IssueCommentPayload {
+    body: str
+}
+
+/// Resolves the open GitHub PR associated with the current branch in `cwd`.
+pub fn resolve_current_branch_pr(
+    cwd: str,
+    token: str,
+    api_base: str,
+) -> dad.ParsedPrRef needs { std.sys.Process, dad.proc.HttpClient } fails { dad.DadError } {
+    // 1. Try `gh pr view` when `gh` is available in cwd.
+    let gh_res = try dad.proc.run_cmd_ok(
+        "gh",
+        ["pr", "view", "--json", "number,url,state"],
+        cwd,
+    )
+    if gh_res is .Ok(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() > 0 {
+            let bytes: [u8] = trimmed
+            let c = std.json.Cursor.new(bytes)
+            let state = std.text.ascii_upper_str(jstr(c, "state"))
+            let url = jstr(c, "url")
+            if state == "" || state == "OPEN" {
+                if dad.diff.parse_pr_ref(url, .None) is .Some(parsed) {
+                    return parsed
+                }
+            }
+        }
+    }
+
+    // 2. Fall back to GitHub REST lookup by origin repo + current branch.
+    let .Some(slug) = infer_repo_from_git(cwd) else {
+        fail dad.dad_err("No open pull request found for the current branch (not a GitHub git repository).")
+    }
+    let .Some(branch_raw) = git_ok(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]) else {
+        fail dad.dad_err("No open pull request found for the current branch.")
+    }
+    let branch = branch_raw.trim()
+    if branch.len() == 0 || branch == "HEAD" {
+        fail dad.dad_err("No open pull request found (HEAD is detached).")
+    }
+    let head_q = url_encode("${slug.owner}:${branch}")
+    let url = gh_url(api_base, "/repos/${slug.owner}/${slug.repo}/pulls?state=open&head=${head_q}&per_page=1")
+    let res = gh_ok("GET", url, token, JSON_ACCEPT, .None)?
+    let bytes: [u8] = res.body
+    let c = std.json.Cursor.new(bytes)
+    let it = c
+    let first_opt = it.next_elem() catch { std.json.Bad { .. } => .None }
+    if first_opt is .Some(item) {
+        let num = ju64(item, "number")
+        if num > 0 {
+            return dad.ParsedPrRef {
+                owner: slug.owner.clone()
+                repo: slug.repo.clone()
+                number: num
+            }
+        }
+    }
+    fail dad.dad_err("No open pull request found for branch \"${branch}\" in ${slug.owner}/${slug.repo}.")
+}
+
+// --- Isolated PR checkout (temporary worktree or blobless clone) ---
+
+pub struct PrCheckout {
+    pub dir: str
+    pub temp_root: str
+    pub worktree_host: Option<str>
+}
+
+priv fn is_hex_sha(s: str) -> bool {
+    let trimmed = s.trim()
+    if trimmed.len() < 7 || trimmed.len() > 64 {
+        return false
+    }
+    let b: [u8] = trimmed
+    for ch in b {
+        let ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matching_remote_for_repo(local_top: str, owner: str, repo: str) -> Option<str> needs { std.sys.Process } {
+    let .Some(remotes_raw) = git_ok(local_top, ["remote", "-v"]) else {
+        return .None
+    }
+    let want_owner = std.text.ascii_lower_str(owner)
+    let want_repo = std.text.ascii_lower_str(repo)
+    for line in remotes_raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let parts = trimmed.split_whitespace()
+        if parts.len() < 2 {
+            continue
+        }
+        let remote_name = parts[0].clone()
+        let remote_url = parts[1].clone()
+        if dad.diff.parse_github_remote_url(remote_url) is .Some(slug) {
+            if std.text.ascii_lower_str(slug.owner) == want_owner
+                && std.text.ascii_lower_str(slug.repo) == want_repo
+            {
+                return .Some(remote_name)
+            }
+        }
+    }
+    .None
+}
+
+priv fn fetch_pr_refs(dir: str, remote: str, pr_number: u64, base_branch: str, head_sha: str) -> bool needs { std.sys.Process } {
+    let base_args: Vec<str> = [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--no-recurse-submodules",
+        remote.clone(),
+    ]
+    let combined = base_args.clone()
+    combined.push(head_sha.clone())
+    combined.push("refs/pull/${pr_number}/head")
+    if base_branch.len() > 0 && !base_branch.starts_with("-") {
+        combined.push("refs/heads/${base_branch}")
+    }
+    if git_ok(dir, combined).is_some() {
+        return true
+    }
+    let pr_args = base_args.clone()
+    pr_args.push("refs/pull/${pr_number}/head")
+    let ok_pr = git_ok(dir, pr_args).is_some()
+    if base_branch.len() > 0 && !base_branch.starts_with("-") {
+        let b_args = base_args.clone()
+        b_args.push("refs/heads/${base_branch}")
+        let _ = git_ok(dir, b_args)
+    }
+    ok_pr
+}
+
+/// Checks out a PR into an isolated temporary directory without modifying the caller's working tree.
+/// Reuses a detached `git worktree` when `cwd` already has a matching GitHub remote, or performs
+/// a blobless temporary clone otherwise. Returns `.None` if checkout is unavailable so callers can
+/// fall back to diff-only review.
+pub fn prepare_pr_checkout(
+    pr: dad.ParsedPrRef,
+    head_sha: str,
+    base_branch: str,
+    cwd: str,
+) -> Option<PrCheckout> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sha = head_sha.trim().clone()
+    if !is_hex_sha(sha.clone()) {
+        return .None
+    }
+    let tmp_base: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) if v.trim().len() > 0 => v.trim().clone()
+        _ => "/tmp"
+    }
+    let stamp = std.sys.Clock.now()
+    let temp_root = std.path.join(tmp_base, "dad-pr-${pr.number}-${stamp}")
+    let checkout_dir = std.path.join(temp_root, "repo")
+    std.sys.Fs.make_dir_all(temp_root) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    // Fast path: reuse local repository via temporary detached git worktree.
+    if cwd.trim().len() > 0 {
+        if git_ok(cwd, ["rev-parse", "--show-toplevel"]) is .Some(top_raw) {
+            let local_top = top_raw.trim().clone()
+            if local_top.len() > 0 {
+                if matching_remote_for_repo(local_top, pr.owner, pr.repo) is .Some(remote) {
+                    let has_commit = git_ok(local_top, ["cat-file", "-e", "${sha}^{commit}"]).is_some()
+                    if !has_commit {
+                        let _ = fetch_pr_refs(local_top, remote.clone(), pr.number, base_branch, sha.clone())
+                    }
+                    if git_ok(local_top, ["worktree", "add", "--detach", checkout_dir.clone(), sha.clone()]).is_some() {
+                        return .Some(PrCheckout {
+                            dir: checkout_dir
+                            temp_root
+                            worktree_host: .Some(local_top)
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // Foreign repo path: blobless clone + PR ref fetch + detached checkout at head_sha.
+    let slug = "${pr.owner}/${pr.repo}"
+    let cloned = if dad.proc.command_exists("gh") {
+        let gh_c = try dad.proc.run_cmd_ok(
+            "gh",
+            ["repo", "clone", slug.clone(), checkout_dir.clone(), "--", "--filter=blob:none", "--no-checkout"],
+            temp_root,
+        )
+        gh_c.is_ok()
+    } else {
+        git_ok(
+            temp_root,
+            ["clone", "--filter=blob:none", "--no-checkout", "https://github.com/${slug}.git", checkout_dir.clone()],
+        ).is_some()
+    }
+    if cloned {
+        let _ = fetch_pr_refs(checkout_dir, "origin", pr.number, base_branch, sha.clone())
+        if git_ok(checkout_dir, ["checkout", "--detach", sha.clone()]).is_some() {
+            return .Some(PrCheckout {
+                dir: checkout_dir
+                temp_root
+                worktree_host: .None
+            })
+        }
+    }
+
+    cleanup_pr_checkout(PrCheckout {
+        dir: checkout_dir
+        temp_root
+        worktree_host: .None
+    })
+    .None
+}
+
+/// Removes the temporary PR worktree (if any) and deletes its temporary directory.
+pub fn cleanup_pr_checkout(checkout: PrCheckout) needs { std.sys.Process } {
+    if checkout.worktree_host is .Some(host) {
+        let _ = git_ok(host, ["worktree", "remove", "--force", checkout.dir.clone()])
+    }
+    if checkout.temp_root.len() > 0 && checkout.temp_root != "/" {
+        let _ = try dad.proc.run_cmd_status("rm", ["-rf", checkout.temp_root.clone()], "", .None, 10_000_000_000)
+    }
+}
+
+/// Upserts a single sticky `<!-- dad -->` summary comment authored by the current GitHub user.
+pub fn post_pr_summary(
+    pr: dad.ParsedPrRef,
+    token: str,
+    api_base: str,
+    raw_body: str,
+) -> dad.PostResult needs { dad.proc.HttpClient } fails { dad.DadError } {
+    let viewer = fetch_viewer_login(token, api_base)
+    let list_url = gh_url(api_base, "/repos/${pr.owner}/${pr.repo}/issues/${pr.number}/comments?per_page=100")
+    let list_res = gh_ok("GET", list_url, token, JSON_ACCEPT, .None)?
+
+    let existing_id: Option<i64> = .None
+    let existing_url = ""
+    let bytes: [u8] = list_res.body
+    let c = std.json.Cursor.new(bytes)
+    let it = c
+    loop {
+        let elem = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(item) = elem else { break }
+        let body = jstr(item, "body")
+        let is_sticky = body.starts_with(STICKY_MARKER) || body.starts_with(LEGACY_STICKY_MARKER)
+        if !is_sticky {
+            continue
+        }
+        let author = user_login(item, "")
+        let author_ok = match viewer {
+            .Some(v) => std.text.ascii_lower_str(author) == std.text.ascii_lower_str(v)
+            .None => true
+        }
+        if author_ok {
+            let cid = ji64(item, "id")
+            if cid > 0 {
+                existing_id = .Some(cid)
+                existing_url = jstr(item, "html_url")
+            }
+        }
+    }
+
+    let body = if raw_body.starts_with(STICKY_MARKER) {
+        raw_body.clone()
+    } else {
+        "${STICKY_MARKER}\n${raw_body}"
+    }
+    let payload = std.json.encode(IssueCommentPayload { body })
+    if existing_id is .Some(cid) {
+        let patch_url = gh_url(api_base, "/repos/${pr.owner}/${pr.repo}/issues/comments/${cid}")
+        let res = gh_ok("PATCH", patch_url, token, JSON_ACCEPT, .Some(payload))?
+        let rbytes: [u8] = res.body
+        let rc = std.json.Cursor.new(rbytes)
+        let html_url = jstr(rc, "html_url")
+        let url = if html_url.len() > 0 { html_url } else { existing_url }
+        return dad.PostResult {
+            mode: "summary"
+            url
+            updated: .Some(true)
+        }
+    }
+
+    let post_url = gh_url(api_base, "/repos/${pr.owner}/${pr.repo}/issues/${pr.number}/comments")
+    let res = gh_ok("POST", post_url, token, JSON_ACCEPT, .Some(payload))?
+    let rbytes: [u8] = res.body
+    let rc = std.json.Cursor.new(rbytes)
+    let url = jstr(rc, "html_url")
+    dad.PostResult {
+        mode: "summary"
+        url
+        updated: .Some(false)
+    }
+}
+
+priv fn format_fallback_body(fallback: Vec<dad.VerifiedFinding>) -> str {
+    let lines: Vec<str> = ["Additional findings outside diff hunks:", ""]
+    for f in fallback {
+        let loc = match f.line {
+            .Some(l) => "${f.path}:${l}"
+            .None => f.path.clone()
+        }
+        let fix_tail = match f.fix {
+            .Some(fx) if fx.trim().len() > 0 => " Fix: ${fx.trim()}"
+            _ => ""
+        }
+        lines.push("- **${f.priority}** `${loc}` — **${f.title}**: ${f.why}${fix_tail} ${dad.hash.inline_marker(f.fingerprint)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Posts deduplicated inline hunk comments and folds any out-of-hunk findings into a review summary.
+pub fn post_pr_inline(
+    pr: dad.ParsedPrRef,
+    token: str,
+    api_base: str,
+    snapshot: dad.PrSnapshot,
+    findings: Vec<dad.VerifiedFinding>,
+) -> dad.PostResult needs { dad.proc.HttpClient, std.sys.Clock } fails { dad.DadError } {
+    let plan = dad.ci.build_inline_publish_plan_full(
+        snapshot.comments,
+        findings,
+        snapshot.files,
+    )
+    let posted: u64 = 0
+    for item in plan.items {
+        let input = PostCommentInput {
+            body: item.body.clone()
+            path: .Some(item.path.clone())
+            line: .Some(item.line)
+            side: .Some(item.side.clone())
+            start_line: .None
+            start_side: .None
+            in_reply_to_id: .None
+        }
+        let _ = post_comment(
+            pr,
+            token,
+            api_base,
+            snapshot.pr.head_sha,
+            snapshot.files,
+            input,
+        )?
+        posted = posted + 1
+    }
+    if plan.fallback.len() > 0 {
+        let summary_input = SubmitReviewInput {
+            event: "COMMENT"
+            body: format_fallback_body(plan.fallback)
+            comments: []
+        }
+        let _ = submit_review(
+            pr,
+            token,
+            api_base,
+            snapshot.pr.head_sha,
+            snapshot.files,
+            summary_input,
+        )?
+    }
+    dad.PostResult {
+        mode: "inline"
+        url: snapshot.pr.url.clone()
+        posted: .Some(posted)
+        skipped: .Some(plan.skipped)
+        fallback: .Some(plan.fallback.len())
+    }
 }
 
 priv fn read_base_file(
