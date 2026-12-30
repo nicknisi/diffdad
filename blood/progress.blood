@@ -1,0 +1,88 @@
+namespace dad.progress
+
+/// Structured progress event emitted by GitHub fetch, review lenses, story, and recap pipelines.
+@derive(std.Eq, std.Show)
+pub struct ProgressEvent {
+    pub stage: str
+    pub label: str
+    pub state: str
+}
+
+/// Live loading checklist row rendered inside the `Reading PR` card.
+@derive(std.Eq, std.Show)
+pub struct LoadingStageEntry {
+    pub stage: str
+    pub label: str
+    pub state: str
+    pub started_at_ms: u64
+    pub ended_at_ms: Option<u64>
+}
+
+/// Formats a millisecond duration as `1.3s` (< 60s) or `1m 05s` (>= 60s).
+pub fn format_elapsed_short(ms: u64) -> str {
+    if ms < 60000 {
+        let tenths = ms / 100
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "${whole}.${frac}s"
+    }
+    let total_secs = ms / 1000
+    let mins = total_secs / 60
+    let secs = total_secs % 60
+    let pad = if secs < 10 { "0" } else { "" }
+    "${mins}m ${pad}${secs}s"
+}
+
+/// Merges one `ProgressEvent` into the ordered loading stage list in place (matching stage id),
+/// or appends a new entry when unseen.
+pub fn apply_progress_event(
+    stages: Vec<LoadingStageEntry>,
+    ev: ProgressEvent,
+    now_ms: u64,
+) -> Vec<LoadingStageEntry> {
+    let out = stages.clone()
+    let i: u64 = 0
+    while i < out.len() {
+        if out[i].stage == ev.stage {
+            let prev = out[i].clone()
+            let started = if ev.state == "start" { now_ms } else { prev.started_at_ms }
+            let ended: Option<u64> = if ev.state == "start" { .None } else { .Some(now_ms) }
+            out[i] = LoadingStageEntry {
+                stage: prev.stage
+                label: ev.label.clone()
+                state: ev.state.clone()
+                started_at_ms: started
+                ended_at_ms: ended
+            }
+            return out
+        }
+        i += 1
+    }
+    let ended: Option<u64> = if ev.state == "start" { .None } else { .Some(now_ms) }
+    out.push(LoadingStageEntry {
+        stage: ev.stage.clone()
+        label: ev.label.clone()
+        state: ev.state.clone()
+        started_at_ms: now_ms
+        ended_at_ms: ended
+    })
+    out
+}
+
+/// Best-effort non-blocking send of a `ProgressEvent` to a channel sink + terminal waker.
+pub fn emit_progress(
+    sink: std.sync.Sink<ProgressEvent>,
+    waker: terminal.Waker,
+    stage: str,
+    label: str,
+    state: str,
+) needs { terminal.TermWakeSys } {
+    let ev = ProgressEvent { stage: stage.clone(), label: label.clone(), state: state.clone() }
+    let _ = sink.try_send(move ev)
+    let _ = waker.wake()
+}
+
+/// Current monotonic-ish clock reading in milliseconds.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}

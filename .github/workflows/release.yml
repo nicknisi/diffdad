@@ -8,6 +8,9 @@ permissions:
   contents: write
   pull-requests: write
 
+env:
+  BLOOD_VERSION: '0.0.25'
+
 jobs:
   release-please:
     runs-on: ubuntu-latest
@@ -28,41 +31,46 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            target: bun-darwin-arm64
+            target: ''
             artifact: dad-darwin-arm64
           - os: macos-latest
-            target: bun-darwin-x64
+            target: x86_64-apple-darwin
             artifact: dad-darwin-x86_64
           - os: ubuntu-latest
-            target: bun-linux-x64
+            target: ''
             artifact: dad-linux-x86_64
-          - os: ubuntu-latest
-            target: bun-linux-arm64
+          - os: ubuntu-24.04-arm
+            target: ''
             artifact: dad-linux-aarch64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: latest
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Fetch Blood packages
+        working-directory: blood
+        run: blood pkg fetch
 
-      - name: Build web frontend
-        run: bun run build
-
-      - name: Compile binary
-        run: bun build packages/cli/src/cli.ts --compile --target=${{ matrix.target }} --outfile dad
+      - name: Compile native Blood binary
+        working-directory: blood
+        env:
+          BLOOD_TARGET: ${{ matrix.target }}
+        run: |
+          if [ -n "$BLOOD_TARGET" ]; then
+            blood build dad.main --release --target "$BLOOD_TARGET" -o ../dad
+          else
+            blood build dad.main --release -o ../dad
+          fi
 
       - name: Package tarball
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
         run: |
-          mkdir -p dist/share/diffdad
-          cp dad dist/
-          cp -r packages/web/dist dist/share/diffdad/web
-          cd dist
-          tar czf ../${{ matrix.artifact }}.tar.gz .
+          tar -czf "${ARTIFACT}.tar.gz" dad
 
       - uses: actions/upload-artifact@v4
         with:
@@ -77,10 +85,15 @@ jobs:
         with:
           merge-multiple: true
 
+      - name: Generate checksums
+        run: sha256sum *.tar.gz > checksums.txt
+
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.release-please.outputs.tag_name }}
-          files: '*.tar.gz'
+          files: |
+            *.tar.gz
+            checksums.txt
 
   update-formula:
     needs: [release-please, build]
@@ -114,9 +127,6 @@ jobs:
           export SHA_LINUX_ARM64=$(shasum -a 256 dad-linux-aarch64.tar.gz | cut -d' ' -f1)
           cd "$TAP_PATH"
           sed -i "s/version \".*\"/version \"${VER}\"/" Formula/dad.rb
-          # Map each exact artifact filename to its checksum. Each substitution
-          # must hit exactly one formula branch; a missing/renamed branch (count
-          # != 1) fails the release instead of publishing a wrong checksum.
           python3 - <<'PY'
           import os, re, sys
           f = 'Formula/dad.rb'

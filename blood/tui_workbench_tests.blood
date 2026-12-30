@@ -1,0 +1,321 @@
+namespace dad.ui.workbench
+
+// Retained-frame workbench tests: layout at 120x36 and 80x24, tab/selection/triage keys,
+// clipboard intents, demo mode chrome, and ANSI-hazard sanitization of untrusted PR text.
+
+priv fn key_press(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn demo_state() -> WorkbenchState {
+    let bundle = dad.fixture.build_demo_bundle(false)
+    make_workbench_state(
+        bundle.snapshot,
+        bundle.review,
+        bundle.story,
+        bundle.recap,
+        bundle.traces,
+        dad.empty_local_state(),
+        "findings",
+        "dadcore",
+        true,
+        false,
+        true,
+    )
+}
+
+priv fn draw_once(mut app: tui.TestApp<WorkbenchMsg>, mut state: WorkbenchState) {
+    let _ = app.draw { mut v => draw_workbench(mut state, mut v) }
+}
+
+priv fn audit_clean(app: tui.TestApp<WorkbenchMsg>) -> bool {
+    tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0 &&
+        tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).len() == 0
+}
+
+test "workbench renders the findings tab at 120x36 with a clean frame" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    draw_once(mut app, mut state)
+
+    assert app.contains("dad")
+    assert app.contains("workos/authkit-node#412")
+    assert app.contains("Add rotating refresh-token sessions")
+    assert app.contains("a1b2c3d")
+    assert app.contains("[1] Findings")
+    assert app.contains("[2] Overview")
+    assert app.contains("[3] Recap")
+    assert app.contains("Score 2/5")
+    assert app.contains("RISKY")
+    assert app.contains("high (4/5)")
+    assert app.contains("Verified Findings")
+    assert app.contains("4 open of 4")
+    assert app.contains("Non-atomic check-then-mark")
+    assert app.contains("Why")
+    assert app.contains("Suggested Fix")
+    assert app.contains("Verification")
+    assert app.contains("Diff Context")
+
+    // Session-open logic findings are pre-checked for copy.
+    assert state.checked_fps.len() == 3
+    assert audit_clean(app)
+}
+
+test "workbench renders a compact 80x24 frame without layout issues" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(80, 24)
+    draw_once(mut app, mut state)
+
+    assert app.contains("workos/authkit-node#412")
+    assert app.contains("[1] Findings")
+    assert app.contains("Verified Findings")
+    assert audit_clean(app)
+}
+
+test "tab keys and Tab/Shift+Tab cycle findings, overview, and recap" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    draw_once(mut app, mut state)
+
+    assert handle_workbench_event(mut state, key_press('2', 0)) == false
+    assert state.active_tab == "overview"
+    draw_once(mut app, mut state)
+    assert app.contains("TL;DR")
+    assert app.contains("Chapters")
+    assert app.contains("Refresh token rotation")
+    assert app.contains("Chapter diff")
+    assert audit_clean(app)
+
+    assert handle_workbench_event(mut state, key_press('3', 0)) == false
+    assert state.active_tab == "recap"
+    draw_once(mut app, mut state)
+    assert app.contains("Goal")
+    assert app.contains("State of Play")
+    assert app.contains("Decisions")
+    assert app.contains("Mental Model")
+    assert app.contains("How to Help")
+    // Scroll to the tail of the recap: blockers and verified traces.
+    assert handle_workbench_event(mut state, key_press('G', 0)) == false
+    draw_once(mut app, mut state)
+    assert app.contains("Blockers")
+    assert app.contains("Local Session Traces")
+    // Unverified local prompts must never be rendered.
+    assert !app.contains("UNVERIFIED PROMPT")
+    assert audit_clean(app)
+
+    assert handle_workbench_event(mut state, key_press('1', 0)) == false
+    assert state.active_tab == "findings"
+    assert handle_workbench_event(mut state, key_press(terminal.KEY_TAB, 0)) == false
+    assert state.active_tab == "overview"
+    assert handle_workbench_event(mut state, key_press(terminal.KEY_TAB, terminal.MOD_SHIFT)) == false
+    assert state.active_tab == "findings"
+}
+
+test "j/k/g/G move the findings selection and update the detail pane" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    draw_once(mut app, mut state)
+
+    assert handle_workbench_event(mut state, key_press('j', 0)) == false
+    assert state.selected_finding == 1
+    draw_once(mut app, mut state)
+    assert app.contains("Non-constant-time comparison")
+
+    assert handle_workbench_event(mut state, key_press(terminal.KEY_UP, 0)) == false
+    assert state.selected_finding == 0
+    draw_once(mut app, mut state)
+    assert app.contains("Non-atomic check-then-mark")
+
+    assert handle_workbench_event(mut state, key_press('G', 0)) == false
+    assert state.selected_finding == 3
+    assert handle_workbench_event(mut state, key_press('g', 0)) == false
+    assert state.selected_finding == 0
+}
+
+test "Space toggles one finding and A toggles every visible finding" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    draw_once(mut app, mut state)
+    assert state.checked_fps.len() == 3
+
+    let p0_fp = selected_fp(state)
+    assert handle_workbench_event(mut state, key_press(' ', 0)) == false
+    assert state.checked_fps.len() == 2
+    assert !state.checked_fps.contains(p0_fp)
+    assert state.status_msg.len() > 0
+
+    assert handle_workbench_event(mut state, key_press(' ', 0)) == false
+    assert state.checked_fps.len() == 3
+
+    assert handle_workbench_event(mut state, key_press('A', 0)) == false
+    assert state.checked_fps.len() == 4
+    assert handle_workbench_event(mut state, key_press('A', 0)) == false
+    assert state.checked_fps.len() == 0
+}
+
+test "d/a/u triage the selected finding and f cycles the filter" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    draw_once(mut app, mut state)
+    let fp = selected_fp(state)
+    assert fp.len() > 0
+
+    assert handle_workbench_event(mut state, key_press('d', 0)) == false
+    assert triage_of(state.local_state.finding_triage, fp) == "dismissed"
+    assert state.dirty
+    assert state.status_msg.contains("dismissed")
+
+    assert handle_workbench_event(mut state, key_press('f', 0)) == false
+    assert state.finding_filter == "open"
+    assert filtered_findings(state).len() == 3
+
+    let next_fp = selected_fp(state)
+    assert handle_workbench_event(mut state, key_press('a', 0)) == false
+    assert triage_of(state.local_state.finding_triage, next_fp) == "addressed"
+    let third_fp = selected_fp(state)
+    assert handle_workbench_event(mut state, key_press('u', 0)) == false
+    assert triage_of(state.local_state.finding_triage, third_fp) == "open"
+
+    assert handle_workbench_event(mut state, key_press('f', 0)) == false
+    assert state.finding_filter == "handled"
+    assert handle_workbench_event(mut state, key_press('f', 0)) == false
+    assert state.finding_filter == "all"
+    assert filtered_findings(state).len() == 4
+}
+
+test "overview Space/v toggle chapter review and F switches to All Files" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    assert handle_workbench_event(mut state, key_press('2', 0)) == false
+    draw_once(mut app, mut state)
+    assert state.all_files_mode == false
+    assert state.selected_chapter == 0
+
+    assert handle_workbench_event(mut state, key_press('j', 0)) == false
+    assert state.selected_chapter == 1
+    assert handle_workbench_event(mut state, key_press('v', 0)) == false
+    assert state.local_state.reviewed_chapter_keys.len() == 1
+    assert state.dirty
+    draw_once(mut app, mut state)
+    assert app.contains("[✓]")
+
+    assert handle_workbench_event(mut state, key_press(' ', 0)) == false
+    assert state.local_state.reviewed_chapter_keys.len() == 0
+
+    assert handle_workbench_event(mut state, key_press('F', 0)) == false
+    assert state.all_files_mode
+    draw_once(mut app, mut state)
+    assert app.contains("All Files")
+    assert app.contains("File diff")
+    assert app.contains("src/")
+    assert audit_clean(app)
+
+    assert handle_workbench_event(mut state, key_press('F', 0)) == false
+    assert state.all_files_mode == false
+}
+
+test "J/K and Ctrl+d/Ctrl+u page the overview diff" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(100, 22)
+    assert handle_workbench_event(mut state, key_press('2', 0)) == false
+    draw_once(mut app, mut state)
+    assert state.detail_len > state.detail_view
+
+    assert handle_workbench_event(mut state, key_press('J', 0)) == false
+    assert state.diff_scroll > 0
+    let after_page = state.diff_scroll
+    assert handle_workbench_event(mut state, key_press('g', 0)) == false
+    assert state.diff_scroll == 0
+    assert handle_workbench_event(mut state, key_press('d', terminal.MOD_CTRL)) == false
+    assert state.diff_scroll == after_page
+    assert handle_workbench_event(mut state, key_press('u', terminal.MOD_CTRL)) == false
+    assert state.diff_scroll == 0
+    assert audit_clean(app)
+}
+
+test "help overlay toggles and q/Q/Esc/Ctrl+c request a clean quit" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    draw_once(mut app, mut state)
+
+    assert handle_workbench_event(mut state, key_press('?', 0)) == false
+    assert state.show_help
+    draw_once(mut app, mut state)
+    assert app.contains("dad workbench keys")
+    assert audit_clean(app)
+
+    assert handle_workbench_event(mut state, key_press('?', 0)) == false
+    assert state.show_help == false
+
+    assert handle_workbench_event(mut state, key_press('q', 0)) == true
+    assert state.quit_requested
+
+    let other = demo_state()
+    assert handle_workbench_event(mut other, key_press('Q', 0)) == true
+    let third = demo_state()
+    assert handle_workbench_event(mut third, key_press(terminal.KEY_ESCAPE, 0)) == true
+    let fourth = demo_state()
+    assert handle_workbench_event(mut fourth, key_press('c', terminal.MOD_CTRL)) == true
+}
+
+test "c/y/Y queue a fix prompt, t cycles accents, and ! fires a demo event" {
+    let state = demo_state()
+    let app = tui.TestApp.new<WorkbenchMsg>(120, 36)
+    draw_once(mut app, mut state)
+
+    assert handle_workbench_event(mut state, key_press('t', 0)) == false
+    assert state.accent_id == "paprika"
+
+    assert handle_workbench_event(mut state, key_press('!', 0)) == false
+    assert state.sim_idx == 1
+    assert state.status_msg.contains("Simulated")
+
+    assert handle_workbench_event(mut state, key_press('y', 0)) == false
+    assert state.pending_copy
+    assert state.pending_count == 1
+    assert state.pending_prompt.contains("Please address this review finding")
+    assert state.pending_prompt.contains("Non-atomic check-then-mark")
+
+    state.pending_copy = false
+    assert handle_workbench_event(mut state, key_press('Y', 0)) == false
+    assert state.pending_copy
+    assert state.pending_count == 3
+    assert state.pending_prompt.contains("these 3 review findings")
+
+    state.pending_copy = false
+    assert handle_workbench_event(mut state, key_press('c', 0)) == false
+    assert state.pending_copy
+    assert state.pending_count == 3
+
+    assert handle_workbench_event(mut state, key_press('o', 0)) == false
+    assert state.pending_open
+}
+
+test "ANSI escapes in untrusted PR titles are stripped before painting" {
+    let bundle = dad.fixture.build_demo_bundle(false)
+    let e = dad.brand.esc()
+    let hostile_title = "Add ${e}[31mrotating${e}[0m sessions${e}]0;pwn${e}\\ now"
+    let pr = dad.PrMetadata { title: hostile_title, ..bundle.snapshot.pr }
+    let snapshot = dad.PrSnapshot { pr, ..bundle.snapshot }
+    let state = make_workbench_state(
+        snapshot,
+        bundle.review,
+        bundle.story,
+        bundle.recap,
+        bundle.traces,
+        dad.empty_local_state(),
+        "overview",
+        "forest",
+        true,
+        true,
+        false,
+    )
+    let app = tui.TestApp.new<WorkbenchMsg>(100, 30)
+    draw_once(mut app, mut state)
+
+    let text = app.text()
+    assert text.contains("Add rotating sessions")
+    assert !text.contains("${e}[31m")
+    assert !text.contains("${e}]0;pwn")
+    assert audit_clean(app)
+}

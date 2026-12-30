@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="packages/web/public/diff-dad-mark.svg" width="120" height="120" alt="Diff Dad" />
+  <img src="packages/site/public/icon-512x512.png" width="120" height="120" alt="Diff Dad" />
 </p>
 
-<h1 align="center">Diff Dad</h1>
+<h1 align="center">Diff Dad (<code>dad</code>)</h1>
 
 <p align="center">
-  GitHub PRs as narrated stories.<br/>
-  <code>dad 139</code> turns a file-by-file diff into a semantic walkthrough with AI-generated chapters, reviewer concerns, a recap tab, inline comments, and live sync.
+  Measure twice, merge once.<br/>
+  A native terminal PR workbench, configurable PR dashboard, 3-lens second-look bug verifier, stdio MCP server, Pi extension, and hardened GitHub Action.
 </p>
 
 ## Install
@@ -17,221 +17,133 @@
 brew install nicknisi/formulae/dad
 ```
 
-Or, equivalently:
+Or tap once and install:
 
 ```sh
 brew tap nicknisi/formulae
 brew install dad
 ```
 
-### From source
+### mise or GitHub Releases
+
+```sh
+mise use -g github:nicknisi/diffdad
+dad demo
+```
+
+Prebuilt native binaries for macOS (arm64 / x64) and Linux (arm64 / x64) are published on [GitHub Releases](https://github.com/nicknisi/diffdad/releases) with zero runtime dependencies.
+
+### Build from source
+
+Requires [Blood](https://blood-lang.org) (`0.0.25`):
 
 ```sh
 git clone https://github.com/nicknisi/diffdad && cd diffdad
-bun install && bun run build
-bun link
+cd blood && blood build dad.main --release -o dad
+./dad demo
 ```
-
-Requires [Bun](https://bun.sh) when building from source. The Homebrew install is a standalone binary — no runtime needed.
 
 ## Usage
 
 ```sh
-dad <pr>                     # Open a PR as a narrated review
-dad review <pr>              # Same as above (explicit subcommand)
-dad config                   # Print a link to the in-app settings page (opens it if the daemon is up)
-dad cache clear              # Clear cached narratives
-dad daemon                   # Start the per-machine review command center
-dad --version                # Print version
+dad                                  # Open the tabbed PR Dashboard TUI
+dad <pr-url | owner/repo#123 | #123> # Review a live GitHub PR in the TUI
+dad local [--base <ref>]             # Review current git branch locally (zero GitHub calls)
+dad demo                             # Launch offline PR demo with simulated live GitHub events
+dad threads --pr <ref>               # Score open CodeRabbit review threads (zero LLM calls)
+dad post inline --state <f> --pr <r> # Publish deduplicated inline comments from saved state
+dad mcp [--allow-github-writes]      # Start stdio MCP server for Claude Code, Codex, Cursor, Pi
+dad config [--edit]                  # Show or edit ~/.config/dad/config.json dashboard tabs
+dad doctor                           # Check GitHub auth, AI backends, config, and XDG paths
+dad logo                             # Preview pixel-art DadMark and accent palettes
 ```
 
-Flags (can go in any position):
+Common flags:
 
 ```sh
---with=claude|codex|pi       # Force a specific local AI CLI
---no-cache                   # Regenerate narrative even if cached
---no-open                    # Don't auto-open the browser
---port=3000                  # Use a specific port
+--plain                   # Print non-interactive report to stdout (auto when piped)
+--json                    # Emit structured JSON (snapshot, review, story, recap, round)
+--comment                 # Emit GitHub Markdown PR comment
+--state <path>            # Incremental follow-up review JSON (atomic read/write)
+--min-score <1-5>         # Exit with status 1 if verified score is below threshold
+--no-ai                   # Zero-LLM deterministic mode (heuristic story + impact signals)
+--no-cache                # Bypass ~/.cache/dad/ review/story cache
+--backend <name>          # auto | pi | claude | codex | anthropic | openai
+--model <id>              # Override model ID for the chosen backend
+--thinking <level>        # Thinking level for CLI backends
+--quick                   # Run 1 general lens instead of all 3 specialist lenses
+--no-tools                # Review strictly from diff without codebase tools
+--impact <signals|model>  # Free code signals or extra model rubric pass
+--poll <seconds>          # Live GitHub poll interval in TUI (default: 30, 0 disables)
+--accent <name>           # dadcore | paprika | classic | tomato | forest | plum | sky
+--tab <name>              # findings | overview | recap
 ```
 
-PR argument formats:
+## Interactive TUI
 
-```
-https://github.com/owner/repo/pull/123
-owner/repo#123
-139                          # bare number — infers repo from git remote
-```
+### PR Dashboard (`dad`)
 
-The CLI fetches the PR diff, generates a semantic narrative, and opens a local web UI in your browser. The review view starts with verdict, reading plan, and concerns; the Recap tab lazily generates an orientation brief for in-flight work.
+Opens immediately with the pixel-art DadMark header and loads built-in + custom `~/.config/dad/config.json` filter tabs asynchronously in the background.
 
-## Command Center (daemon)
+| Key                     | Action                                                       |
+| ----------------------- | ------------------------------------------------------------ |
+| `1-9` / `Tab` / `←` `→` | Switch dashboard tabs                                        |
+| `j` / `k` / `↑` / `↓`   | Move selection                                               |
+| `Enter`                 | Open PR in the workbench                                     |
+| `/`                     | Fuzzy-filter PRs in the active tab                           |
+| `a`                     | Jump directly to a PR URL or `owner/repo#123`                |
+| `l`                     | Review current local git branch                              |
+| `r`                     | Refresh active tab from GitHub                               |
+| `o`                     | Open PR in browser                                           |
+| `e`                     | Edit `~/.config/dad/config.json` in `$EDITOR` and hot-reload |
+| `t` / `D` / `?` / `q`   | Cycle accent / offline demo / help / quit                    |
 
-`dad daemon` runs a long-lived, per-machine review hub: one cross-repo queue of everything waiting on you, served at a stable local URL (`http://localhost:4319`) and grouped by status — **needs you**, **in flight**, **cleared**.
+### PR Workbench (`dad <pr>`, `dad local`, `dad demo`)
 
-```sh
-dad daemon                       # Start the command center
-dad daemon status                # Is it running?
-dad daemon install               # Run it under launchd — survives terminal close, restarts at login
-dad daemon uninstall             # Remove the launchd agent
-```
+Launches straight into an animated `Reading PR` card while GitHub metadata/diff/threads, narrative chapters, and all 3 specialist lenses (`general`, `edge-cases`, `integration`) run concurrently in parallel.
 
-With a GitHub token configured (see [GitHub Token](#github-token)), the daemon polls every 60 seconds for open PRs where you're a requested reviewer or assignee and mints a queue unit for each. Open a review request on GitHub and it shows up here.
-
-- **Lazy narration** — a unit's walkthrough is generated the first time you open it, not on poll, so PRs you never click cost nothing.
-- **Review from the drill-in** — a queue row only opens the PR; you approve or request changes from inside the review, which posts a **real GitHub review**. There is no queue-level verdict. A PR you've reviewed stays out of the queue until its author pushes past the commit you reviewed.
-- **Re-read (⟳)** — from a PR's review, re-fetch its live head SHA and regenerate the walkthrough from scratch, bypassing the cache — for when the author has pushed since you last looked.
-- **Refresh (↻)** — the header button runs a poll on demand instead of waiting for the next tick; a "checked … ago" caption shows how fresh the queue is, and a toast reports what changed.
-- **Self-cleaning queue** — every poll reconciles against GitHub: closed or merged PRs drop immediately; PRs no longer requested of you drop after two consecutive polls without them.
-- **Repo filter** — a sidebar facets the queue by repo with per-repo "needs you" counts (a native dropdown on narrow screens), so a busy inbox stays scannable.
-- **Errors, not spinners** — if narration fails, the review shows an explicit panel with a Retry button (and the raw diff below) instead of spinning forever.
-
-## How It Works
-
-Instead of reviewing files one by one, Diff Dad groups code changes into **chapters** by semantic behavior. An AI reads the entire diff and produces a reading order — setup first, then core changes, then wiring, then edge cases — with prose explaining what each group does and why.
-
-### AI Provider
-
-Diff Dad picks a provider in this order:
-
-1. `--with=<cli>` flag (forces a local CLI)
-2. Provider configured on the settings page
-3. **API key env vars** — `ANTHROPIC_API_KEY`, then `OPENAI_API_KEY`, auto-route through the matching API when no provider is configured
-4. `claude -p` (Claude Code CLI), `codex`, then `pi` — uses your existing subscriptions, no API key needed, but significantly slower due to harness overhead
-
-Open the settings page (`/settings` in the command center, or the Settings view in a PR review) to choose between:
-
-- **Anthropic API** — requires `ANTHROPIC_API_KEY` (recommended)
-- **OpenAI** — requires OpenAI API key
-- **Ollama** — local models, no key needed
-- **Claude CLI / Codex CLI / pi CLI** — uses your existing subscription, no API key
-
-```sh
-dad --with=claude owner/repo#123    # force the Claude CLI even if a key is set
-```
-
-Set `DIFFDAD_DEBUG_AI=1` (also accepts `true`) to print one stderr summary per AI call — provider, model, why the stream stopped, token usage, and a tally of stream part types. Use it to spot model-behavior surprises, like thinking burning the token budget (a `reasoning` count next to `finishReason=length` and `textChars=0`).
-
-### GitHub Token
-
-Diff Dad needs a GitHub token to fetch PR data and post comments. It checks, in order:
-
-1. `DIFFDAD_GITHUB_TOKEN` environment variable
-2. `gh auth token` (GitHub CLI)
-3. Token saved on the settings page
-
-### Caching
-
-Narratives and recaps are cached at `~/.cache/diffdad/`, keyed by the PR and its head commit — same commit = instant reload. Use `--no-cache` to regenerate, or `dad cache clear` to wipe the cache.
-
-The daemon's review queue is durable state, not a cache, so it lives in the app-data dir instead: `~/Library/Application Support/diffdad` on macOS, else `$XDG_DATA_HOME/diffdad` or `~/.local/share/diffdad`. `dad cache clear` never touches it.
-
-## Features
-
-### Reviewer Surface
-
-Before the chapters, Diff Dad surfaces what a reviewer needs first:
-
-- **TL;DR + verdict** — one-line summary plus a `safe` / `caution` / `risky` call
-- **Reading plan** — an ordered list of where to start and what to look at next, with one-click jumps to the relevant chapter
-- **Concerns** — Socratic questions about likely defect classes (logic, state, timing, validation, security, test gaps, API contracts, error handling) with citations to the diff
-
-Per-file risk is computed from churn, criticality keywords (`auth`, `migration`, `payment`, …), inbound import refs, and test-gap heuristics, then fed to the LLM as hints so the reading plan is risk-ordered. Concerns can be dismissed, restored, jumped to in the diff, or turned directly into a GitHub comment / draft review comment.
-
-### Recap Tab
-
-For drive-by help or returning to a stale PR, the Recap tab answers “what is going on here?” instead of “what might be wrong?” It gathers PR body text, linked issues, commits, force-push events, review threads, CI status, and latest reviews, then summarizes:
-
-- **Goal** — the PR’s intended outcome
-- **State of play** — done, WIP, and not started
-- **Decisions & alternatives** — cited choices and direction changes
-- **Blockers** — failing checks, unanswered review questions, TODOs, or thrash
-- **Mental model** — core files, touchpoints, and a small ASCII sketch
-- **How to help** — concrete ways a teammate can unblock the work
-
-Recaps are generated on demand and cached separately from review narratives.
-
-### Semantic Chapters
-
-The AI groups hunks across files by behavior, not by filename. Each chapter has a title, a **why-it-matters** block, and narrative prose explaining the change. Chapters can reference the same hunk when it's relevant to multiple behaviors.
-
-### Inline Comments
-
-Review comments from GitHub appear inline next to the relevant code lines, including existing multi-line ranges. Comments you post from Diff Dad sync back to GitHub as real review comments, with support for added lines, removed lines, replies, and shift-click multi-line selections. Bot comments (Greptile, CodeRabbit, etc.) are clustered into collapsible groups with replies.
-
-### Live Sync
-
-An SSE connection streams narrative generation progress, partial narratives from API providers, recap completion, and GitHub updates. New comments, CI status changes, and check runs appear in real time. Comments you post are broadcast instantly via the server — no waiting for the next poll.
-
-### Story Controls
-
-- **Density** — toggle narration between terse (1 sentence), normal, and verbose per chapter
-- **Re-narrate** — rewrite a chapter's narration through a different lens (security, performance, API consumer)
-- **Ask AI** — ask a question about a specific chapter's code changes
-- **Mark reviewed** — track your progress through the PR, persisted across page reloads
-
-### Review Submission
-
-Submit reviews directly from the UI — Comment, Approve, or Request Changes. Inline comments are posted to GitHub along with your summary, and the submit dialog can draft or polish that summary with AI using reviewed chapters, draft comments, and raised concerns as context.
-
-### Keyboard Shortcuts
-
-| Key       | Action                                |
-| --------- | ------------------------------------- |
-| `j` / `k` | Next / previous chapter               |
-| `r`       | Toggle reviewed on current chapter    |
-| `c`       | Open comment composer on hovered line |
-| `s`       | Open / close submit review dialog     |
-| `?`       | Show shortcuts help                   |
-| `Esc`     | Close open panels                     |
-
-### Display Options
-
-Configurable on the settings page:
-
-- **Story structure** — chapters (cards), linear (continuous flow), outline (collapsed)
-- **Layout** — TOC sidebar or full-width linear
-- **Density** — comfortable or compact
-- **Narration density** — terse, normal, or verbose default
+| Key                             | Action                                                                                  |
+| ------------------------------- | --------------------------------------------------------------------------------------- |
+| `1` / `2` / `3` / `Tab`         | Switch tabs: **Findings**, **Overview**, **Recap**                                      |
+| `j` / `k` / `g` / `G`           | Move selection / jump top-bottom (`g` refreshes Recap on Recap tab)                     |
+| `J` / `K` / `Ctrl+D` / `Ctrl+U` | Scroll detail/diff pane                                                                 |
+| `Space` / `A`                   | Check/uncheck finding (or all visible) on Findings; toggle chapter reviewed on Overview |
+| `d` / `a` / `u` / `f`           | Triage finding (dismiss / addressed / open) / cycle filter                              |
+| `c` / `y` / `Y`                 | Copy agent-ready fix prompt (checked / current / all open)                              |
+| `p`                             | Batch-post checked findings as a deduplicated GitHub review                             |
+| `[` / `]` / `V`                 | Move diff line cursor & select multi-line range (Overview)                              |
+| `F` / `v`                       | Toggle Chapters vs All Files / toggle chapter reviewed                                  |
+| `C` / `W`                       | Compose inline comment / submit GitHub review (`Ctrl+G` opens `$EDITOR`)                |
+| `r` / `x`                       | Reply to / resolve GitHub inline thread (`Ctrl+G` opens `$EDITOR`)                      |
+| `S` / `o` / `t` / `!`           | Sync GitHub now / open in browser / cycle accent / demo event                           |
+| `?` / `q` / `Q`                 | Help / back to dashboard (or quit) / quit                                               |
 
 ## Architecture
 
-Monorepo with three packages:
-
 ```
-packages/cli/    Bun CLI + Hono server
-packages/web/    React + Vite reviewer UI
-packages/site/   Astro marketing site
+blood/          Native Blood implementation (CLI, pkg/tui Workbench & Dashboard,
+                parallel multi-lens review engine, GitHub sync, stdio MCP server)
+packages/tui/   Zero-dependency Pi extension shim (@diffdad/tui) + GitHub Action
+packages/site/  Astro documentation & marketing site (diff.dad)
+acceptance/     Outside-in CLI, MCP, subprocess confinement, and PTY acceptance suite
 ```
 
-The CLI fetches the PR, generates the narrative, starts a local Hono server, and opens the browser. The frontend is a static Vite build served by the Hono server. All GitHub API calls go through the CLI server — the frontend never talks to GitHub directly.
+### Security Model
 
-### Tech Stack
-
-- **Runtime:** Bun
-- **Server:** Hono
-- **Frontend:** React 19, Vite, Zustand, Tailwind CSS v4
-- **Site:** Astro
-- **AI:** Vercel AI SDK (multi-provider) or local CLIs (`claude`, `codex`, `pi`)
-- **Syntax highlighting:** Shiki (github-light/dark themes)
-- **Markdown:** Custom renderer with DOMPurify sanitization
+- Outbound HTTPS uses system `curl` with headers passed via `--config -` stdin so tokens never appear in argv.
+- All model subprocesses run with `GH_TOKEN`, `GITHUB_TOKEN`, and `DIFFDAD_GITHUB_TOKEN` stripped from their environment.
+- Repo rules are pinned to the base git commit; foreign PR reviews disable local repo rules and codebase tools.
+- MCP GitHub write tools are refused unless started explicitly with `dad mcp --allow-github-writes`.
 
 ## Development
 
 ```sh
-bun install
-bun run dev              # Start Vite dev server (frontend only)
-bun run build            # Build frontend
-bun run build:bin        # Build standalone binary
-bun run test             # Run tests
-bun run typecheck        # Type-check CLI, web, and site
-bun run eval             # Run narrative eval fixtures
-```
-
-To test end-to-end, build the frontend first, then run the CLI:
-
-```sh
-bun run build
-cd packages/cli && bun run src/cli.ts review owner/repo#123
+bun run check:blood    # blood check + blood lint (0 warnings)
+bun run build          # compile native release binary at blood/dad
+bun run test           # Blood unit tests + acceptance suite + Pi shim test
+bun run lint           # oxlint
+bun run format:check   # oxfmt
+bun run typecheck      # tsc for packages/tui and Astro check for packages/site
 ```
 
 ## License

@@ -1,0 +1,157 @@
+namespace dad.ui.dashboard.parity_tests
+
+priv fn test_caps() -> terminal.Caps {
+    terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }
+}
+
+priv fn sample_sections() -> Vec<dad.DashboardSection> {
+    [
+        dad.DashboardSection { id: "review-requested", title: "Review Requested", query: "is:pr is:open review-requested:@me" }
+        dad.DashboardSection { id: "my-prs", title: "My PRs", query: "is:pr is:open author:@me" }
+    ]
+}
+
+priv fn sample_pr() -> dad.OpenPrSummary {
+    dad.OpenPrSummary {
+        owner: "workos"
+        repo: "riker"
+        number: 1836
+        title: "chore: version packages"
+        author: "nicknisi"
+        url: "https://github.com/workos/riker/pull/1836"
+        draft: false
+        additions: 139
+        deletions: 617
+        updated_at: "2026-12-28T20:00:00Z"
+        body: "Bumps workspace package versions for release."
+        labels: ["release"]
+    }
+}
+
+test "async dashboard renders hero DadMark, loading state, and tab strip immediately" {
+    let s = dad.ui.dashboard.make_async_dashboard_state(
+        sample_sections(),
+        .None,
+        true,
+        "workos/riker",
+        "pi",
+        "/Users/nicknisi/.config/dad/config.json",
+        .None,
+        "dadcore",
+        true,
+        false,
+    )
+    assert s.pending_load.is_some()
+    let rt = tui.Runtime.new<dad.ui.dashboard.DashboardMsg>(120, 36, ui.tokens.Theme.Dark, test_caps(), tui.RunConfig {})
+    let _ = rt.render(0u64) { mut v =>
+        dad.ui.dashboard.draw_dashboard(s, mut v)
+    }
+    let out = rt.capture_text()
+    assert out.contains("▀")
+    assert out.contains("PR Dashboard")
+    assert out.contains("loading...")
+    assert out.contains("Review Requested")
+    assert out.contains("Filter query:")
+    assert out.contains("~/.config/dad/config.json")
+    assert out.contains("Measure twice, merge once.")
+}
+
+test "async dashboard updates tab counts, local badges, and preserves memory" {
+    let s = dad.ui.dashboard.make_async_dashboard_state(
+        sample_sections(),
+        .None,
+        true,
+        "workos/riker",
+        "pi",
+        "/Users/nicknisi/.config/dad/config.json",
+        .None,
+        "dadcore",
+        true,
+        false,
+    )
+    let local_map: Map<str, dad.LocalReviewState> = Map.new()
+    local_map.insert("workos/riker#1836", dad.LocalReviewState {
+        reviewed_chapter_keys: ["ch-1"]
+        staged_drafts: [dad.StagedDraftComment { id: "d1", path: "a.ts", line: 10, side: "RIGHT", body: "nit", created_at: "2026-12-28T20:00:00Z" }]
+        finding_triage: Map.new()
+    })
+    let act = dad.ui.dashboard.update_dashboard(
+        mut s,
+        dad.ui.dashboard.DashboardMsg.SectionLoaded {
+            section_id: "review-requested"
+            prs: [sample_pr()]
+            error: .None
+            rate_limit: .Some(4950u64)
+            local_states: local_map
+            now_unix_ns: (try std.time.parse_rfc3339("2026-12-28T20:02:00Z"))?.ns
+        },
+    )
+    assert act == .Redraw
+    assert dad.ui.dashboard.selected_pr_title(s) == "chore: version packages"
+
+    let rt = tui.Runtime.new<dad.ui.dashboard.DashboardMsg>(120, 36, ui.tokens.Theme.Dark, test_caps(), tui.RunConfig {})
+    let _ = rt.render(0u64) { mut v =>
+        dad.ui.dashboard.draw_dashboard(s, mut v)
+    }
+    let out = rt.capture_text()
+    assert out.contains("Review Requested (1)")
+    assert out.contains("API rem: 4950")
+    assert out.contains("workos/riker#1836")
+    assert out.contains("2m ago")
+    assert out.contains("1 ch")
+    assert out.contains("1 draft")
+    assert out.contains("Description")
+    assert out.contains("Bumps workspace package versions")
+    assert out.contains("Labels: release")
+
+    let mem = dad.ui.dashboard.state_to_memory(s)
+    assert mem.active_section_id == "review-requested"
+    assert mem.loaded_sections.contains("review-requested")
+    let restored = dad.ui.dashboard.make_async_dashboard_state(
+        sample_sections(),
+        .Some(mem),
+        true,
+        "workos/riker",
+        "pi",
+        "/Users/nicknisi/.config/dad/config.json",
+        .None,
+        "dadcore",
+        true,
+        false,
+    )
+    assert restored.pending_load.is_none()
+    assert dad.ui.dashboard.filtered_prs(restored).len() == 1
+}
+
+test "dashboard handles Kitty shifted ? and keeps help open across releases and focus events" {
+    let s = dad.ui.dashboard.make_async_dashboard_state(
+        sample_sections(),
+        .None,
+        true,
+        "workos/riker",
+        "pi",
+        "/Users/nicknisi/.config/dad/config.json",
+        .None,
+        "dadcore",
+        true,
+        false,
+    )
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let kitty_qmark = terminal.Event.Key { code: '?', mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: '/' }
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, kitty_qmark) is .None
+        assert s.show_help
+
+        // Key release, bare Shift, and Focus events must not dismiss help.
+        let release_qmark = terminal.Event.Key { code: '?', mods: terminal.MOD_SHIFT, kind: terminal.KEY_RELEASE, key: '/' }
+        let bare_shift = terminal.Event.Key { code: 57441u32, mods: terminal.MOD_SHIFT, kind: terminal.KEY_PRESS, key: 57441u32 }
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, release_qmark) is .None
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, bare_shift) is .None
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, terminal.Event.Focus { gained: true }) is .None
+        assert s.show_help
+
+        // Esc closes help cleanly.
+        let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+        assert dad.ui.dashboard.handle_dashboard_event(mut s, esc) is .None
+        assert !s.show_help
+    }
+}

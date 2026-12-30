@@ -1,0 +1,52 @@
+namespace dad.diff
+
+test "finding_fingerprint matches TS SHA-256 reference" {
+    let fp = dad.hash.finding_fingerprint(
+        "src/sessions/refresh.ts",
+        "logic",
+        "edge-cases",
+        "Non-atomic check-then-mark allows concurrent refresh token replay",
+    )
+    assert fp == "123da385504b"
+}
+
+test "inline_marker and extract_inline_markers round-trip" {
+    let m = dad.hash.inline_marker("123da385504b")
+    assert m == "<!-- dad:123da385504b -->"
+    let found = dad.hash.extract_inline_markers("hi <!-- dad:123da385504b --> and <!-- secondlook:abcdef012345 -->")
+    assert found.len() == 2
+    assert found[0] == "123da385504b"
+    assert found[1] == "abcdef012345"
+}
+
+test "parse_diff handles standard and mnemonic diffs and validates comment ranges" {
+    let raw = "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,3 +1,4 @@\n export function f() {\n+  // added\n   return 1;\n }\n"
+    let files = parse_diff(raw)
+    assert files.len() == 1
+    assert files[0].file == "src/a.ts"
+    assert files[0].hunks.len() == 1
+    assert is_line_in_diff(files, "src/a.ts", 2, "RIGHT")
+    assert !is_line_in_diff(files, "src/a.ts", 99, "RIGHT")
+    assert validate_comment_range(files, "src/a.ts", 2, "RIGHT", .Some(1), .Some("RIGHT")) == .None
+    assert validate_comment_range(files, "src/missing.ts", 1, "RIGHT", .None, .None).is_some()
+}
+
+test "parse_pr_ref and parse_github_remote_url" {
+    let slug = parse_github_remote_url("git@github.com:nicknisi/diffdad.git")
+    assert slug == .Some(dad.RepoSlug { owner: "nicknisi", repo: "diffdad" })
+    let r1 = parse_pr_ref("https://github.com/workos/authkit-node/pull/412/files", .None)
+    assert r1 == .Some(dad.ParsedPrRef { owner: "workos", repo: "authkit-node", number: 412 })
+    let r2 = parse_pr_ref("owner/repo#77", .None)
+    assert r2 == .Some(dad.ParsedPrRef { owner: "owner", repo: "repo", number: 77 })
+    let r3 = parse_pr_ref("#139", slug)
+    assert r3 == .Some(dad.ParsedPrRef { owner: "nicknisi", repo: "diffdad", number: 139 })
+}
+
+test "parse_linked_issues extracts fixes and closes" {
+    let issues = parse_linked_issues("Implements tokens (Fixes #389) and closes org/other#12.", "workos", "authkit-node")
+    assert issues.len() == 2
+    assert issues[0].number == 389
+    assert issues[0].owner == "workos"
+    assert issues[1].number == 12
+    assert issues[1].owner == "org"
+}

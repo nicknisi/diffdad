@@ -11,8 +11,50 @@ concurrency:
 
 env:
   BUN_VERSION: '1.3.13'
+  BLOOD_VERSION: '0.0.25'
 
 jobs:
+  blood:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch Blood packages
+        working-directory: blood
+        run: blood pkg fetch
+      - name: Check Blood sources
+        working-directory: blood
+        run: blood check
+      - name: Lint Blood sources
+        working-directory: blood
+        run: blood lint
+      - name: Run Blood unit and TUI tests
+        working-directory: blood
+        run: blood test
+      - name: Build release binary
+        working-directory: blood
+        run: |
+          blood build dad.main --release -o dad
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            blood build dad.main --release --target x86_64-apple-darwin -o /tmp/dad-x64
+            file /tmp/dad-x64
+            rm -f /tmp/dad-x64
+          fi
+      - name: Run outside-in parity acceptance tests
+        run: node --test acceptance/blood-parity.test.ts
+      - name: Test Pi extension shim
+        run: node --test packages/tui/src/*.test.ts
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -46,37 +88,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
 
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - run: bun install --frozen-lockfile
-      - run: bun run build
-
-  compile:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - run: bun install --frozen-lockfile
-      - run: bun run build:bin
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-      - run: bun install --frozen-lockfile
-      - run: bun run test
-
-  tui:
+  pi-shim-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -88,4 +100,13 @@ jobs:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
       - run: bun run build:tui
-      - run: bun run test:tui
+
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+      - run: bun install --frozen-lockfile
+      - run: bun run site:build

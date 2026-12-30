@@ -1,0 +1,742 @@
+namespace dad.storage_tests
+
+// Unit tests for the committed storage modules: dad.config, dad.state, dad.cache.
+
+const ESC: u8 = 27
+
+priv fn esc_count(text: str) -> u64 {
+    let bytes: [u8] = text
+    let n = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == ESC {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn titles_of(sections: Vec<dad.DashboardSection>) -> Vec<str> {
+    let out: Vec<str> = []
+    for sec in sections {
+        out.push(sec.title.clone())
+    }
+    out
+}
+
+priv fn queries_of(sections: Vec<dad.DashboardSection>) -> Vec<str> {
+    let out: Vec<str> = []
+    for sec in sections {
+        out.push(sec.query.clone())
+    }
+    out
+}
+
+priv fn ids_of(sections: Vec<dad.DashboardSection>) -> Vec<str> {
+    let out: Vec<str> = []
+    for sec in sections {
+        out.push(sec.id.clone())
+    }
+    out
+}
+
+priv fn sample_config_text() -> str {
+    "{\n  // Warm accent, followed by a URL that comment stripping must preserve\n  \"accent\": \"Plum\",\n  \"backend\": \"CLAUDE\",\n  \"model\": \"  opus  \",\n  \"thinking\": \"   \",\n  \"pollSeconds\": 45,\n  \"includeDefaults\": false,\n  \"homepage\": \"https://example.com/dad\",\n  \"sections\": [\n    { \"title\": \"Team Ready\", \"query\": \"org:acme -author:@me\" },\n    { \"title\": \"Recently Merged\", \"query\": \"author:@me is:merged\", \"id\": \"custom-merged\" },\n    { \"title\": \"\", \"query\": \"ignored\" },\n    { \"query\": \"missing-title\" }\n  ]\n}\n"
+}
+
+priv fn sample_draft() -> dad.StagedDraftComment {
+    let replies: Vec<dad.StagedDraftReply> = []
+    replies.push(dad.StagedDraftReply {
+        author: "agent"
+        body: "Fixed in the next commit."
+        created_at: "2026-03-01T00:05:00Z"
+    })
+    dad.StagedDraftComment {
+        id: "draft-1"
+        path: "src/app.ts"
+        line: 42
+        side: "RIGHT"
+        start_line: .Some(40)
+        start_side: .Some("RIGHT")
+        body: "Consider guarding this branch."
+        created_at: "2026-03-01T00:04:00Z"
+        replies: .Some(replies)
+    }
+}
+
+priv fn sample_local_state() -> dad.LocalReviewState {
+    let triage: Map<str, str> = Map.new()
+    triage.put("fp-logic-1", "acknowledged")
+    triage.put("fp-style-2", "dismissed")
+    let drafts: Vec<dad.StagedDraftComment> = []
+    drafts.push(sample_draft())
+    let dismissals: Vec<dad.DismissalRecord> = []
+    dismissals.push(dad.DismissalRecord {
+        fingerprint: "fp-style-9"
+        priority: "P2"
+        finding_type: "style"
+        path: "src/theme.ts"
+        title: "Naming nit"
+        dismissed_at: "2026-03-01T00:06:00Z"
+    })
+    dad.LocalReviewState {
+        finding_triage: triage
+        reviewed_chapter_keys: ["chapter-a", "chapter-b"]
+        staged_drafts: drafts
+        dismissals: .Some(dismissals)
+    }
+}
+
+priv fn empty_state() -> dad.LocalReviewState {
+    dad.LocalReviewState {
+        finding_triage: Map.new()
+        reviewed_chapter_keys: []
+        staged_drafts: []
+        dismissals: .None
+    }
+}
+
+priv fn sample_impact() -> dad.ImpactSummary {
+    let reasons: Vec<dad.ImpactSignal> = []
+    reasons.push(dad.ImpactSignal {
+        signal: "sensitive-area"
+        detail: "Touches src/auth/oauth.ts"
+        from: "signals"
+    })
+    dad.ImpactSummary { level: 4, band: "high", by: "signals", reasons: reasons }
+}
+
+priv fn sample_finding() -> dad.VerifiedFinding {
+    dad.VerifiedFinding {
+        priority: "P1"
+        finding_type: "logic"
+        path: "src/auth/oauth.ts"
+        line: .Some(88)
+        title: "Token refresh races"
+        why: "Two callers refresh concurrently."
+        fix: .Some("Guard with a mutex.")
+        lens: "concurrency"
+        check: .Some("Verified against tests")
+        was: .None
+        fingerprint: "fp-logic-77"
+    }
+}
+
+priv fn sample_core_state() -> dad.CoreReviewState {
+    let findings: Vec<dad.VerifiedFinding> = []
+    findings.push(sample_finding())
+    let areas: Vec<dad.AreaEffort> = []
+    areas.push(dad.AreaEffort { area: "src/auth", lines: 120 })
+    let effort = dad.EffortSummary {
+        minutes: 18
+        level: "light"
+        code_lines: 120
+        test_lines: 40
+        doc_lines: 0
+        generated_lines: 0
+        noise_lines: 5
+        total_lines: 165
+        areas: areas
+    }
+    dad.CoreReviewState {
+        head: "0123456789abcdef0123456789abcdef01234567"
+        score: 4
+        impact: sample_impact()
+        effort: .Some(effort)
+        findings: findings
+        sources: ["model", "tests"]
+        files_reviewed: 3
+        total_files: 7
+    }
+}
+
+test "config: load_config reports defaults when the config file is missing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-config-missing-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cfg_home = std.path.join(root, "config")
+        let expected = std.path.join(std.path.join(cfg_home, "dad"), "config.json")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let loaded = dad.config.load_config()
+            assert !loaded.exists
+            assert loaded.path == expected
+            assert loaded.config.accent is .None
+            assert loaded.config.backend is .None
+            assert loaded.config.model is .None
+            assert loaded.config.thinking is .None
+            assert loaded.config.poll_seconds is .None
+            assert loaded.config.include_default_sections is .None
+            assert loaded.config.sections is .None
+            assert dad.config.default_config_path() == expected
+        }
+    }
+}
+
+test "config: load_config parses a JSONC config including custom sections" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-config-parsed-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cfg_home = std.path.join(root, "config")
+        let cfg_path = std.path.join(std.path.join(cfg_home, "dad"), "config.json")
+        std.sys.Fs.make_dir_all(std.path.join(cfg_home, "dad"))?
+        std.sys.write_text(cfg_path.clone(), sample_config_text())?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let loaded = dad.config.load_config()
+            assert loaded.exists
+            assert loaded.path == cfg_path
+            assert (loaded.config.accent ?? "") == "plum"
+            assert (loaded.config.backend ?? "") == "claude"
+            assert (loaded.config.model ?? "") == "opus"
+            assert loaded.config.thinking is .None
+            assert (loaded.config.poll_seconds ?? 0) == 45
+            assert loaded.config.include_default_sections == .Some(false)
+
+            let sections: Vec<dad.DashboardSection> = match loaded.config.sections.clone() {
+                .Some(v) => v.clone()
+                .None => []
+            }
+            assert sections.len() == 2
+            let titles = titles_of(sections.clone())
+            assert (titles.get_cloned(0) ?? "") == "Team Ready"
+            assert (titles.get_cloned(1) ?? "") == "Recently Merged"
+            let ids = ids_of(sections.clone())
+            assert (ids.get_cloned(0) ?? "") == "custom-0-team-ready"
+            assert (ids.get_cloned(1) ?? "") == "custom-merged"
+            let queries = queries_of(sections)
+            assert (queries.get_cloned(0) ?? "") == "org:acme -author:@me"
+        }
+    }
+}
+
+test "config: load_config treats an empty file as an empty config that exists" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-config-empty-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cfg_home = std.path.join(root, "config")
+        let cfg_path = std.path.join(std.path.join(cfg_home, "dad"), "config.json")
+        std.sys.Fs.make_dir_all(std.path.join(cfg_home, "dad"))?
+        std.sys.write_text(cfg_path, "  \n")?
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let loaded = dad.config.load_config()
+            assert loaded.exists
+            assert loaded.config.accent is .None
+            assert loaded.config.poll_seconds is .None
+        }
+    }
+}
+
+test "config: parse_config_text drops invalid values instead of failing" {
+    let cfg = dad.config.parse_config_text("{\"accent\":\"rainbow\",\"backend\":\"gpt\",\"pollSeconds\":0,\"includeDefaults\":true,\"model\":\"  \"}")
+    assert cfg.accent is .None
+    assert cfg.backend is .None
+    assert cfg.model is .None
+    assert (cfg.poll_seconds ?? 1) == 0
+    assert cfg.include_default_sections == .Some(true)
+
+    let known = dad.config.parse_config_text("{\"accent\":\"SKY\",\"backend\":\"Pi\"}")
+    assert (known.accent ?? "") == "sky"
+    assert (known.backend ?? "") == "pi"
+
+    let filters = dad.config.parse_config_text("{\"filters\":[{\"title\":\"F1\",\"query\":\"author:@me\"}]}")
+    let filter_sections: Vec<dad.DashboardSection> = match filters.sections.clone() {
+        .Some(v) => v.clone()
+        .None => []
+    }
+    assert filter_sections.len() == 1
+    assert (titles_of(filter_sections).get_cloned(0) ?? "") == "F1"
+}
+
+test "config: strip_json_comments keeps urls and strings but drops comments" {
+    let raw = "{\n  // line comment\n  \"url\": \"https://example.com/a//b\",\n  /* block\n     comment */\n  \"accent\": \"sky\"\n}\n"
+    let cleaned = dad.config.strip_json_comments(raw)
+    assert cleaned.contains("https://example.com/a//b")
+    assert !cleaned.contains("line comment")
+    assert !cleaned.contains("block")
+    let cfg = dad.config.parse_config_text(raw)
+    assert (cfg.accent ?? "") == "sky"
+}
+
+test "config: ensure_starter_config creates the file once and is idempotent" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-config-starter-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cfg_home = std.path.join(root, "config")
+        let expected = std.path.join(std.path.join(cfg_home, "dad"), "config.json")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CONFIG_HOME", cfg_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let path = dad.config.ensure_starter_config()?
+            assert path == expected
+            assert std.sys.Fs.exists(path.clone())?
+            let first = std.sys.Fs.read_text(path.clone())?
+            assert first.contains("\"includeDefaults\": true")
+            assert first.contains("\"sections\"")
+            assert first.contains("// ")
+
+            // A second call is a no-op and does not rewrite the file.
+            let again = dad.config.ensure_starter_config()?
+            assert again == path
+            let second = std.sys.Fs.read_text(path.clone())?
+            assert second == first
+
+            // Existing user content is never overwritten.
+            std.sys.write_text(path.clone(), "{\"accent\": \"tomato\"}\n")?
+            let third = dad.config.ensure_starter_config()?
+            assert third == path
+            let custom = std.sys.Fs.read_text(path.clone())?
+            assert custom == "{\"accent\": \"tomato\"}\n"
+            let loaded = dad.config.load_config()
+            assert loaded.exists
+            assert (loaded.config.accent ?? "") == "tomato"
+        }
+    }
+}
+
+test "config: build_dashboard_sections uses defaults without custom sections" {
+    let cfg = dad.config.parse_config_text("{}")
+    let sections = dad.config.build_dashboard_sections(cfg, .None)
+    assert sections.len() == 2
+    let titles = titles_of(sections.clone())
+    assert (titles.get_cloned(0) ?? "") == "Needs Review"
+    assert (titles.get_cloned(1) ?? "") == "Assigned"
+    let ids = ids_of(sections.clone())
+    assert (ids.get_cloned(0) ?? "") == "default-needs-review"
+    assert (ids.get_cloned(1) ?? "") == "default-assigned"
+    let queries = queries_of(sections)
+    assert (queries.get_cloned(0) ?? "").contains("is:pr is:open archived:false review-requested:@me -author:@me")
+    assert (queries.get_cloned(1) ?? "").contains("is:pr is:open archived:false assignee:@me")
+}
+
+test "config: build_dashboard_sections adds a This Repo tab when a repo is given" {
+    let cfg = dad.config.parse_config_text("{}")
+    let repo: Option<dad.RepoSlug> = .Some(dad.RepoSlug { owner: "acme", repo: "core" })
+    let sections = dad.config.build_dashboard_sections(cfg, repo)
+    assert sections.len() == 3
+    let titles = titles_of(sections.clone())
+    assert (titles.get_cloned(2) ?? "") == "This Repo"
+    let queries = queries_of(sections)
+    assert (queries.get_cloned(2) ?? "") == "repo:acme/core is:pr is:open"
+}
+
+test "config: build_dashboard_sections appends normalized custom sections" {
+    let cfg = dad.config.parse_config_text("{\"sections\":[{\"title\":\"My PRs\",\"query\":\"author:@me\"}]}")
+    let sections = dad.config.build_dashboard_sections(cfg, .None)
+    assert sections.len() == 3
+    let titles = titles_of(sections.clone())
+    assert (titles.get_cloned(0) ?? "") == "Needs Review"
+    assert (titles.get_cloned(1) ?? "") == "Assigned"
+    assert (titles.get_cloned(2) ?? "") == "My PRs"
+    let ids = ids_of(sections.clone())
+    assert (ids.get_cloned(2) ?? "") == "custom-0-my-prs"
+    let queries = queries_of(sections)
+    assert (queries.get_cloned(2) ?? "") == "is:pr is:open archived:false author:@me"
+}
+
+test "config: build_dashboard_sections respects includeDefaults false and dedupes titles" {
+    let custom_only = dad.config.parse_config_text("{\"includeDefaults\":false,\"sections\":[{\"title\":\"My PRs\",\"query\":\"author:@me\"}]}")
+    let sections = dad.config.build_dashboard_sections(custom_only, .None)
+    assert sections.len() == 1
+    assert (titles_of(sections).get_cloned(0) ?? "") == "My PRs"
+
+    let none_at_all = dad.config.parse_config_text("{\"includeDefaults\":false}")
+    let fallback = dad.config.build_dashboard_sections(none_at_all, .None)
+    assert fallback.len() == 1
+    assert (titles_of(fallback).get_cloned(0) ?? "") == "Needs Review"
+
+    let dup = dad.config.parse_config_text("{\"sections\":[{\"title\":\"Dup\",\"query\":\"author:@me\"},{\"title\":\"dup\",\"query\":\"assignee:@me\"}]}")
+    let deduped = dad.config.build_dashboard_sections(dup, .None)
+    assert deduped.len() == 3
+    let titles = titles_of(deduped)
+    assert (titles.get_cloned(2) ?? "") == "Dup"
+}
+
+test "config: build_dashboard_sections keeps custom queries that already have state" {
+    let cfg = dad.config.parse_config_text("{\"sections\":[{\"title\":\"Merged\",\"query\":\"author:@me is:merged\"}]}")
+    let sections = dad.config.build_dashboard_sections(cfg, .None)
+    let queries = queries_of(sections)
+    let merged = queries.get_cloned(2) ?? ""
+    assert !merged.contains("is:open")
+    assert merged.contains("is:merged")
+    assert merged.contains("archived:false")
+}
+
+test "config: format_config_summary emits no ANSI when color is off" {
+    let cfg = dad.config.parse_config_text("{}")
+    let loaded = dad.config.LoadedConfig {
+        config: cfg
+        path: "/home/tester/.config/dad/config.json"
+        exists: false
+    }
+    let out = dad.config.format_config_summary(loaded, .None, false, false, false)
+    assert esc_count(out) == 0
+    assert out.contains("/home/tester/.config/dad/config.json")
+    assert out.contains("not created yet")
+    assert out.contains("Needs Review")
+    assert out.contains("Assigned")
+    assert out.contains("Accent:   dadcore")
+    assert out.contains("Backend: auto")
+    assert out.contains("Poll: 30s")
+    assert out.contains("Defaults: enabled (Needs Review, Assigned, This Repo)")
+    assert out.contains("1. Needs Review")
+    assert out.contains("2. Assigned")
+}
+
+test "config: format_config_summary colors headers and honors ascii and custom config" {
+    let cfg = dad.config.parse_config_text("{\"accent\":\"paprika\",\"backend\":\"pi\",\"pollSeconds\":5,\"includeDefaults\":false,\"sections\":[{\"title\":\"My PRs\",\"query\":\"author:@me\"}]}")
+    let loaded = dad.config.LoadedConfig {
+        config: cfg.clone()
+        path: "/tmp/dad/config.json"
+        exists: true
+    }
+    let colored = dad.config.format_config_summary(loaded, .None, true, true, true)
+    assert esc_count(colored) > 0
+    assert colored.contains("38;2;242;114;62")
+    assert colored.contains("(o~o)")
+    assert !colored.contains("not created yet")
+    assert colored.contains("Poll: 5s")
+    assert colored.contains("Defaults: disabled")
+    assert colored.contains("1. My PRs")
+
+    let plain_ansi = dad.config.format_config_summary(
+        dad.config.LoadedConfig { config: cfg, path: "/tmp/dad/config.json", exists: true },
+        .None,
+        true,
+        false,
+        false,
+    )
+    assert plain_ansi.contains("[33m")
+    assert esc_count(plain_ansi) > 0
+}
+
+test "state: local state defaults to an empty record and empty map" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-state-missing-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_home = std.path.join(root, "state")
+        let expected = std.path.join(std.path.join(state_home, "dad"), "review-state.json")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_STATE_HOME", state_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert dad.state.local_state_path() == expected
+            let st = dad.state.load_local_state("acme/core#1")
+            assert st.finding_triage.is_empty()
+            assert st.reviewed_chapter_keys.len() == 0
+            assert st.staged_drafts.len() == 0
+            assert st.dismissals is .None
+            assert st == empty_state()
+            let all = dad.state.load_all_local_states()
+            assert all.is_empty()
+        }
+    }
+}
+
+test "state: local review state round-trips triage, chapters, drafts, and dismissals" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-state-roundtrip-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_home = std.path.join(root, "state")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_STATE_HOME", state_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let st = sample_local_state()
+            dad.state.save_local_state("acme/core#12", st)?
+
+            let raw = std.sys.Fs.read_text(dad.state.local_state_path())?
+            assert raw.contains("\"acme/core#12\"")
+            assert raw.contains("findingTriage")
+            assert raw.contains("stagedDrafts")
+            assert raw.contains("dismissals")
+
+            let loaded = dad.state.load_local_state("acme/core#12")
+            assert loaded == st
+            assert (loaded.finding_triage.get_cloned_str("fp-logic-1") ?? "") == "acknowledged"
+            assert (loaded.finding_triage.get_cloned_str("fp-style-2") ?? "") == "dismissed"
+            assert loaded.reviewed_chapter_keys.len() == 2
+            assert (loaded.reviewed_chapter_keys.get_cloned(1) ?? "") == "chapter-b"
+
+            let drafts = loaded.staged_drafts.clone()
+            assert drafts.len() == 1
+            let draft = match drafts.get_cloned(0) {
+                .Some(d) => d
+                .None => dad.StagedDraftComment { id: "", path: "", line: 0, side: "", body: "", created_at: "" }
+            }
+            assert draft.id == "draft-1"
+            assert draft.path == "src/app.ts"
+            assert draft.line == 42
+            assert draft.side == "RIGHT"
+            assert draft.start_line == .Some(40)
+            assert draft.start_side == .Some("RIGHT")
+            let replies: Vec<dad.StagedDraftReply> = match draft.replies {
+                .Some(v) => v.clone()
+                .None => []
+            }
+            assert replies.len() == 1
+            let reply = match replies.get_cloned(0) {
+                .Some(r) => r
+                .None => dad.StagedDraftReply { author: "", body: "", created_at: "" }
+            }
+            assert reply.author == "agent"
+            assert reply.body == "Fixed in the next commit."
+
+            let dismissals: Vec<dad.DismissalRecord> = match loaded.dismissals.clone() {
+                .Some(v) => v.clone()
+                .None => []
+            }
+            assert dismissals.len() == 1
+            let record = match dismissals.get_cloned(0) {
+                .Some(r) => r
+                .None => dad.DismissalRecord { fingerprint: "", priority: "", finding_type: "", path: "", title: "", dismissed_at: "" }
+            }
+            assert record.fingerprint == "fp-style-9"
+            assert record.priority == "P2"
+            assert record.finding_type == "style"
+            assert record.path == "src/theme.ts"
+            assert record.title == "Naming nit"
+        }
+    }
+}
+
+test "state: saving one PR keeps the other entries in the state file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-state-multi-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let state_home = std.path.join(root, "state")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_STATE_HOME", state_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            dad.state.save_local_state("acme/core#12", sample_local_state())?
+            dad.state.save_local_state("acme/core#13", empty_state())?
+
+            let all = dad.state.load_all_local_states()
+            assert all.len() == 2
+            assert all.contains_str("acme/core#12")
+            assert all.contains_str("acme/core#13")
+
+            let other = match all.get_view_str("acme/core#13") {
+                .Some(v) => v.to_owned()
+                .None => sample_local_state()
+            }
+            assert other == empty_state()
+
+            // Overwriting a key replaces its entry rather than appending a duplicate.
+            let mut_state = empty_state()
+            mut_state.reviewed_chapter_keys.push("chapter-z")
+            dad.state.save_local_state("acme/core#13", mut_state)?
+            let after = dad.state.load_all_local_states()
+            assert after.len() == 2
+            let updated = dad.state.load_local_state("acme/core#13")
+            assert updated.reviewed_chapter_keys.len() == 1
+            assert (updated.reviewed_chapter_keys.get_cloned(0) ?? "") == "chapter-z"
+            let still = dad.state.load_local_state("acme/core#12")
+            assert still == sample_local_state()
+        }
+    }
+}
+
+test "state: core state file round-trips atomically into nested directories" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-state-core-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let path = std.path.join(std.path.join(root, "nested/deeper"), "core-state.json")
+        let core = sample_core_state()
+        dad.state.save_core_state_atomic(path.clone(), core)?
+
+        let raw = std.sys.Fs.read_text(path.clone())?
+        assert raw.contains("\"filesReviewed\": 3")
+        assert raw.contains("\"totalFiles\": 7")
+        assert raw.contains("\"head\"")
+        assert raw.ends_with("\n")
+
+        let restored = match dad.state.load_core_state(path.clone()) {
+            .Some(v) => v
+            .None => dad.CoreReviewState {
+                head: ""
+                score: 0
+                impact: dad.ImpactSummary { level: 0, band: "", by: "", reasons: [] }
+                findings: []
+                sources: []
+                files_reviewed: 0
+                total_files: 0
+            }
+        }
+        assert restored == core
+        assert restored.impact.level == 4
+        assert restored.findings.len() == 1
+        assert (restored.findings.get_cloned(0) ?? sample_finding()).fingerprint == "fp-logic-77"
+    }
+}
+
+test "state: load_core_state rejects missing, empty, stale, and corrupt files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-state-bad-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+
+        let missing = std.path.join(root, "absent.json")
+        assert dad.state.load_core_state(missing) is .None
+
+        let empty = std.path.join(root, "empty.json")
+        std.sys.write_text(empty.clone(), "   \n")?
+        assert dad.state.load_core_state(empty) is .None
+
+        let stale = std.path.join(root, "stale.json")
+        std.sys.write_text(stale.clone(), "{\"version\": 2, \"head\": \"abc\", \"findings\": []}\n")?
+        assert dad.state.load_core_state(stale) is .None
+
+        let unversioned = std.path.join(root, "unversioned.json")
+        std.sys.write_text(unversioned.clone(), "{\"head\": \"abc\", \"findings\": []}\n")?
+        assert dad.state.load_core_state(unversioned) is .None
+
+        let headless = std.path.join(root, "headless.json")
+        std.sys.write_text(headless.clone(), "{\"version\": 1, \"findings\": []}\n")?
+        assert dad.state.load_core_state(headless) is .None
+
+        let corrupt = std.path.join(root, "corrupt.json")
+        std.sys.write_text(corrupt.clone(), "{\n")?
+        assert dad.state.load_core_state(corrupt) is .None
+    }
+}
+
+test "cache: key hashes are deterministic, distinct, and 20 lowercase hex chars" {
+    let a = dad.cache.cache_key_hash(["head-abc", "meta-1", "model-x"])
+    let b = dad.cache.cache_key_hash(["head-abc", "meta-1", "model-x"])
+    let c = dad.cache.cache_key_hash(["head-abc", "meta-2", "model-x"])
+    let d = dad.cache.cache_key_hash(["head-xyz", "meta-1", "model-x"])
+    assert a == b
+    assert a != c
+    assert a != d
+    assert a.len() == 20
+    let bytes: [u8] = a
+    for i in 0..bytes.len() {
+        let ch = bytes[i]
+        assert (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')
+    }
+    let empty_parts: Vec<str> = []
+    assert dad.cache.cache_key_hash(empty_parts).len() == 20
+}
+
+test "cache: put then get returns the stored value and misses return none" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-cache-hit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_home = std.path.join(root, "cache")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert dad.cache.cache_get("review", "owner__repo__42") is .None
+
+            dad.cache.cache_put("review", "owner__repo__42", "{\"score\":4}")?
+            assert (dad.cache.cache_get("review", "owner__repo__42") ?? "") == "{\"score\":4}"
+
+            // A second put overwrites the entry.
+            dad.cache.cache_put("review", "owner__repo__42", "updated")?
+            assert (dad.cache.cache_get("review", "owner__repo__42") ?? "") == "updated"
+
+            // Values with newlines and quotes survive JSON escaping.
+            dad.cache.cache_put("story", "k2", "line one\n  \"quoted\"\nline three")?
+            assert (dad.cache.cache_get("story", "k2") ?? "") == "line one\n  \"quoted\"\nline three"
+
+            // Namespaces are isolated from one another.
+            assert dad.cache.cache_get("story", "owner__repo__42") is .None
+            assert dad.cache.cache_get("review", "k2") is .None
+
+            let expected = std.path.join(
+                std.path.join(std.path.join(cache_home, "dad"), "review"),
+                "owner__repo__42.json",
+            )
+            assert dad.cache.cache_entry_path("review", "owner__repo__42") == expected
+            assert std.sys.Fs.exists(expected)?
+        }
+    }
+}
+
+test "cache: corrupt, empty, version-mismatched, and value-less entries are misses" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-cache-miss-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_home = std.path.join(root, "cache")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            assert dad.cache.cache_get("review", "never-written") is .None
+
+            dad.proc.write_atomic_str(
+                dad.cache.cache_entry_path("review", "old-version"),
+                "{\n  \"version\": \"v0\",\n  \"value\": \"stale\"\n}\n",
+            )?
+            assert dad.cache.cache_get("review", "old-version") is .None
+
+            dad.proc.write_atomic_str(dad.cache.cache_entry_path("review", "corrupt"), "not json")?
+            assert dad.cache.cache_get("review", "corrupt") is .None
+
+            dad.proc.write_atomic_str(dad.cache.cache_entry_path("review", "blank"), "   \n")?
+            assert dad.cache.cache_get("review", "blank") is .None
+
+            dad.proc.write_atomic_str(
+                dad.cache.cache_entry_path("review", "no-value"),
+                "{\n  \"version\": \"v1\"\n}\n",
+            )?
+            assert dad.cache.cache_get("review", "no-value") is .None
+        }
+    }
+}
+
+test "cache: entry paths sanitize namespaces and keys under the cache dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-cache-paths-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cache_home = std.path.join(root, "cache")
+        let env = std.sys.EnvMap.from([
+            ("HOME", root.clone()),
+            ("XDG_CACHE_HOME", cache_home.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move env) } {
+            let weird = dad.cache.cache_entry_path("weird/ns name", "a/b:c")
+            assert weird.starts_with(cache_home.clone())
+            assert weird.contains("weird_ns_name")
+            assert weird.ends_with("a_b_c.json")
+
+            let blank = dad.cache.cache_entry_path("", "")
+            assert blank.ends_with("default.json")
+            assert blank.contains("/default/")
+
+            // Sanitized names still round-trip through put and get.
+            dad.cache.cache_put("weird/ns name", "a/b:c", "sanitized")?
+            assert (dad.cache.cache_get("weird/ns name", "a/b:c") ?? "") == "sanitized"
+        }
+    }
+}

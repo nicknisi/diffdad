@@ -1,0 +1,387 @@
+namespace dad.backends
+
+// Unit tests for the backend portfolio: choice parsing, auto detection, the
+// doctor report, pi/claude/codex argv isolation, and every reply/JSON reader.
+
+test "backend defaults match the TypeScript port" {
+    assert DEFAULT_ANTHROPIC_MODEL == "claude-sonnet-4-6"
+    assert DEFAULT_OPENAI_MODEL == "gpt-5.4"
+    assert DEFAULT_PI_THINKING == "medium"
+    assert DEFAULT_MAX_TOOL_TURNS == 10
+}
+
+test "is_valid_backend_choice accepts exactly the six choices" {
+    assert is_valid_backend_choice("auto")
+    assert is_valid_backend_choice("pi")
+    assert is_valid_backend_choice("claude")
+    assert is_valid_backend_choice("codex")
+    assert is_valid_backend_choice("anthropic")
+    assert is_valid_backend_choice("openai")
+    assert is_valid_backend_choice("  CLAUDE  ")
+    assert !is_valid_backend_choice("")
+    assert !is_valid_backend_choice("gemini")
+    assert !is_valid_backend_choice("autopilot")
+}
+
+test "parse_backend normalizes case and whitespace" {
+    assert parse_backend(" PI ")? == "pi"
+    assert parse_backend("Auto")? == "auto"
+    assert parse_backend("OpenAI")? == "openai"
+}
+
+test "parse_backend rejects empty and unknown values" {
+    let empty = try parse_backend("   ")
+    let empty_msg = match empty {
+        .Ok(v) => v
+        .Err(e) => e.message.clone()
+    }
+    assert empty_msg.contains("cannot be empty")
+
+    let bogus = try parse_backend("gemini")
+    let bogus_msg = match bogus {
+        .Ok(v) => v
+        .Err(e) => e.message.clone()
+    }
+    assert bogus_msg.contains("auto")
+    assert bogus_msg.contains("gemini")
+}
+
+test "ModelRequest carries the documented defaults" {
+    let req = ModelRequest { backend: "pi", prompt: "p", system: "", cwd: "/tmp" }
+    assert req.model == .None
+    assert req.thinking == .None
+    assert req.tools.len() == 0
+    assert req.max_tool_turns == 10
+    assert req.timeout_secs == 300
+}
+
+test "ModelReply defaults to an unknown model" {
+    let reply = ModelReply { text: "hi", backend: "pi" }
+    assert reply.model == .None
+    assert reply.backend == "pi"
+}
+
+test "pi_common_args pins every isolation flag" {
+    let args = pi_common_args(.None, .None, [])
+    assert (args.get_cloned(0) ?? "") == "--no-session"
+    assert (args.get_cloned(1) ?? "") == "--no-extensions"
+    assert (args.get_cloned(2) ?? "") == "--no-skills"
+    assert (args.get_cloned(3) ?? "") == "--no-prompt-templates"
+    assert (args.get_cloned(4) ?? "") == "--no-context-files"
+    assert (args.get_cloned(5) ?? "") == "--system-prompt"
+    assert args.get_cloned(6) is .Some(blank) && blank == ""
+    assert (args.get_cloned(7) ?? "") == "--append-system-prompt"
+    assert args.get_cloned(8) is .Some(blank2) && blank2 == ""
+    assert (args.get_cloned(9) ?? "") == "--no-mcp"
+    assert (args.get_cloned(10) ?? "") == "--no-approve"
+    assert (args.get_cloned(11) ?? "") == "--no-tools"
+    assert (args.get_cloned(12) ?? "") == "--thinking"
+    assert (args.get_cloned(13) ?? "") == "medium"
+    assert args.len() == 14
+}
+
+test "pi_common_args enables tools, model and thinking when asked" {
+    let args = pi_common_args(.Some("gpt-5.4"), .Some("xhigh"), ["read", "grep"])
+    let joined = std.text.join(args, " ")
+    assert joined.contains("--tools read,grep")
+    assert joined.contains("--model gpt-5.4")
+    assert joined.contains("--thinking xhigh")
+    assert !joined.contains("--no-tools")
+}
+
+test "pi_common_args ignores a blank model and blank thinking" {
+    let args = pi_common_args(.Some("   "), .Some("  "), [])
+    let joined = std.text.join(args, " ")
+    assert !joined.contains("--model")
+    assert joined.contains("--thinking medium")
+}
+
+test "parse_pi_json_reply keeps the last speaking assistant turn" {
+    let stdout = std.text.join(
+        [
+            "{\"type\":\"session\",\"id\":\"s-1\"}",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"toolUse\",\"content\":[{\"type\":\"toolCall\",\"id\":\"t1\",\"name\":\"read\"}]}}",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-6\",\"content\":[{\"type\":\"thinking\",\"text\":\"hmm\"},{\"type\":\"text\",\"text\":\"hello \"},{\"type\":\"text\",\"text\":\"world\"}]}}",
+            "{\"type\":\"agent_settled\"}",
+        ],
+        "\n",
+    )
+    let (text, model) = parse_pi_json_reply(stdout)
+    assert text == "hello world"
+    assert model == .Some("anthropic/claude-sonnet-4-6")
+}
+
+test "parse_pi_json_reply skips error turns and user turns" {
+    let stdout = std.text.join(
+        [
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"m1\",\"content\":[{\"type\":\"text\",\"text\":\"good\"}]}}",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"model\":\"m-user\",\"content\":[{\"type\":\"text\",\"text\":\"prompt\"}]}}",
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"m2\",\"stopReason\":\"error\",\"errorMessage\":\"boom\",\"content\":[{\"type\":\"text\",\"text\":\"bad\"}]}}",
+        ],
+        "\n",
+    )
+    let (text, model) = parse_pi_json_reply(stdout)
+    assert text == "good"
+    assert model == .Some("m1")
+}
+
+test "parse_pi_json_reply without a reply is empty" {
+    let (text, model) = parse_pi_json_reply("not jsonl at all")
+    assert text == ""
+    assert model == .None
+}
+
+test "parse_pi_json_reply keeps a bare model name when no provider is reported" {
+    let stdout = "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"gpt-5.4\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
+    let (text, model) = parse_pi_json_reply(stdout)
+    assert text == "ok"
+    assert model == .Some("gpt-5.4")
+}
+
+test "extract_json_object reads a fenced json block" {
+    let raw = "Here you go:\n```json\n{\"score\": 4}\n```\nthanks!"
+    assert extract_json_object(raw) == .Some("{\"score\": 4}")
+}
+
+test "extract_json_object reads a bare object" {
+    assert extract_json_object("{\"a\":1}") == .Some("{\"a\":1}")
+    assert extract_json_object("  {\"a\": 1}  ") == .Some("{\"a\": 1}")
+}
+
+test "extract_json_object finds the first balanced object in prose" {
+    assert extract_json_object("prefix {\"a\": {\"b\": 2}} suffix") == .Some("{\"a\": {\"b\": 2}}")
+}
+
+test "extract_json_object ignores braces inside strings" {
+    let raw = "{\"a\": \"}{ not a brace\", \"b\": 1}"
+    assert extract_json_object(raw) == .Some(raw)
+}
+
+test "extract_json_object returns none without an object" {
+    assert extract_json_object("") == .None
+    assert extract_json_object("   ") == .None
+    assert extract_json_object("no json here") == .None
+    assert extract_json_object("[1, 2, 3]") == .None
+}
+
+test "claude_args isolates the CLI and gates tools" {
+    let bare = claude_args(.None, .None, [], "SYS")
+    let joined = std.text.join(bare, " ")
+    assert joined.starts_with("-p --output-format json")
+    assert joined.contains("--no-session-persistence")
+    assert joined.contains("--setting-sources  --strict-mcp-config")
+    assert joined.contains("--system-prompt SYS")
+    assert joined.contains("--tools  --disallowedTools ")
+    assert joined.contains("Read(./.git/**)")
+    assert joined.contains("Read(AGENTS.md)")
+    assert !joined.contains("--allowedTools")
+    assert !joined.contains("--model")
+    assert !joined.contains("--effort")
+
+    let tooled = claude_args(.Some("claude-sonnet-4-6"), .Some("high"), ["read", "grep", "find"], "")
+    let tooled_joined = std.text.join(tooled, " ")
+    assert tooled_joined.contains("--tools Read,Grep,Glob")
+    assert tooled_joined.contains("--allowedTools Read,Grep,Glob")
+    assert tooled_joined.contains("--disallowedTools ")
+    assert tooled_joined.contains("--model claude-sonnet-4-6")
+    assert tooled_joined.contains("--effort high")
+    assert tooled_joined.contains(DIRECT_SYSTEM_PROMPT)
+}
+
+test "claude_args maps minimal thinking to low effort" {
+    let args = claude_args(.None, .Some("minimal"), [], "SYS")
+    let joined = std.text.join(args, " ")
+    assert joined.contains("--effort low")
+}
+
+test "codex_args pins the read-only sandbox" {
+    let args = codex_args(.Some("gpt-5.4"), .Some("xhigh"), "/repo")
+    let joined = std.text.join(args, " ")
+    assert joined.starts_with("exec --sandbox read-only")
+    assert joined.contains("--ephemeral --ignore-user-config --ignore-rules")
+    assert joined.contains("project_doc_max_bytes=0")
+    assert joined.contains("--json")
+    assert joined.contains("-C /repo")
+    assert joined.contains("-m gpt-5.4")
+    assert joined.contains("model_reasoning_effort=xhigh")
+    assert joined.ends_with(" -")
+    assert !joined.contains("--model")
+}
+
+test "parse_claude_reply reads the result field" {
+    let stdout = "{\"result\":\"hello\",\"model\":\"claude-sonnet-4-6\",\"is_error\":false}"
+    let parsed = parse_claude_reply(stdout)
+    assert parsed.failure == .None
+    assert parsed.text == .Some("hello")
+    assert parsed.model == .Some("claude-sonnet-4-6")
+}
+
+test "parse_claude_reply surfaces error results" {
+    let parsed = parse_claude_reply("{\"is_error\":true,\"result\":\"boom\"}")
+    assert parsed.failure == .Some("boom")
+    assert parsed.text == .None
+
+    let subtype = parse_claude_reply("{\"subtype\":\"error_max_turns\"}")
+    assert subtype.failure == .Some("claude stopped with an error")
+
+    let garbage = parse_claude_reply("not json")
+    assert garbage.failure == .Some("claude returned invalid JSON output")
+}
+
+test "parse_claude_reply tolerates warning lines before the json" {
+    let stdout = "warning: something\n{\"result\":\"second line\"}"
+    let parsed = parse_claude_reply(stdout)
+    assert parsed.text == .Some("second line")
+}
+
+test "parse_codex_reply reads the last agent message" {
+    let stdout = std.text.join(
+        [
+            "{\"type\":\"thread.started\",\"model\":\"gpt-5.4\"}",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"first\"}}",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"final\",\"model\":\"gpt-5.4\"}}",
+            "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}",
+        ],
+        "\n",
+    )
+    let parsed = parse_codex_reply(stdout)
+    assert parsed.failure == .None
+    assert parsed.text == .Some("final")
+    assert parsed.model == .Some("gpt-5.4")
+}
+
+test "parse_codex_reply surfaces failures" {
+    let errored = parse_codex_reply("{\"type\":\"error\",\"message\":\"boom\"}")
+    assert errored.failure == .Some("boom")
+    assert errored.text == .None
+
+    let turn_failed = parse_codex_reply("{\"type\":\"turn.failed\",\"error\":{\"message\":\"bad key\"}}")
+    assert turn_failed.failure == .Some("bad key")
+
+    let empty = parse_codex_reply("")
+    assert empty.text == .None
+    assert empty.failure == .None
+}
+
+test "resolve_backend finds the anthropic key in auto mode" {
+    let base = std.sys.EnvMap.from([("PATH", ""), ("ANTHROPIC_API_KEY", "sk-ant-test")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {
+        assert resolve_backend("auto")? == "anthropic"
+        assert resolve_backend("anthropic")? == "anthropic"
+    }
+}
+
+test "resolve_backend accepts a custom openai base url without a key" {
+    let base = std.sys.EnvMap.from([("PATH", ""), ("OPENAI_BASE_URL", "http://127.0.0.1:1234/v1")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {
+        assert resolve_backend("auto")? == "openai"
+        assert resolve_backend("openai")? == "openai"
+    }
+}
+
+test "resolve_backend rejects an explicit api backend with no credentials" {
+    let base = std.sys.EnvMap.from([("PATH", "")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {
+        let anthropic = try resolve_backend("anthropic")
+        let anthropic_msg = match anthropic {
+            .Ok(v) => v
+            .Err(e) => e.message.clone()
+        }
+        assert anthropic_msg.contains("ANTHROPIC_API_KEY")
+
+        let openai = try resolve_backend("openai")
+        let openai_msg = match openai {
+            .Ok(v) => v
+            .Err(e) => e.message.clone()
+        }
+        assert openai_msg.contains("OPENAI_API_KEY")
+    }
+}
+
+test "resolve_backend rejects a CLI backend that is not on PATH" {
+    let base = std.sys.EnvMap.from([("PATH", "")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {
+        let cli = try resolve_backend("pi")
+        let msg = match cli {
+            .Ok(v) => v
+            .Err(e) => e.message.clone()
+        }
+        assert msg.contains("could not find `pi`")
+    }
+}
+
+test "resolve_backend explains an empty auto detection" {
+    let base = std.sys.EnvMap.from([("PATH", "")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {
+        let auto = try resolve_backend("auto")
+        let msg = match auto {
+            .Ok(v) => v
+            .Err(e) => e.message.clone()
+        }
+        assert msg.contains("no model backend found")
+        assert msg.contains("ANTHROPIC_API_KEY")
+    }
+}
+
+test "doctor_backends lists every backend and detects nothing" {
+    let base = std.sys.EnvMap.from([("PATH", "")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {
+        let report = doctor_backends()
+        assert report.entries.len() == 5
+        assert report.detected == .None
+
+        let pi = report.entries.get_cloned(0) ?? BackendDoctorEntry { name: "", available: false, detail: "" }
+        assert pi.name == "pi"
+        assert !pi.available
+        assert pi.detail == "not found on PATH"
+
+        let claude = report.entries.get_cloned(1) ?? BackendDoctorEntry { name: "", available: false, detail: "" }
+        assert claude.name == "claude"
+        let codex = report.entries.get_cloned(2) ?? BackendDoctorEntry { name: "", available: false, detail: "" }
+        assert codex.name == "codex"
+        let anthropic = report.entries.get_cloned(3) ?? BackendDoctorEntry { name: "", available: false, detail: "" }
+        assert anthropic.name == "anthropic"
+        assert !anthropic.available
+        assert anthropic.detail == "ANTHROPIC_API_KEY unset"
+        let openai = report.entries.get_cloned(4) ?? BackendDoctorEntry { name: "", available: false, detail: "" }
+        assert openai.name == "openai"
+        assert openai.detail == "OPENAI_API_KEY unset"
+    }
+}
+
+test "run_pi_rpc closes stdin immediately on agent_settled instead of waiting for timeout" {
+    provide { std.sys.Host, std.sys.FsSys, dad.proc.CurlHttpClient } {
+        let dir = "/tmp/dad-pi-rpc-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        let fake_pi = "${dir}/pi"
+        let script = "#!/bin/sh\nIFS= read -r _line\nprintf '%s\\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"model\":\"fake-model\",\"content\":[{\"type\":\"text\",\"text\":\"rpc-ok\"}]}}'\nprintf '%s\\n' '{\"type\":\"agent_settled\"}'\n# Block reading stdin until the parent closes it; without agent_settled detection this hangs.\nwhile IFS= read -r _more; do :; done\n"
+        std.sys.Fs.write_atomic(fake_pi.clone(), script)?
+        let chmod_cmd = std.sys.command("chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_pi.clone())
+        let _ = std.sys.Process.run_status(chmod_cmd)?
+        defer {
+            let _ = try std.sys.Fs.remove(fake_pi)
+            let _ = try std.sys.Fs.remove(dir)
+        }
+
+        let t0 = std.sys.Clock.now()
+        let out = run_pi_rpc(["--mode", "rpc"], dir.clone(), "hello", 4, 15, fake_pi.clone())?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        let (text, model) = parse_pi_json_reply(out)
+        assert text == "rpc-ok"
+        assert model == .Some("fake-model")
+        assert elapsed_ms < 5000
+    }
+}
+
+test "doctor_backends reports configured api backends" {
+    let base = std.sys.EnvMap.from([("PATH", ""), ("ANTHROPIC_API_KEY", "sk-ant-test")])?
+    provide { std.sys.Env.Fixed(move base), std.sys.Fs.Empty } {
+        let report = doctor_backends()
+        assert report.detected == .Some("anthropic")
+        let anthropic = report.entries.get_cloned(3) ?? BackendDoctorEntry { name: "", available: false, detail: "" }
+        assert anthropic.available
+        assert anthropic.detail == "ANTHROPIC_API_KEY set"
+    }
+}

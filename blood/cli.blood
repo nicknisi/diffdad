@@ -1,0 +1,1589 @@
+namespace dad.cli
+
+// Command-line front end for dad: argument parsing, review pipeline assembly, and
+// dispatch into the interactive workbench / dashboard / MCP server.
+//
+// Ported from packages/tui/src/cli.ts. The TUI (dad.ui.*) and MCP server (dad.mcp) are wired
+// in by dad.main, so this module never imports them: every interactive path returns an
+// InteractiveRequest instead.
+
+pub const DAD_VERSION: str = "0.22.0" // x-release-please-version
+
+pub const CLI_USAGE: str = """
+dad - Measure twice, merge once.
+Combined PR comprehension, verified findings, and live GitHub terminal workbench.
+
+Usage:
+  dad [options]                                     Open the tabbed PR Dashboard TUI (configured via ~/.config/dad/config.json)
+  dad <pr-url | owner/repo#123 | #123> [options]    Review a live GitHub PR directly in the TUI
+  dad local [--base <ref>] [options]                Review current git branch locally (zero GitHub calls)
+  dad demo [options]                                Launch offline PR demo with simulated live GitHub events
+  dad threads --pr <ref> [--comment] [--min-score]  Score open CodeRabbit review threads (zero LLM calls)
+  dad post inline --state <file> --base <ref> --pr <ref>  Publish deduplicated inline comments from a saved review state
+  dad mcp [--allow-github-writes]                   Start the stdio MCP server for Claude Code, Codex, Cursor, Pi, and Riker
+  dad config [--edit]                               Show or edit ~/.config/dad/config.json dashboard filters and defaults
+  dad doctor                                        Check GitHub auth, model backends, config, and XDG paths
+  dad logo [options]                                Preview the pixel-art DadMark and reactive terminal icons
+
+Options:
+  --plain                   Print non-interactive report to stdout (automatic when stdout is not a TTY)
+  --comment                 Emit GitHub Markdown PR comment (## Confidence Score: X/5 + TL;DR + findings)
+  --state <path>            Read prior review JSON for incremental follow-up and write updated result atomically
+  --context <text>          Explicit PR intent/scope context (also reads DAD_ACTION_CONTEXT)
+  --types <list>            Finding types: logic, syntax, style, or all (default: logic)
+  --pr <ref>                Explicit PR reference (owner/repo#123, URL, or #123) for threads / post inline
+  --json                    Print structured JSON (snapshot, review, story, recap, round) to stdout
+  --no-ai                   Zero-LLM deterministic mode (heuristic story + impact signals, $0 spend)
+  --no-cache                Bypass on-disk review/story/recap cache
+  --backend <name>          Model backend: auto, pi, claude, codex, anthropic, openai (default: auto)
+  --model <id>              Override model ID for the chosen backend
+  --thinking <level>        Thinking level for CLI backends
+  --quick                   Use 1 general reviewer instead of all 3 specialist lenses (still verifies blockers)
+  --no-tools                Review strictly from the diff without read/grep/find codebase tools
+  --impact <signals|model>  Impact mode: signals (free code signals) or model (adds rubric session)
+  --base <ref>              Base git ref for `dad local` (auto-detects origin/HEAD or main)
+  --poll <seconds>          Background GitHub poll interval for live PRs (default: 30, 0 disables)
+  --min-score <1-5>         Exit with status 1 when verified review score is below this threshold
+  --edit                    Used with `dad config` to open ~/.config/dad/config.json in $$EDITOR
+  --no-color                Disable all ANSI color and escape sequences
+  --ansi16                  Force ANSI-16 palette instead of 24-bit truecolor
+  --ascii                   Use pure ASCII glasses + mustache dad mascot and borders
+  --accent <name>           Warm dad accent: dadcore, paprika, classic, tomato, forest, plum, sky (default: dadcore)
+  --tab <name>              Starting PR workbench view: findings, overview, recap (default: findings)
+  --escalate-demo           Attach an open P1 blocker to the suppressed mechanical chapter in demo mode
+  -h, --help                Show this help
+  -v, --version             Print the dad version
+
+Dashboard keys:
+  1-9 / Tab   Switch filter tabs                 j / k  Move selection   Enter  Open PR workbench
+  /           Fuzzy search active tab            a      Jump to any PR URL or owner/repo#123
+  l           Review local git branch            r      Refresh active tab   o  Open in browser
+  e           Edit ~/.config/dad/config.json     D      Offline demo   t  Accent   ?  Help   q  Quit
+
+PR workbench keys:
+  1/2/3 / Tab  Findings · Overview · Recap       Space / A  Check finding / all in filter
+  c / y / Y    Copy fix prompt (checked/current) p          Post checked findings as GitHub review
+  j / k / g/G  Move selection / top-bottom       J/K /^D/^U Scroll detail pane
+  d / a / u    Triage finding (dismiss/addr/open) f         Filter findings (all/open/handled)
+  [ / ] / V    Diff line cursor & range          F         Toggle Chapters / All Files raw diff
+  v / Space    Toggle chapter reviewed (Overview) r / x     Reply / resolve GitHub thread
+  C            New line/range comment ($$EDITOR)  o         Open PR / finding diff in browser
+  W            Submit batched GitHub review      S         Sync live GitHub state   q/Q  Back/Quit
+"""
+
+priv const GITHUB_API: str = "https://api.github.com"
+
+// --- Parsed CLI -------------------------------------------------------------
+
+@derive(Eq)
+pub struct CliParsed {
+    pub positionals: Vec<str>
+    pub plain: bool
+    pub comment: bool
+    pub json: bool
+    pub no_ai: bool
+    pub no_cache: bool
+    pub local: bool
+    pub quick: bool
+    pub no_tools: bool
+    pub allow_github_writes: bool
+    pub edit: bool
+    pub help: bool
+    pub version: bool
+    pub no_color: bool
+    pub ansi16: bool
+    pub ascii: bool
+    pub escalate_demo: bool
+    /// `signals` or `model`.
+    pub impact: str
+    pub state: Option<str>
+    pub context: Option<str>
+    /// Resolved finding types: a non-empty subset of logic, syntax, style.
+    pub types: Vec<str>
+    pub pr: Option<str>
+    /// auto, pi, claude, codex, anthropic, openai.
+    pub backend: str
+    pub model: Option<str>
+    pub thinking: Option<str>
+    pub base: Option<str>
+    pub poll_seconds: u64
+    pub min_score: Option<u64>
+    pub accent: str
+    pub tab: str
+}
+
+// --- Review bundle & interactive requests -----------------------------------
+
+pub struct ReviewBundle {
+    pub snapshot: dad.PrSnapshot
+    pub review: dad.ReviewResult
+    pub story: dad.StoryDocument
+    pub recap: dad.RecapDocument
+    pub traces: Vec<dad.TraceSessionSummary>
+    pub threads: Vec<dad.InlineThread>
+    pub round: dad.ReviewRound
+    pub local_state: dad.LocalReviewState
+}
+
+pub enum InteractiveRequest {
+    None(u8),
+    RunMcp {
+        allow_github_writes: bool
+        cwd: str
+    },
+    RunWorkbench {
+        bundle: ReviewBundle
+        start_tab: str
+        accent_id: str
+        color: bool
+        ascii: bool
+        is_demo: bool
+        persist_pr_key: Option<str>
+    },
+    RunInteractiveWorkbench {
+        target_kind: str // "pr" | "local"
+        target_label: str
+        target_title: str
+        pr_ref: Option<dad.ParsedPrRef>
+        parsed: CliParsed
+        color: bool
+        cwd: str
+    },
+    RunDashboard {
+        sections: Vec<dad.DashboardSection>
+        accent_id: str
+        color: bool
+        ascii: bool
+        cwd: str
+        repo_label: str
+        config_path: str
+        config_warning: Option<str>
+        backend_label: str
+    },
+}
+
+// --- Parsing ----------------------------------------------------------------
+
+fn normalized_optional(raw: Option<str>) -> Option<str> {
+    match raw {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 { .Some(t.clone()) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+fn parse_finding_types(raw: Option<str>) -> Vec<str> fails { dad.DadError } {
+    let .Some(value) = raw else { return ["logic"] }
+    let trimmed = std.text.ascii_lower_str(value.trim())
+    if trimmed.len() == 0 {
+        return ["logic"]
+    }
+    if trimmed == "all" {
+        return ["logic", "syntax", "style"]
+    }
+    let out: Vec<str> = []
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if p.len() == 0 {
+            continue
+        }
+        if p != "logic" && p != "syntax" && p != "style" {
+            fail dad.dad_err("--types must be logic, syntax, style, or all, not \"${value}\"")
+        }
+        if !out.contains(p.clone()) {
+            out.push(p.clone())
+        }
+    }
+    if out.len() == 0 {
+        return ["logic"]
+    }
+    out
+}
+
+/// Parses argv into the full flag set, validating every enumerated value.
+///
+/// `dad` (no arguments) and unknown commands are left to `dispatch_cli`; this function only
+/// rejects malformed flags, so a caller can report them with the `dad: ` prefix and exit 2.
+pub fn parse_cli_args(args: Vec<str>, cfg: dad.DadConfig) -> CliParsed fails { dad.DadError } {
+    let positionals: Vec<str> = []
+    let plain = false
+    let comment = false
+    let json = false
+    let no_ai = false
+    let no_cache = false
+    let local = false
+    let quick = false
+    let no_tools = false
+    let allow_github_writes = false
+    let edit = false
+    let help = false
+    let version = false
+    let no_color = false
+    let ansi16 = false
+    let ascii = false
+    let escalate_demo = false
+
+    let state_raw: Option<str> = .None
+    let context_raw: Option<str> = .None
+    let types_raw: Option<str> = .None
+    let pr_raw: Option<str> = .None
+    let backend_raw: Option<str> = .None
+    let model_raw: Option<str> = .None
+    let thinking_raw: Option<str> = .None
+    let base_raw: Option<str> = .None
+    let poll_raw: Option<str> = .None
+    let min_score_raw: Option<str> = .None
+    let accent_raw: Option<str> = .None
+    let tab_raw: Option<str> = .None
+    let impact_raw: Option<str> = .None
+
+    let i: u64 = 0
+    let only_positionals = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i = i + 1
+        if only_positionals {
+            positionals.push(arg)
+            continue
+        }
+        if arg == "--" {
+            only_positionals = true
+            continue
+        }
+        if arg == "-h" {
+            help = true
+            continue
+        }
+        if arg == "-v" || arg == "-V" {
+            version = true
+            continue
+        }
+        if !arg.starts_with("-") || arg == "-" {
+            positionals.push(arg)
+            continue
+        }
+
+        let name = arg.clone()
+        let inline_value: Option<str> = .None
+        if arg.starts_with("--") {
+            let eq_opt: Option<u64> = (try arg.find("=")).ok()
+            if eq_opt is .Some(eq) {
+                name = arg[..eq].clone()
+                inline_value = .Some(arg[eq + 1..].clone())
+            }
+        }
+
+        let is_boolean = name == "--plain"
+            || name == "--comment"
+            || name == "--json"
+            || name == "--no-ai"
+            || name == "--no-cache"
+            || name == "--local"
+            || name == "--quick"
+            || name == "--no-tools"
+            || name == "--allow-github-writes"
+            || name == "--edit"
+            || name == "--help"
+            || name == "--version"
+            || name == "--no-color"
+            || name == "--ansi16"
+            || name == "--ascii"
+            || name == "--escalate-demo"
+        if is_boolean {
+            if inline_value is .Some(_) {
+                fail dad.dad_err("option \"${name}\" does not take a value")
+            }
+            if name == "--plain" {
+                plain = true
+            } else if name == "--comment" {
+                comment = true
+            } else if name == "--json" {
+                json = true
+            } else if name == "--no-ai" {
+                no_ai = true
+            } else if name == "--no-cache" {
+                no_cache = true
+            } else if name == "--local" {
+                local = true
+            } else if name == "--quick" {
+                quick = true
+            } else if name == "--no-tools" {
+                no_tools = true
+            } else if name == "--allow-github-writes" {
+                allow_github_writes = true
+            } else if name == "--edit" {
+                edit = true
+            } else if name == "--help" {
+                help = true
+            } else if name == "--version" {
+                version = true
+            } else if name == "--no-color" {
+                no_color = true
+            } else if name == "--ansi16" {
+                ansi16 = true
+            } else if name == "--ascii" {
+                ascii = true
+            } else if name == "--escalate-demo" {
+                escalate_demo = true
+            }
+            continue
+        }
+
+        let is_value = name == "--state"
+            || name == "--context"
+            || name == "--types"
+            || name == "--pr"
+            || name == "--backend"
+            || name == "--model"
+            || name == "--thinking"
+            || name == "--base"
+            || name == "--poll"
+            || name == "--min-score"
+            || name == "--accent"
+            || name == "--tab"
+            || name == "--impact"
+        if is_value {
+            let value: str = match inline_value {
+                .Some(v) => v
+                .None => {
+                    if i >= args.len() {
+                        fail dad.dad_err("option \"${name}\" requires a value")
+                    }
+                    let next = args[i].clone()
+                    i = i + 1
+                    next
+                }
+            }
+            if name == "--state" {
+                state_raw = .Some(value)
+            } else if name == "--context" {
+                context_raw = .Some(value)
+            } else if name == "--types" {
+                types_raw = .Some(value)
+            } else if name == "--pr" {
+                pr_raw = .Some(value)
+            } else if name == "--backend" {
+                backend_raw = .Some(value)
+            } else if name == "--model" {
+                model_raw = .Some(value)
+            } else if name == "--thinking" {
+                thinking_raw = .Some(value)
+            } else if name == "--base" {
+                base_raw = .Some(value)
+            } else if name == "--poll" {
+                poll_raw = .Some(value)
+            } else if name == "--min-score" {
+                min_score_raw = .Some(value)
+            } else if name == "--accent" {
+                accent_raw = .Some(value)
+            } else if name == "--tab" {
+                tab_raw = .Some(value)
+            } else if name == "--impact" {
+                impact_raw = .Some(value)
+            }
+            continue
+        }
+
+        fail dad.dad_err("unknown option \"${name}\"")
+    }
+
+    let accent_input: str = match accent_raw {
+        .Some(v) => v
+        .None => match cfg.accent.clone() {
+            .Some(v) => v
+            .None => "dadcore"
+        }
+    }
+    let accent = std.text.ascii_lower_str(accent_input.trim())
+    if !dad.brand.is_valid_accent(accent.clone()) {
+        fail dad.dad_err("unknown --accent \"${accent}\". Valid: dadcore, paprika, classic, tomato, forest, plum, sky")
+    }
+
+    let tab_input: str = match tab_raw {
+        .Some(v) => v
+        .None => "findings"
+    }
+    let tab = std.text.ascii_lower_str(tab_input.trim())
+    if tab != "findings" && tab != "overview" && tab != "recap" {
+        fail dad.dad_err("unknown --tab \"${tab}\". Valid: findings, overview, recap")
+    }
+
+    let impact_input: str = match impact_raw {
+        .Some(v) => v
+        .None => "signals"
+    }
+    let impact = std.text.ascii_lower_str(impact_input.trim())
+    if impact != "signals" && impact != "model" {
+        fail dad.dad_err("--impact must be \"signals\" or \"model\", not \"${impact}\"")
+    }
+
+    let backend_input: str = match backend_raw {
+        .Some(v) => v
+        .None => match cfg.backend.clone() {
+            .Some(v) => v
+            .None => "auto"
+        }
+    }
+    let backend = dad.backends.parse_backend(backend_input)?
+
+    let model: Option<str> = match normalized_optional(model_raw) {
+        .Some(v) => .Some(v)
+        .None => cfg.model.clone()
+    }
+    let thinking: Option<str> = match normalized_optional(thinking_raw) {
+        .Some(v) => .Some(v)
+        .None => cfg.thinking.clone()
+    }
+
+    let min_score: Option<u64> = match min_score_raw {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            let n = std.num.parse_u64(trimmed.clone()) ?? 0
+            if n < 1 || n > 5 {
+                fail dad.dad_err("--min-score must be an integer from 1 to 5")
+            }
+            .Some(n)
+        }
+        .None => .None
+    }
+
+    let poll_seconds: u64 = match poll_raw {
+        .Some(raw) => std.num.parse_u64(raw.trim().clone()) ?? 0
+        .None => cfg.poll_seconds ?? 30
+    }
+
+    let types = parse_finding_types(types_raw.clone())?
+
+    CliParsed {
+        positionals: positionals
+        plain: plain
+        comment: comment
+        json: json
+        no_ai: no_ai
+        no_cache: no_cache
+        local: local
+        quick: quick
+        no_tools: no_tools
+        allow_github_writes: allow_github_writes
+        edit: edit
+        help: help
+        version: version
+        no_color: no_color
+        ansi16: ansi16
+        ascii: ascii
+        escalate_demo: escalate_demo
+        impact: impact
+        state: normalized_optional(state_raw)
+        context: normalized_optional(context_raw)
+        types: types
+        pr: normalized_optional(pr_raw)
+        backend: backend
+        model: model
+        thinking: thinking
+        base: normalized_optional(base_raw)
+        poll_seconds: poll_seconds
+        min_score: min_score
+        accent: accent
+        tab: tab
+    }
+}
+
+// --- Review pipeline --------------------------------------------------------
+
+@derive(std.Json)
+priv struct CachedReviewBundle {
+    review: dad.ReviewResult
+    story: dad.StoryDocument
+    recap: dad.RecapDocument
+    state: dad.CoreReviewState
+}
+
+fn call_backend(
+    backend: str,
+    model: Option<str>,
+    thinking: Option<str>,
+    cwd: str,
+    tools: Vec<str>,
+    system: str,
+    prompt: str,
+) -> Result<str, dad.DadError> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient } {
+    let req = dad.backends.ModelRequest {
+        backend: backend.clone()
+        prompt: prompt.clone()
+        system: system.clone()
+        cwd: cwd.clone()
+        model: model.clone()
+        thinking: thinking.clone()
+        tools: tools.clone()
+        max_tool_turns: dad.backends.DEFAULT_MAX_TOOL_TURNS
+        timeout_secs: 300
+    }
+    match (try dad.backends.run_model_session(req)) {
+        .Ok(reply) => .Ok(reply.text.clone())
+        .Err(e) => .Err(dad.dad_err(e.message.clone()))
+    }
+}
+
+fn heuristic_docs(
+    snapshot: dad.PrSnapshot,
+    opts: dad.review.ReviewOptions,
+    traces: Vec<dad.TraceSessionSummary>,
+) -> (dad.ReviewResult, dad.StoryDocument, dad.RecapDocument, dad.CoreReviewState) needs { std.sys.Process, std.sys.Fs } {
+    let (review, core_state) = dad.review.run_heuristic_review(snapshot, opts)
+    let story = dad.review.reconcile_story_verdict(dad.story.build_heuristic_story(snapshot, review), review)
+    let recap = dad.recap.build_heuristic_recap(snapshot, traces.clone())
+    (review, story, recap, core_state)
+}
+
+// `story` and `recap` fall back to their deterministic builders on a model failure, so their
+// callbacks are infallible and swallow the backend error (returning "" means "unusable reply").
+fn live_docs(
+    snapshot: dad.PrSnapshot,
+    opts: dad.review.ReviewOptions,
+    backend: str,
+    model: Option<str>,
+    thinking: Option<str>,
+    tools: Vec<str>,
+    cwd: str,
+    traces: Vec<dad.TraceSessionSummary>,
+) -> (dad.ReviewResult, dad.StoryDocument, dad.RecapDocument, dad.CoreReviewState) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient } fails { dad.DadError } {
+    let (review, core_state) = dad.review.run_live_review(
+        snapshot,
+        opts,
+        { (system: str, user: str) -> Result<str, dad.DadError> =>
+            call_backend(
+                backend.clone(),
+                model.clone(),
+                thinking.clone(),
+                cwd.clone(),
+                tools.clone(),
+                system,
+                user,
+            )
+        },
+    )?
+    let story = dad.review.reconcile_story_verdict(
+        dad.story.generate_live_story(
+            snapshot,
+            review,
+            { (system: str, user: str) -> str =>
+                match call_backend(
+                    backend.clone(),
+                    model.clone(),
+                    thinking.clone(),
+                    cwd.clone(),
+                    tools.clone(),
+                    system,
+                    user,
+                ) {
+                    .Ok(text) => text
+                    .Err(_) => ""
+                }
+            },
+        ),
+        review,
+    )
+    let recap = try {
+        dad.recap.generate_live_recap_try<dad.DadError>(
+            snapshot,
+            traces.clone(),
+            { system, user =>
+                call_backend(
+                    backend.clone(),
+                    model.clone(),
+                    thinking.clone(),
+                    cwd.clone(),
+                    tools.clone(),
+                    system,
+                    user,
+                )?
+            },
+        )?
+    } catch {
+        dad.DadError { .. } => dad.recap.build_heuristic_recap(snapshot, traces.clone())
+    }
+    (review, story, recap, core_state)
+}
+
+fn model_cache_key(backend: str, parsed: CliParsed, snapshot: dad.PrSnapshot) -> str {
+    let model_part = match parsed.model.clone() {
+        .Some(v) => v.clone()
+        .None => "default"
+    }
+    let thinking_part = match parsed.thinking.clone() {
+        .Some(v) => v.clone()
+        .None => "default"
+    }
+    let length_part = if parsed.quick { "quick" } else { "full" }
+    let tools_part = if parsed.no_tools { "notools" } else { "tools" }
+    let types_part = std.text.join(parsed.types.clone(), ",")
+    let model_key = "${backend}:${model_part}:${thinking_part}:${length_part}:${tools_part}:${parsed.impact}:${types_part}"
+    let diff_hash = dad.cache.cache_key_hash([snapshot.raw_diff.clone()])
+    dad.cache.cache_key_hash([snapshot.pr.head_sha.clone(), diff_hash, model_key, "bundle"])
+}
+
+fn pr_key_of(snapshot: dad.PrSnapshot) -> str {
+    dad.pr_key(snapshot.pr.owner.clone(), snapshot.pr.repo.clone(), snapshot.pr.number)
+}
+
+priv fn can_use_local_repo_for_snapshot(snapshot: dad.PrSnapshot, cwd: str) -> bool needs { std.sys.Process } {
+    if cwd.trim().len() == 0 {
+        return false
+    }
+    if snapshot.source == "local" {
+        return true
+    }
+    match dad.github.infer_repo_from_git(cwd) {
+        .Some(slug) => {
+            std.text.ascii_lower_str(slug.owner) == std.text.ascii_lower_str(snapshot.pr.owner)
+                && std.text.ascii_lower_str(slug.repo) == std.text.ascii_lower_str(snapshot.pr.repo)
+        }
+        .None => false
+    }
+}
+
+priv fn format_fallback_review_body(fallback: Vec<dad.VerifiedFinding>) -> str {
+    let lines: Vec<str> = ["Additional findings outside diff hunks:", ""]
+    for f in fallback {
+        let loc = match f.line {
+            .Some(l) => "${f.path}:${l}"
+            .None => f.path.clone()
+        }
+        let fix_tail = match f.fix {
+            .Some(fx) if fx.trim().len() > 0 => " Fix: ${fx.trim()}"
+            _ => ""
+        }
+        lines.push("- **${f.priority}** `${loc}` — **${f.title}**: ${f.why}${fix_tail} ${dad.hash.inline_marker(f.fingerprint)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Shared helpers exposed to `dad.main` for the interactive async Loading -> Workbench runner.
+pub fn resolve_live_backend(parsed: CliParsed) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { dad.DadError } {
+    if parsed.no_ai {
+        return .None
+    }
+    match (try dad.backends.resolve_backend(parsed.backend.clone())) {
+        .Ok(backend) => .Some(backend)
+        .Err(e) => {
+            if parsed.backend == "auto" {
+                .None
+            } else {
+                fail dad.dad_err(e.message.clone())
+            }
+        }
+    }
+}
+
+pub fn prepare_live_context(
+    snapshot: dad.PrSnapshot,
+    parsed: CliParsed,
+    local_state: dad.LocalReviewState,
+    cwd: str,
+    scan_traces: bool = true,
+) -> (dad.review.ReviewOptions, bool, Vec<dad.TraceSessionSummary>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let prior_state: Option<dad.CoreReviewState> = match parsed.state.clone() {
+        .Some(path) => dad.state.load_core_state(path)
+        .None => .None
+    }
+    let dismissals: Vec<dad.DismissalRecord> = match local_state.dismissals.clone() {
+        .Some(v) => v
+        .None => []
+    }
+    let allow_local_repo = can_use_local_repo_for_snapshot(snapshot, cwd)
+    let effective_cwd = if allow_local_repo { cwd.clone() } else { "" }
+    let traces: Vec<dad.TraceSessionSummary> = if allow_local_repo && scan_traces {
+        dad.trace.scan_local_traces(cwd, 3)
+    } else {
+        []
+    }
+    let base_ref: str = match parsed.base.clone() {
+        .Some(v) => v
+        .None => match snapshot.base_ref.clone() {
+            .Some(v) => v
+            .None => "main"
+        }
+    }
+    let opts = dad.review.ReviewOptions {
+        cwd: effective_cwd
+        base_ref: base_ref
+        quick: parsed.quick
+        no_tools: parsed.no_tools || !allow_local_repo
+        impact_mode: parsed.impact.clone()
+        types: parsed.types.clone()
+        context_override: parsed.context.clone()
+        prior_state: prior_state
+        dismissals: dismissals
+    }
+    (opts, allow_local_repo, traces)
+}
+
+pub fn review_cache_key(backend: str, parsed: CliParsed, snapshot: dad.PrSnapshot) -> str {
+    model_cache_key(backend, parsed, snapshot)
+}
+
+pub fn load_cached_review(key: str) -> Option<(dad.ReviewResult, dad.StoryDocument, dad.RecapDocument)> needs { std.sys.Env, std.sys.Fs } {
+    match dad.cache.cache_get("review", key) {
+        .Some(text) => match (try std.json.decode<CachedReviewBundle>(text)).ok() {
+            .Some(hit) => .Some((hit.review, hit.story, hit.recap))
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn save_cached_review(
+    key: str,
+    review: dad.ReviewResult,
+    story: dad.StoryDocument,
+    recap: dad.RecapDocument,
+    total_files: u64,
+) needs { std.sys.Env, std.sys.Fs } {
+    let cached = CachedReviewBundle {
+        review: review.clone()
+        story: story.clone()
+        recap: recap.clone()
+        state: core_state_from_review(review, total_files)
+    }
+    let _ = try dad.cache.cache_put("review", key, std.json.encode(cached))
+}
+
+pub fn build_threads_and_round(
+    snapshot: dad.PrSnapshot,
+    story: dad.StoryDocument,
+) -> (Vec<dad.InlineThread>, dad.ReviewRound) {
+    let threads = dad.round.build_inline_threads(
+        snapshot.comments,
+        snapshot.pr.author,
+        snapshot.resolution_by_comment_id,
+        snapshot.pr.head_sha,
+        story.narrated_sha,
+        snapshot.commits,
+    )
+    let round = dad.round.derive_review_round(
+        snapshot.pr.head_sha,
+        story.narrated_sha,
+        snapshot.comments,
+        snapshot.reviews,
+        snapshot.commits,
+        snapshot.pr.author,
+        snapshot.resolution_by_comment_id,
+        snapshot.pr.draft,
+    )
+    (threads, round)
+}
+
+/// Runs (or replays from cache) the review, story and recap for one snapshot.
+pub fn run_review_pipeline(
+    snapshot: dad.PrSnapshot,
+    parsed: CliParsed,
+    cwd: str,
+) -> ReviewBundle needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient } fails { dad.DadError } {
+    let pr_key = pr_key_of(snapshot)
+    let local_state = dad.state.load_local_state(pr_key.clone())
+    let prior_state: Option<dad.CoreReviewState> = match parsed.state.clone() {
+        .Some(path) => dad.state.load_core_state(path)
+        .None => .None
+    }
+    let dismissals: Vec<dad.DismissalRecord> = match local_state.dismissals.clone() {
+        .Some(v) => v
+        .None => []
+    }
+    let allow_local_repo = can_use_local_repo_for_snapshot(snapshot, cwd)
+    let effective_cwd = if allow_local_repo { cwd.clone() } else { "" }
+    let traces: Vec<dad.TraceSessionSummary> = if allow_local_repo {
+        dad.trace.scan_local_traces(cwd, 3)
+    } else {
+        []
+    }
+    let base_ref: str = match parsed.base.clone() {
+        .Some(v) => v
+        .None => match snapshot.base_ref.clone() {
+            .Some(v) => v
+            .None => "main"
+        }
+    }
+
+    let opts = dad.review.ReviewOptions {
+        cwd: effective_cwd.clone()
+        base_ref: base_ref
+        quick: parsed.quick
+        no_tools: parsed.no_tools || !allow_local_repo
+        impact_mode: parsed.impact.clone()
+        types: parsed.types.clone()
+        context_override: parsed.context.clone()
+        prior_state: prior_state.clone()
+        dismissals: dismissals
+    }
+
+    let resolved: Option<str> = if parsed.no_ai {
+        .None
+    } else {
+        match (try dad.backends.resolve_backend(parsed.backend.clone())) {
+            .Ok(backend) => .Some(backend)
+            .Err(e) => {
+                if parsed.backend == "auto" {
+                    .None
+                } else {
+                    fail dad.dad_err(e.message.clone())
+                }
+            }
+        }
+    }
+
+    let review_o: Option<dad.ReviewResult> = .None
+    let story_o: Option<dad.StoryDocument> = .None
+    let recap_o: Option<dad.RecapDocument> = .None
+    let core_state_o: Option<dad.CoreReviewState> = .None
+
+    if resolved is .Some(backend) {
+        let tools: Vec<str> = if parsed.no_tools || !allow_local_repo {
+            []
+        } else {
+            ["read", "grep", "find"]
+        }
+        let cache_key: Option<str> = if !parsed.no_cache && parsed.state.is_none() {
+            .Some(model_cache_key(backend.clone(), parsed, snapshot))
+        } else {
+            .None
+        }
+
+        let cached_hit: Option<CachedReviewBundle> = .None
+        if cache_key is .Some(key) {
+            cached_hit = match dad.cache.cache_get("review", key.clone()) {
+                .Some(text) => (try std.json.decode<CachedReviewBundle>(text)).ok()
+                .None => .None
+            }
+        }
+
+        if cached_hit is .Some(hit) {
+            let reanchored = dad.reanchor.reanchor_story(hit.story, snapshot.files, snapshot.pr.head_sha)
+            let story = reanchored.story
+            let threads = dad.round.build_inline_threads(
+                snapshot.comments,
+                snapshot.pr.author,
+                snapshot.resolution_by_comment_id,
+                snapshot.pr.head_sha,
+                story.narrated_sha,
+                snapshot.commits,
+            )
+            let round = dad.round.derive_review_round(
+                snapshot.pr.head_sha,
+                story.narrated_sha,
+                snapshot.comments,
+                snapshot.reviews,
+                snapshot.commits,
+                snapshot.pr.author,
+                snapshot.resolution_by_comment_id,
+                snapshot.pr.draft,
+            )
+            return ReviewBundle {
+                snapshot: snapshot.clone()
+                review: hit.review.clone()
+                story: story
+                recap: hit.recap.clone()
+                traces: traces
+                threads: threads
+                round: round
+                local_state: local_state
+            }
+        }
+
+        let docs = live_docs(
+            snapshot,
+            opts,
+            backend.clone(),
+            parsed.model.clone(),
+            parsed.thinking.clone(),
+            tools,
+            cwd,
+            traces.clone(),
+        )?
+        if cache_key is .Some(key) {
+            let cached = CachedReviewBundle {
+                review: docs.0.clone()
+                story: docs.1.clone()
+                recap: docs.2.clone()
+                state: docs.3.clone()
+            }
+            let _ = try dad.cache.cache_put("review", key, std.json.encode(cached))
+        }
+
+        review_o = .Some(docs.0)
+        story_o = .Some(docs.1)
+        recap_o = .Some(docs.2)
+        core_state_o = .Some(docs.3)
+    } else {
+        let docs = heuristic_docs(snapshot, opts, traces.clone())
+        review_o = .Some(docs.0)
+        story_o = .Some(docs.1)
+        recap_o = .Some(docs.2)
+        core_state_o = .Some(docs.3)
+    }
+
+    let .Some(review) = review_o else {
+        fail dad.dad_err("internal error: review pipeline produced no review")
+    }
+    let .Some(story) = story_o else {
+        fail dad.dad_err("internal error: review pipeline produced no story")
+    }
+    let .Some(recap) = recap_o else {
+        fail dad.dad_err("internal error: review pipeline produced no recap")
+    }
+    let .Some(core_state) = core_state_o else {
+        fail dad.dad_err("internal error: review pipeline produced no state")
+    }
+
+    if parsed.state is .Some(path) {
+        dad.state.save_core_state_atomic(path, core_state)?
+    }
+
+    let threads = dad.round.build_inline_threads(
+        snapshot.comments,
+        snapshot.pr.author,
+        snapshot.resolution_by_comment_id,
+        snapshot.pr.head_sha,
+        story.narrated_sha,
+        snapshot.commits,
+    )
+    let round = dad.round.derive_review_round(
+        snapshot.pr.head_sha,
+        story.narrated_sha,
+        snapshot.comments,
+        snapshot.reviews,
+        snapshot.commits,
+        snapshot.pr.author,
+        snapshot.resolution_by_comment_id,
+        snapshot.pr.draft,
+    )
+
+    ReviewBundle {
+        snapshot: snapshot.clone()
+        review: review
+        story: story
+        recap: recap
+        traces: traces
+        threads: threads
+        round: round
+        local_state: local_state
+    }
+}
+
+// --- Output helpers ---------------------------------------------------------
+
+fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+fn min_score_below(bundle: ReviewBundle, parsed: CliParsed) -> bool {
+    match parsed.min_score {
+        .Some(threshold) => bundle.review.score < threshold
+        .None => false
+    }
+}
+
+fn wants_plain(parsed: CliParsed, is_tty: bool) -> bool {
+    parsed.comment || parsed.json || parsed.plain || !is_tty
+}
+
+fn section_for(parsed: CliParsed) -> str {
+    if parsed.plain { "all" } else { parsed.tab.clone() }
+}
+
+fn emit_bundle(
+    bundle: ReviewBundle,
+    parsed: CliParsed,
+    color: bool,
+    truecolor: bool,
+    section: str,
+) -> u8 needs { std.sys.Stdio } {
+    if parsed.comment {
+        write_stdout(dad.ci.format_pr_comment_markdown(bundle.snapshot, bundle.review, bundle.story))
+        if min_score_below(bundle, parsed) { return 1 }
+        return 0
+    }
+    if parsed.json {
+        let report = dad.JsonReport {
+            pr: bundle.snapshot.pr.clone()
+            source: bundle.snapshot.source.clone()
+            round: bundle.round.clone()
+            review: bundle.review.clone()
+            story: bundle.story.clone()
+            recap: bundle.recap.clone()
+            traces: bundle.traces.clone()
+            threads: bundle.threads.clone()
+        }
+        write_stdout(std.json.encode_pretty(report))
+        write_stdout("\n")
+        if min_score_below(bundle, parsed) { return 1 }
+        return 0
+    }
+    let text = dad.plain.format_plain_review(
+        bundle.snapshot,
+        bundle.review,
+        bundle.story,
+        .Some(bundle.recap.clone()),
+        bundle.traces,
+        bundle.threads,
+        bundle.round,
+        bundle.local_state,
+        color,
+        truecolor,
+        parsed.ascii,
+        parsed.accent.clone(),
+        section,
+    )
+    write_stdout(text)
+    if min_score_below(bundle, parsed) { return 1 }
+    0
+}
+
+fn core_state_from_review(review: dad.ReviewResult, total_files: u64) -> dad.CoreReviewState {
+    dad.CoreReviewState {
+        head: review.head.clone()
+        score: review.score
+        impact: review.impact.clone()
+        effort: review.effort.clone()
+        findings: review.findings.clone()
+        sources: review.sources.clone()
+        files_reviewed: total_files
+        total_files: total_files
+    }
+}
+
+// --- Doctor / config helpers ------------------------------------------------
+
+fn doctor_runtime_label() -> str {
+    "Blood 0.0.25 (native)"
+}
+
+fn render_doctor(
+    cwd: str,
+    cfg: dad.DadConfig,
+    config_path: str,
+    config_exists: bool,
+    accent_id: str,
+    color: bool,
+    truecolor: bool,
+    ascii: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let accent = dad.brand.get_accent_palette(accent_id)
+    let face = dad.brand.dad_face_inline("calm", ascii)
+    let out = ""
+    out.push(dad.brand.accent_bold("${face} dad doctor", accent, color, truecolor))
+    out.push("\n  Runtime:      ")
+    out.push(doctor_runtime_label())
+
+    let gh_status = "missing (run `gh auth login` or set DIFFDAD_GITHUB_TOKEN)"
+    let token_attempt = try dad.github.resolve_github_token()
+    if token_attempt is .Ok(_) {
+        gh_status = "authenticated"
+    }
+    out.push("\n  GitHub auth:  ")
+    out.push(gh_status)
+
+    let repo = dad.github.infer_repo_from_git(cwd)
+    out.push("\n  Git repo:     ")
+    match repo {
+        .Some(r) => out.push("${r.owner}/${r.repo}")
+        .None => out.push("(not in a GitHub git repo)")
+    }
+
+    let sections = dad.config.build_dashboard_sections(cfg, repo)
+    out.push("\n  Config file:  ")
+    out.push(config_path)
+    if config_exists {
+        out.push(" (${sections.len()} dashboard tabs)")
+    } else {
+        out.push(" (default - run `dad config --edit` to customize)")
+    }
+
+    out.push("\n  State file:   ")
+    out.push(dad.proc.xdg_state_path())
+    out.push("\n  Cache dir:    ")
+    out.push(dad.proc.xdg_cache_dir())
+
+    let doc = dad.backends.doctor_backends()
+    out.push("\n  Auto backend: ")
+    match doc.detected {
+        .Some(name) => out.push(name)
+        .None => out.push("none (use --no-ai or install pi/claude/codex)")
+    }
+    out.push("\n  Backends:")
+    for entry in doc.entries {
+        let mark = if entry.available { "✓" } else { "·" }
+        let padded = dad.brand.pad_end(entry.name.clone(), 10)
+        out.push("\n    ${mark} ${padded} ${entry.detail}")
+    }
+    out.push("\n")
+    out
+}
+
+fn launch_editor(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    dad.proc.run_editor_file(path)
+}
+
+fn detect_truecolor() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("COLORTERM") {
+        .Some(v) => {
+            let low = std.text.ascii_lower_str(v.trim())
+            low == "truecolor" || low == "24bit"
+        }
+        .None => false
+    }
+}
+
+fn scan_early_command(args: Vec<str>) -> str {
+    let only_positionals = false
+    for arg in args {
+        if only_positionals {
+            continue
+        }
+        if arg == "--" {
+            only_positionals = true
+            continue
+        }
+        if arg == "--help" || arg == "-h" {
+            return "help"
+        }
+        if arg == "--version" || arg == "-v" || arg == "-V" {
+            return "version"
+        }
+    }
+    ""
+}
+
+fn fetch_env_pr_input(parsed: CliParsed, index: u64) -> str {
+    match parsed.pr.clone() {
+        .Some(v) => v
+        .None => {
+            if index < parsed.positionals.len() {
+                parsed.positionals[index].clone()
+            } else {
+                ""
+            }
+        }
+    }
+}
+
+fn demo_bundle(escalate_demo: bool) -> ReviewBundle {
+    let fixture = dad.fixture.build_demo_bundle(escalate_demo)
+    let threads = dad.round.build_inline_threads(
+        fixture.snapshot.comments,
+        fixture.snapshot.pr.author,
+        fixture.snapshot.resolution_by_comment_id,
+        fixture.snapshot.pr.head_sha,
+        fixture.story.narrated_sha,
+        fixture.snapshot.commits,
+    )
+    let round = dad.round.derive_review_round(
+        fixture.snapshot.pr.head_sha,
+        fixture.story.narrated_sha,
+        fixture.snapshot.comments,
+        fixture.snapshot.reviews,
+        fixture.snapshot.commits,
+        fixture.snapshot.pr.author,
+        fixture.snapshot.resolution_by_comment_id,
+        fixture.snapshot.pr.draft,
+    )
+    ReviewBundle {
+        snapshot: fixture.snapshot
+        review: fixture.review
+        story: fixture.story
+        recap: fixture.recap
+        traces: fixture.traces
+        threads: threads
+        round: round
+        local_state: dad.empty_local_state()
+    }
+}
+
+// --- Dispatch ---------------------------------------------------------------
+
+/// Parses argv and performs the requested action, returning what the host should run next.
+///
+/// Everything that only prints text returns `InteractiveRequest.None(code)` with `code` already
+/// reflecting the review threshold (0) or a below-threshold score (1); malformed flags and
+/// subcommand misuse return 2 after writing the `dad:` error to stderr.
+pub fn dispatch_cli(
+    args: Vec<str>,
+    cwd: str,
+    is_tty: bool,
+) -> InteractiveRequest needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, dad.proc.HttpClient } {
+    let early = scan_early_command(args.clone())
+    if early == "help" {
+        write_stdout(CLI_USAGE)
+        return InteractiveRequest.None(0)
+    }
+    if early == "version" {
+        write_stdout("${DAD_VERSION}\n")
+        return InteractiveRequest.None(0)
+    }
+
+    let loaded = dad.config.load_config()
+    let cfg = loaded.config.clone()
+    let parsed = match (try parse_cli_args(args.clone(), cfg.clone())) {
+        .Ok(value) => value
+        .Err(e) => {
+            write_stderr_line("dad: ${e.message}")
+            return InteractiveRequest.None(2)
+        }
+    }
+
+    let env_no_color = match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => v.len() > 0
+        .None => false
+    }
+    let term_dumb = match std.sys.Env.var("TERM") {
+        .Some(v) => v == "dumb"
+        .None => false
+    }
+    let color = !(parsed.no_color || env_no_color || term_dumb)
+    let truecolor = color && !parsed.ansi16 && detect_truecolor()
+
+    let sub: str = if parsed.positionals.len() > 0 {
+        parsed.positionals[0].clone()
+    } else {
+        ""
+    }
+
+    // 1. `dad logo`
+    if sub == "logo" {
+        let rendered = dad.art.render_dad_logo(parsed.accent.clone(), color, truecolor, parsed.ascii)
+        write_stdout(rendered)
+        return InteractiveRequest.None(0)
+    }
+
+    // 2. `dad config [--edit]`
+    if sub == "config" {
+        let repo = dad.github.infer_repo_from_git(cwd)
+        if parsed.edit {
+            let path = match (try dad.config.ensure_starter_config()) {
+                .Ok(value) => value
+                .Err(e) => {
+                    write_stderr_line("dad: ${e.message}")
+                    return InteractiveRequest.None(1)
+                }
+            }
+            if !launch_editor(path.clone()) {
+                write_stderr_line("dad: could not launch $$VISUAL or $$EDITOR for ${path}")
+                return InteractiveRequest.None(1)
+            }
+            let reloaded = dad.config.load_config()
+            let sections = dad.config.build_dashboard_sections(reloaded.config.clone(), repo)
+            let plural = if sections.len() == 1 { "" } else { "s" }
+            write_stdout("Saved ${path} (${sections.len()} dashboard tab${plural}).\n")
+            return InteractiveRequest.None(0)
+        }
+        write_stdout(dad.config.format_config_summary(
+            loaded,
+            repo,
+            color,
+            truecolor,
+            parsed.ascii,
+        ))
+        return InteractiveRequest.None(0)
+    }
+
+    // 3. `dad doctor`
+    if sub == "doctor" {
+        let report = render_doctor(
+            cwd,
+            cfg,
+            loaded.path.clone(),
+            loaded.exists,
+            parsed.accent.clone(),
+            color,
+            truecolor,
+            parsed.ascii,
+        )
+        write_stdout(report)
+        return InteractiveRequest.None(0)
+    }
+
+    // 4. `dad threads --pr <ref>`
+    if sub == "threads" {
+        let default_repo = dad.github.infer_repo_from_git(cwd)
+        let pr_input = fetch_env_pr_input(parsed, 1)
+        let target_opt = dad.diff.parse_pr_ref(pr_input, default_repo)
+        let .Some(target) = target_opt else {
+            write_stderr_line("dad threads: provide --pr <owner/repo#number | URL | number>")
+            return InteractiveRequest.None(2)
+        }
+        let token = match (try dad.github.resolve_github_token()) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad threads: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let snapshot = match (try dad.github.fetch_pr_snapshot(target.clone(), token, GITHUB_API)) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad threads: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let review = dad.review.score_coderabbit_threads(
+            snapshot.comments,
+            snapshot.resolution_by_comment_id,
+            snapshot.pr.head_sha,
+        )
+        let core_state = core_state_from_review(review.clone(), snapshot.files.len())
+        if parsed.state is .Some(path) {
+            match (try dad.state.save_core_state_atomic(path, core_state.clone())) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    write_stderr_line("dad threads: ${e.message}")
+                    return InteractiveRequest.None(1)
+                }
+            }
+        }
+        if parsed.json {
+            write_stdout(std.json.encode_pretty(core_state))
+            write_stdout("\n")
+        } else {
+            let story = dad.story.build_heuristic_story(snapshot, review)
+            write_stdout(dad.ci.format_pr_comment_markdown(snapshot, review, story))
+        }
+        if review.score < (parsed.min_score ?? 0) {
+            return InteractiveRequest.None(1)
+        }
+        return InteractiveRequest.None(0)
+    }
+
+    // 5. `dad post inline --state <file> --base <ref> --pr <ref>`
+    if sub == "post" && parsed.positionals.len() > 1 && parsed.positionals[1] == "inline" {
+        let state_opt = parsed.state.clone()
+        let .Some(state_path) = state_opt else {
+            write_stderr_line("dad post inline: --state <path> is required")
+            return InteractiveRequest.None(2)
+        }
+        let default_repo = dad.github.infer_repo_from_git(cwd)
+        let pr_input = fetch_env_pr_input(parsed, 2)
+        let target_opt = dad.diff.parse_pr_ref(pr_input, default_repo)
+        let .Some(target) = target_opt else {
+            write_stderr_line("dad post inline: provide --pr <owner/repo#number | URL | number>")
+            return InteractiveRequest.None(2)
+        }
+        let prior_opt = dad.state.load_core_state(state_path.clone())
+        let .Some(prior) = prior_opt else {
+            write_stderr_line("dad post inline: could not read valid review result JSON at \"${state_path}\"")
+            return InteractiveRequest.None(2)
+        }
+        let token = match (try dad.github.resolve_github_token()) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad post inline: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let snapshot = match (try dad.github.fetch_pr_snapshot(target.clone(), token.clone(), GITHUB_API)) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad post inline: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let plan = dad.ci.build_inline_publish_plan_full(
+            snapshot.comments.clone(),
+            prior.findings.clone(),
+            snapshot.files.clone(),
+        )
+        let posted: u64 = 0
+        for item in plan.items {
+            let input = dad.github.PostCommentInput {
+                body: item.body.clone()
+                path: .Some(item.path.clone())
+                line: .Some(item.line)
+                side: .Some(item.side.clone())
+                start_line: .None
+                start_side: .None
+                in_reply_to_id: .None
+            }
+            match (try dad.github.post_comment(
+                target,
+                token,
+                GITHUB_API,
+                snapshot.pr.head_sha,
+                snapshot.files,
+                input,
+            )) {
+                .Ok(_) => posted = posted + 1
+                .Err(e) => {
+                    write_stderr_line("dad post inline: ${e.message}")
+                    return InteractiveRequest.None(1)
+                }
+            }
+        }
+        if plan.fallback.len() > 0 {
+            let summary_input = dad.github.SubmitReviewInput {
+                event: "COMMENT"
+                body: format_fallback_review_body(plan.fallback)
+                comments: []
+            }
+            match (try dad.github.submit_review(
+                target,
+                token,
+                GITHUB_API,
+                snapshot.pr.head_sha,
+                snapshot.files,
+                summary_input,
+            )) {
+                .Ok(_) => ()
+                .Err(e) => {
+                    write_stderr_line("dad post inline: ${e.message}")
+                    return InteractiveRequest.None(1)
+                }
+            }
+        }
+        write_stdout("Posted ${posted} inline comment(s) (skipped ${plan.skipped} duplicate(s), ${plan.fallback.len()} in summary): ${snapshot.pr.url}\n")
+        return InteractiveRequest.None(0)
+    }
+
+    // 6. `dad mcp [--allow-github-writes]`
+    if sub == "mcp" {
+        return InteractiveRequest.RunMcp {
+            allow_github_writes: parsed.allow_github_writes
+            cwd: cwd.clone()
+        }
+    }
+
+    // 7. `dad demo`
+    if sub == "demo" {
+        let bundle = demo_bundle(parsed.escalate_demo)
+        if wants_plain(parsed, is_tty) {
+            let code = emit_bundle(bundle, parsed.clone(), color, truecolor, section_for(parsed))
+            return InteractiveRequest.None(code)
+        }
+        return InteractiveRequest.RunWorkbench {
+            bundle: bundle
+            start_tab: parsed.tab.clone()
+            accent_id: parsed.accent.clone()
+            color: color
+            ascii: parsed.ascii
+            is_demo: true
+            persist_pr_key: .None
+        }
+    }
+
+    // 8. `dad local` / `dad --local` / bare CI invocation (`dad --base ... --comment/--state/--json/--plain`)
+    let implicit_local = sub.len() == 0 && (parsed.base.is_some() || parsed.comment || parsed.state.is_some() || parsed.json || parsed.plain)
+    if sub == "local" || parsed.local || implicit_local {
+        if !wants_plain(parsed, is_tty) {
+            return InteractiveRequest.RunInteractiveWorkbench {
+                target_kind: "local"
+                target_label: "local branch diff"
+                target_title: ""
+                pr_ref: .None
+                parsed: parsed.clone()
+                color: color
+                cwd: cwd.clone()
+            }
+        }
+        let snapshot = match (try dad.github.fetch_local_git_snapshot(cwd, parsed.base.clone())) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad local: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let bundle = match (try run_review_pipeline(snapshot, parsed.clone(), cwd)) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad local: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let code = emit_bundle(bundle, parsed.clone(), color, truecolor, section_for(parsed))
+        return InteractiveRequest.None(code)
+    }
+
+    // 9. `dad <pr-url | owner/repo#123 | #123>` (and `dad review <ref>`)
+    if sub == "review" && parsed.positionals.len() < 2 {
+        write_stderr_line("dad review: provide a PR reference such as `dad review owner/repo#123` or a GitHub PR URL.")
+        return InteractiveRequest.None(2)
+    }
+    let ref_input: str = if sub == "review" {
+        parsed.positionals[1].clone()
+    } else {
+        sub.clone()
+    }
+
+    if ref_input.len() > 0 {
+        let default_repo = dad.github.infer_repo_from_git(cwd)
+        let target_opt = dad.diff.parse_pr_ref(ref_input.clone(), default_repo)
+        let .Some(target) = target_opt else {
+            write_stderr_line("dad: unrecognized command or PR reference \"${ref_input}\". Try `dad`, `dad demo`, `dad local`, `dad config`, `dad doctor`, or `dad owner/repo#123`.")
+            return InteractiveRequest.None(2)
+        }
+        if !wants_plain(parsed, is_tty) {
+            let label = "${target.owner}/${target.repo}#${target.number}"
+            return InteractiveRequest.RunInteractiveWorkbench {
+                target_kind: "pr"
+                target_label: label
+                target_title: ""
+                pr_ref: .Some(target)
+                parsed: parsed.clone()
+                color: color
+                cwd: cwd.clone()
+            }
+        }
+        let token = match (try dad.github.resolve_github_token()) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let snapshot = match (try dad.github.fetch_pr_snapshot(target.clone(), token, GITHUB_API)) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let bundle = match (try run_review_pipeline(snapshot, parsed.clone(), cwd)) {
+            .Ok(value) => value
+            .Err(e) => {
+                write_stderr_line("dad: ${e.message}")
+                return InteractiveRequest.None(1)
+            }
+        }
+        let code = emit_bundle(bundle, parsed.clone(), color, truecolor, section_for(parsed))
+        return InteractiveRequest.None(code)
+    }
+
+    // 10. Bare `dad`: piped output prints the usage; a TTY opens the async dashboard.
+    if !is_tty {
+        write_stdout(CLI_USAGE)
+        return InteractiveRequest.None(0)
+    }
+    let repo = dad.github.infer_repo_from_git(cwd)
+    let repo_label = match repo {
+        .Some(r) => "${r.owner}/${r.repo}"
+        .None => "GitHub"
+    }
+    let sections = dad.config.build_dashboard_sections(cfg, repo)
+    let backend_label = match (try resolve_live_backend(parsed.clone())) {
+        .Ok(.Some(b)) => b
+        _ => if parsed.no_ai { "deterministic" } else { parsed.backend.clone() }
+    }
+    InteractiveRequest.RunDashboard {
+        sections: sections
+        accent_id: parsed.accent.clone()
+        color: color
+        ascii: parsed.ascii
+        cwd: cwd.clone()
+        repo_label: repo_label
+        config_path: loaded.path.clone()
+        config_warning: .None
+        backend_label: backend_label
+    }
+}

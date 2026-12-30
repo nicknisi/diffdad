@@ -1,5 +1,5 @@
 name: dad
-description: Review a pull request with dad (pure Node >= 22) in a token-free detached worktree and post a Markdown confidence score + walkthrough summary or deduplicated inline review threads
+description: Review a pull request with the native Blood dad binary in a token-free detached worktree and post a Markdown confidence score + walkthrough summary or deduplicated inline review threads
 inputs:
   source:
     description: Where the score comes from. review runs dad's full multi-lens + verifier review. coderabbit scores open CodeRabbit threads on the PR with zero LLM calls
@@ -44,7 +44,7 @@ inputs:
     description: What the pull request is meant to do (sets reviewer scope and Alignment rubric when impact is model). Defaults to the PR title and description
     default: ''
   command:
-    description: Optional trusted absolute executable or "node /absolute/path/to/dist/bin.js" (bans bun and package managers)
+    description: Optional trusted absolute path to a compiled dad executable (bans package managers)
     default: ''
   state-dir:
     description: Where incremental review state (pr-N.json) is kept between runs so new pushes review only what moved

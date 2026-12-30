@@ -1,0 +1,340 @@
+namespace dad.impact
+
+// Unit and integration tests porting packages/tui/src/impact-sql.test.ts.
+
+priv fn add_line(content: str) -> dad.DiffLine {
+    dad.DiffLine {
+        kind: "add"
+        content: content.clone()
+        line_number: dad.DiffLineNumber { old: .None, new: .None }
+    }
+}
+
+priv fn remove_line(content: str) -> dad.DiffLine {
+    dad.DiffLine {
+        kind: "remove"
+        content: content.clone()
+        line_number: dad.DiffLineNumber { old: .None, new: .None }
+    }
+}
+
+/// A one-hunk diff file with the given lines.
+priv fn diff_file(path: str, lines: Vec<dad.DiffLine>) -> dad.DiffFile {
+    let hunks: Vec<dad.DiffHunk> = []
+    hunks.push(dad.DiffHunk {
+        header: "@@ -1,1 +1,1 @@"
+        old_start: 1
+        old_count: 1
+        new_start: 1
+        new_count: 1
+        lines: lines.clone()
+        content_hash: "deadbeef"
+    })
+    dad.DiffFile { file: path.clone(), hunks: hunks }
+}
+
+priv fn sql_file(path: str) -> dad.DiffFile {
+    let lines: Vec<dad.DiffLine> = []
+    lines.push(add_line("SELECT 1;"))
+    diff_file(path, lines)
+}
+
+priv fn single_line_file(path: str, line: str) -> dad.DiffFile {
+    let lines: Vec<dad.DiffLine> = []
+    lines.push(add_line(line))
+    diff_file(path, lines)
+}
+
+priv fn kinds_of(issues: Vec<SqlMigrationIssue>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in issues {
+        if !out.contains(it.kind) {
+            out.push(it.kind.clone())
+        }
+    }
+    out
+}
+
+priv fn paths_of(issues: Vec<SqlMigrationIssue>) -> Vec<str> {
+    let out: Vec<str> = []
+    for it in issues {
+        out.push(it.path.clone())
+    }
+    out
+}
+
+test "impact: sensitive auth plus one-way migration change caps at a high band" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(single_line_file("src/auth/oauth.ts", "export function issueToken() {"))
+    files.push(sql_file("db/migrations/20260301_init.sql"))
+
+    let summary = compute_impact_signals(files, "")
+    assert summary.level == 5
+    assert summary.band == "high"
+    assert summary.by == "signals"
+
+    let signals: Vec<str> = []
+    for reason in summary.reasons {
+        signals.push(reason.signal.clone())
+        assert reason.from == "signals"
+    }
+    assert signals.contains("sensitive-area")
+    assert signals.contains("one-way-change")
+    assert signals.contains("no-test-change")
+    assert !(signals.contains("dependencies-or-infra"))
+}
+
+test "impact: a tested plain code change stays low with no reasons" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(single_line_file("src/app.ts", "export function run() {"))
+    files.push(single_line_file("src/app.test.ts", "check(run())"))
+
+    let summary = compute_impact_signals(files, "")
+    assert summary.level == 1
+    assert summary.band == "low"
+    assert summary.reasons.len() == 0
+}
+
+test "impact: manifest and infra edits raise the floor one point" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(single_line_file("package.json", "\"version\": \"2.0.0\","))
+    files.push(single_line_file(".github/workflows/ci.yml", "  run: bun test"))
+
+    let summary = compute_impact_signals(files, "")
+    assert summary.level == 2
+    assert summary.band == "low"
+    assert summary.reasons.len() == 1
+    let signal = summary.reasons.get_cloned(0) ?? dad.ImpactSignal { signal: "", detail: "", from: "" }
+    assert signal.signal == "dependencies-or-infra"
+    assert signal.detail.contains("package.json")
+    assert signal.detail.contains("and 1 more")
+}
+
+test "impact: removing an exported declaration is a public-surface signal" {
+    let lines: Vec<dad.DiffLine> = []
+    lines.push(remove_line("export function handler(request: Request) {"))
+    let files: Vec<dad.DiffFile> = []
+    files.push(diff_file("src/api.ts", lines))
+
+    let summary = compute_impact_signals(files, "")
+    assert summary.level == 3
+    assert summary.band == "medium"
+    let signals: Vec<str> = []
+    for reason in summary.reasons {
+        signals.push(reason.signal.clone())
+    }
+    assert signals.contains("public-surface")
+}
+
+test "impact: band_of splits the level scale the way the review engine does" {
+    assert band_of(1) == "low"
+    assert band_of(2) == "low"
+    assert band_of(3) == "medium"
+    assert band_of(4) == "high"
+    assert band_of(5) == "high"
+}
+
+test "impact: changed symbols come from added and removed declaration lines" {
+    let lines: Vec<dad.DiffLine> = []
+    lines.push(add_line("export function charge(amount: number): number {"))
+    lines.push(add_line("  const local = 1"))
+    lines.push(remove_line("export class BillingError extends Error {}"))
+    lines.push(add_line("interface ChargeOptions {"))
+    lines.push(add_line("// export function commented() {"))
+    lines.push(add_line("async def refund_order(order_id):"))
+    let files: Vec<dad.DiffFile> = []
+    files.push(diff_file("src/billing.ts", lines))
+
+    let symbols = extract_changed_symbols(files)
+    assert symbols.contains("charge")
+    assert symbols.contains("BillingError")
+    assert symbols.contains("ChargeOptions")
+    assert symbols.contains("refund_order")
+    assert !(symbols.contains("local"))
+    assert !(symbols.contains("commented"))
+    // Sorted for deterministic prompt text.
+    assert symbols.get_cloned(0) is .Some(first) && first == "BillingError"
+}
+
+test "impact: backdated SQL migrations are flagged and in-order ones are not" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(sql_file("db/migrations/20260115_backdated.sql"))
+    files.push(sql_file("db/migrations/20260401_newer.sql"))
+    files.push(sql_file("db/seq/0002_backdated_seq.sql"))
+    files.push(sql_file("db/seq/0004_newer_seq.sql"))
+
+    let existing: Vec<str> = [
+        "db/migrations/20260301_init.sql",
+        "db/seq/0001_init.sql",
+        "db/seq/0003_users.sql",
+    ]
+
+    let issues = detect_sql_migration_issues(files, existing)
+    assert issues.len() == 2
+    let kinds = kinds_of(issues)
+    assert kinds.len() == 1
+    assert kinds.contains("backdated-migration")
+    let paths = paths_of(issues)
+    assert paths.contains("db/migrations/20260115_backdated.sql")
+    assert paths.contains("db/seq/0002_backdated_seq.sql")
+    assert !(paths.contains("db/migrations/20260401_newer.sql"))
+    assert !(paths.contains("db/seq/0004_newer_seq.sql"))
+
+    let dated_detail = ""
+    let seq_detail = ""
+    for issue in issues {
+        if issue.path == "db/migrations/20260115_backdated.sql" {
+            dated_detail = issue.detail.clone()
+        }
+        if issue.path == "db/seq/0002_backdated_seq.sql" {
+            seq_detail = issue.detail.clone()
+        }
+    }
+    assert dated_detail.contains("20260115")
+    assert dated_detail.contains("db/migrations/20260301_init.sql")
+    assert dated_detail.contains("20260301")
+    assert seq_detail.contains("0002")
+    assert seq_detail.contains("db/seq/0003_users.sql")
+}
+
+test "impact: ISO dated migrations compare on the full stamp" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(sql_file("db/migrations/2026-01-15_backfilled.sql"))
+
+    let existing: Vec<str> = ["db/migrations/2026-03-01_init.sql"]
+    let issues = detect_sql_migration_issues(files, existing)
+    assert issues.len() == 1
+    let issue = issues.get_cloned(0) ?? dad.impact.SqlMigrationIssue { kind: "", path: "", detail: "" }
+    assert issue.kind == "backdated-migration"
+    assert issue.detail.contains("2026-01-15")
+    assert issue.detail.contains("db/migrations/2026-03-01_init.sql")
+}
+
+test "impact: duplicate and unstamped SQL migrations are both reported" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(sql_file("db/migrations/20260301_again.sql"))
+    files.push(sql_file("db/migrations/fix_stuff.sql"))
+
+    let existing: Vec<str> = ["db/migrations/20260301_init.sql"]
+    let issues = detect_sql_migration_issues(files, existing)
+    let kinds = kinds_of(issues)
+    assert kinds.contains("duplicate-migration-stamp")
+    assert kinds.contains("missing-migration-stamp")
+
+    let untouched: Vec<str> = []
+    assert untouched.len() == 0
+}
+
+test "impact: two new files cannot share one stamp" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(sql_file("db/migrations/20260301_a.sql"))
+    files.push(sql_file("db/migrations/20260301_b.sql"))
+
+    let existing: Vec<str> = ["db/migrations/20250101_init.sql"]
+    let issues = detect_sql_migration_issues(files, existing)
+    let kinds = kinds_of(issues)
+    assert kinds.contains("duplicate-migration-stamp")
+    let paths = paths_of(issues)
+    assert paths.contains("db/migrations/20260301_b.sql")
+}
+
+test "impact: unchanged SQL files and deleted files are ignored" {
+    let lines: Vec<dad.DiffLine> = []
+    lines.push(add_line("SELECT 1;"))
+    let deleted = dad.DiffFile { file: "db/migrations/20250101_gone.sql", is_deleted: .Some(true), hunks: [] }
+    let files: Vec<dad.DiffFile> = []
+    files.push(deleted)
+    files.push(diff_file("db/migrations/20260301_init.sql", lines))
+
+    let existing: Vec<str> = ["db/migrations/20260301_init.sql"]
+    let issues = detect_sql_migration_issues(files, existing)
+    assert issues.len() == 0
+}
+
+test "impact: analyze_repo_impact finds unchanged callers and backdated migrations" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-impact-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.path()
+
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "db/migrations"))?
+        std.sys.write_text(
+            std.path.join(repo, "src/billing.ts"),
+            "export function charge(amount: number) { return amount; }\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "src/consumer.ts"),
+            "import { charge } from \"./billing\";\nexport const run = () => charge();\n",
+        )?
+        std.sys.write_text(std.path.join(repo, "db/migrations/20260301_init.sql"), "SELECT 1;\n")?
+        std.sys.write_text(
+            std.path.join(repo, "db/migrations/20250101_fee.sql"),
+            "CREATE OR REPLACE FUNCTION calc_fee(cents integer) RETURNS integer AS $$\nBEGIN\n  RETURN cents * 2 / 100;\nEND;\n$$ LANGUAGE plpgsql;\n",
+        )?
+
+        let _ = dad.proc.run_cmd_ok("git", ["init", "-q"], repo)?
+        let _ = dad.proc.run_cmd_ok("git", ["add", "-A"], repo)?
+
+        let fee_lines: Vec<dad.DiffLine> = []
+        fee_lines.push(add_line("CREATE OR REPLACE FUNCTION calc_fee(cents integer) RETURNS integer AS $$"))
+        let files: Vec<dad.DiffFile> = []
+        files.push(single_line_file("src/billing.ts", "export function charge(amount: number) {"))
+        files.push(sql_file("db/migrations/20260115_backdated.sql"))
+        files.push(diff_file("db/migrations/20260201_fix_fee.sql", fee_lines))
+
+        let report = analyze_repo_impact(repo, files)
+        let caller_files: Vec<str> = []
+        for hit in report.callers {
+            caller_files.push(hit.file.clone())
+        }
+        assert caller_files.contains("src/consumer.ts")
+        assert !(caller_files.contains("src/billing.ts"))
+        assert report.prompt_block.contains("Repo-wide unchanged callers:")
+        assert report.prompt_block.contains("src/consumer.ts")
+
+        let issue_kinds = kinds_of(report.sql_issues)
+        assert issue_kinds.contains("backdated-migration")
+        assert issue_kinds.contains("restated-sql-definition")
+        assert report.prompt_block.contains("SQL migration issues:")
+        assert report.prompt_block.contains("db/migrations/20260115_backdated.sql")
+        assert report.prompt_block.contains("calc_fee")
+        assert report.prompt_block.len() <= 6_000
+    }
+}
+
+test "impact: analyze_repo_impact degrades to an empty report outside a git repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-impact-nogit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        std.sys.write_text(std.path.join(dir, "index.ts"), "export const x = 1;\n")?
+
+        let files: Vec<dad.DiffFile> = []
+        files.push(single_line_file("index.ts", "export const x = 2;"))
+
+        let report = analyze_repo_impact(dir, files)
+        assert report.callers.len() == 0
+        assert report.sql_issues.len() == 0
+        assert report.prompt_block == ""
+    }
+}
+
+test "impact: prompt block caps a giant summary at 6,000 characters" {
+    let callers: Vec<CallerHit> = []
+    let long_snippet = std.text.repeat("x", 600)
+    let i: u64 = 0
+    while i < 15 {
+        callers.push(CallerHit {
+            symbol: "charge"
+            file: "src/consumer.ts"
+            line: i + 1
+            snippet: long_snippet.clone()
+        })
+        i += 1
+    }
+    let issues: Vec<SqlMigrationIssue> = []
+    let block = build_prompt_block(callers, issues)
+    assert block.len() <= 6_000
+    assert block.ends_with("(truncated)")
+}

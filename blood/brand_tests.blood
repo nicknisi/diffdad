@@ -1,0 +1,251 @@
+namespace dad.brand
+
+// --- sanitize ---------------------------------------------------------------
+
+test "strip_ansi removes CSI, OSC, and 2-byte escapes" {
+    let e = dad.brand.esc()
+    assert dad.sanitize.strip_ansi("${e}[31mred${e}[0m plain") == "red plain"
+    assert dad.sanitize.strip_ansi("${e}]0;title${e}\\still") == "still"
+    assert dad.sanitize.strip_ansi("${e}]8;;https://x.test${e}\\link") == "link"
+    assert dad.sanitize.strip_ansi("${e}Mplain") == "plain"
+    assert dad.sanitize.strip_ansi("${e}(Bplain") == "${e}(Bplain"
+    assert dad.sanitize.strip_ansi("no escapes here") == "no escapes here"
+    assert dad.sanitize.strip_ansi("${e}[2K") == ""
+}
+
+test "sanitize_terminal_text keeps newlines, expands tabs, drops controls" {
+    let e = dad.brand.esc()
+    let raw = "a${e}[2Kb\r\nc\td\rx\u{7F}"
+    assert dad.sanitize.sanitize_terminal_text(raw) == "ab\nc  d\nx"
+}
+
+test "sanitize_one_line collapses whitespace and escapes" {
+    let e = dad.brand.esc()
+    assert dad.sanitize.sanitize_one_line("  hi${e}[31m\n\n  there\tnow  ") == "hi there now"
+    assert dad.sanitize.sanitize_one_line("a \n b") == "a b"
+    assert dad.sanitize.sanitize_one_line("plain") == "plain"
+}
+
+test "truncate_plain respects visible columns" {
+    assert dad.sanitize.truncate_plain("hello world", 8) == "hello w…"
+    assert dad.sanitize.truncate_plain("hi", 5) == "hi"
+    assert dad.sanitize.truncate_plain("abc", 0) == ""
+    assert dad.sanitize.truncate_plain("abc", 3) == "abc"
+    assert dad.sanitize.truncate_plain("a\nb", 10) == "a\nb"
+}
+
+test "visible_width ignores escapes" {
+    let e = dad.brand.esc()
+    assert dad.sanitize.visible_width("${e}[1mabcd${e}[0m") == 4
+    assert dad.sanitize.visible_width("") == 0
+}
+
+// --- accents ----------------------------------------------------------------
+
+test "accent roster is stable and ordered" {
+    let all = all_accents()
+    assert all.len() == 7
+    let ids = valid_accent_ids()
+    assert ids == ["dadcore", "paprika", "classic", "tomato", "forest", "plum", "sky"]
+    for i in 0..all.len() {
+        assert all[i].id.clone() == ids[i].clone()
+    }
+    assert all[0].name.clone() == "Dadcore"
+    assert all[1].name.clone() == "Paprika"
+    assert all[2].name.clone() == "Iris"
+    assert all[0].primary == Rgb { r: 255, g: 122, b: 69 }
+    assert all[4].primary == Rgb { r: 82, g: 168, b: 120 }
+    assert all[4].ansi16_fg.clone() == "32"
+    assert all[6].ansi16_fg.clone() == "36"
+}
+
+test "accent validation and lookup fall back to dadcore" {
+    assert is_valid_accent("dadcore")
+    assert is_valid_accent("sky")
+    assert !is_valid_accent("neon-zebra")
+    assert !is_valid_accent("")
+    assert get_accent_palette("forest").primary.r == 82
+    assert get_accent_palette("forest").name.clone() == "Forest"
+    assert get_accent_palette("nope").id.clone() == "dadcore"
+}
+
+test "next_accent_id cycles and wraps" {
+    assert next_accent_id("dadcore") == "paprika"
+    assert next_accent_id("paprika") == "classic"
+    assert next_accent_id("plum") == "sky"
+    assert next_accent_id("sky") == "dadcore"
+    assert next_accent_id("nope") == "dadcore"
+}
+
+// --- moods & faces ----------------------------------------------------------
+
+test "dad_face_inline renders ascii and unicode families" {
+    assert dad_face_inline("calm", true) == "(o~o)"
+    assert dad_face_inline("wink", true) == "(o~^)"
+    assert dad_face_inline("blocker", true) == "(!~!)"
+    assert dad_face_inline("error", true) == "(x_x)"
+    assert dad_face_inline("calm", false) == "(◎≈◎)"
+    assert dad_face_inline("wink", false) == "(◎≈^)"
+    assert dad_face_inline("error", false) == "(×_×)"
+    assert dad_face_inline_tick("reading", false, 1) == "(◑≈◑)"
+}
+
+test "dad_portrait is three lines for every mood" {
+    for ascii in [true, false] {
+        let calm = dad_portrait("calm", ascii)
+        assert calm.len() == 3
+        let err = dad_portrait("error", ascii)
+        assert err.len() == 3
+    }
+    assert dad_portrait("calm", true) == ["  .---.  ", " (-o-o-) ", "  \\=^=/  "]
+}
+
+test "dad_mood_for precedence" {
+    assert dad_mood_for(3, false, false, false, true) == "wink"
+    assert dad_mood_for(3, false, true, false, false) == "reading"
+    assert dad_mood_for(3, false, false, true, false) == "error"
+    assert dad_mood_for(3, true, false, false, false) == "blocker"
+    assert dad_mood_for(5, false, false, false, false) == "wink"
+    assert dad_mood_for(3, false, false, false, false) == "calm"
+}
+
+// --- styling ----------------------------------------------------------------
+
+test "fg_rgb honors no-color and ansi16" {
+    let e = dad.brand.esc()
+    let orange = Rgb { r: 255, g: 122, b: 69 }
+    assert fg_rgb(orange, false, true, "33") == ""
+    assert fg_rgb(orange, true, true, "33") == "${e}[38;2;255;122;69m"
+    assert fg_rgb(orange, true, false, "33") == "${e}[33m"
+    assert fg_rgb(orange, true, false, "") == ""
+}
+
+test "style_wrap is identity without color or prefix" {
+    let e = dad.brand.esc()
+    assert style_wrap("x", "${e}[31m", false) == "x"
+    assert style_wrap("x", "", true) == "x"
+    assert style_wrap("x", "${e}[31m", true) == "${e}[31mx${e}[0m"
+}
+
+test "accent_bold and dim are plain without color" {
+    let accent = get_accent_palette("tomato")
+    assert accent_bold("dad", accent, false, true) == "dad"
+    assert dim("dad", false) == "dad"
+    assert bold("dad", false) == "dad"
+}
+
+// --- pixel art --------------------------------------------------------------
+
+test "pixel sprites have consistent geometry and tokens" {
+    let sizes: Vec<str> = ["hero", "mini", "header"]
+    let moods: Vec<str> = ["calm", "wink", "blocker", "reading", "syncing", "error"]
+    for si in 0..sizes.len() {
+        let size = sizes[si].clone()
+        let dims = dad.art.sprite_dimensions(size)
+        for mi in 0..moods.len() {
+            let grid = dad.art.sprite_for(size, moods[mi])
+            assert grid.len() == dims.1 * 2
+            for r in 0..grid.len() {
+                let row = grid[r].clone()
+                assert row.len() == dims.0
+                for x in 0..row.len() {
+                    let b = row.byte(x)
+                    let ok = b == '.' || b == 'A' || b == 'I' || b == 'S' || b == 'B' || b == 'W' || b == 'G' || b == 'R'
+                    assert ok
+                }
+            }
+        }
+    }
+    assert dad.art.sprite_dimensions("hero") == (22, 10)
+    assert dad.art.sprite_dimensions("mini") == (16, 7)
+    assert dad.art.sprite_dimensions("header") == (16, 6)
+}
+
+test "render_dad_logo --no-color --ascii layout matches reference" {
+    let out = dad.art.render_dad_logo("dadcore", false, false, true)
+    let lines = out.split("\n")
+    let gap = "   "
+    let calm = "  .---.  "
+    let calm_label = dad.brand.pad_end("calm", 10)
+    let reading_label = dad.brand.pad_end("reading", 10)
+    assert lines.len() == 10
+    assert lines[0].clone() == "dad  Measure twice, merge once. (Dadcore)"
+    assert lines[1].clone() == ""
+    assert lines[2].clone() == "${calm}${gap}${calm}${gap}${calm}${gap}${calm}"
+    assert lines[3].clone() == " (-o-o-) ${gap} (-o-^-) *${gap} (-!-!-) ${gap} (-o-o-) "
+    assert lines[4].clone() == "  \\=^=/  ${gap}  \\=u=/  ${gap}  \\=^=/  ${gap}  \\=~=/  "
+    assert lines[5].clone() == "${calm_label}${gap}approved (wink)${gap}diff-appointed${gap}${reading_label}"
+    assert lines[6].clone() == ""
+    assert lines[7].clone().starts_with("1-line reactive icons:  calm (o~o)  ·  reading (°~°)")
+    assert lines[7].clone().contains("blocker (!~!)  ·  wink (o~^)  ·  error (x_x)")
+    assert lines[8].clone() == "Accents: dadcore, paprika, classic, tomato, forest, plum, sky (--accent <name>, --ansi16, --ascii, --no-color)"
+    assert lines[9].clone() == ""
+}
+
+test "render_dad_logo --no-color --ascii has zero escapes" {
+    let e = dad.brand.esc()
+    let out = dad.art.render_dad_logo("dadcore", false, false, true)
+    assert !out.contains(e)
+    assert out.contains("Measure twice, merge once.")
+    assert out.contains("approved (wink)")
+    assert out.contains("1-line reactive icons:")
+    assert out.contains("Accents: dadcore, paprika, classic, tomato, forest, plum, sky")
+    assert out.contains("(o~o)")
+    assert out.contains("(o~^)")
+    assert out.contains("(-o-^-)")
+    assert !out.contains("[31m")
+}
+
+test "render_dad_logo portrait mode is unicode-safe without color" {
+    let e = dad.brand.esc()
+    let out = dad.art.render_dad_logo("forest", false, false, false)
+    assert !out.contains(e)
+    assert out.contains("╭───╮")
+    assert out.contains("(Forest)")
+    assert out.contains("Accents: dadcore, paprika, classic, tomato, forest, plum, sky")
+}
+
+test "render_dad_logo truecolor emits 24-bit half blocks" {
+    let e = dad.brand.esc()
+    let out = dad.art.render_dad_logo("dadcore", true, true, false)
+    assert out.contains("${e}[38;2;")
+    assert out.contains("▀")
+    assert out.contains("48;2;")
+    assert out.contains("Compact header size (16x12 px · 6 rows):")
+    assert out.contains("${e}[1;38;2;255;122;69mdad${e}[0m")
+    assert out.contains("1-line reactive icons:")
+
+    let lines = out.split("\n")
+    assert lines.len() == 26
+    assert dad.sanitize.visible_width(lines[1].clone()) == 0
+    for y in 2..12 {
+        assert dad.sanitize.visible_width(lines[y].clone()) == 97
+    }
+    assert dad.sanitize.visible_width(lines[12].clone()) == 97
+    assert dad.sanitize.visible_width(lines[13].clone()) == 0
+    for y in 15..21 {
+        assert dad.sanitize.visible_width(lines[y].clone()) == 73
+    }
+    assert dad.sanitize.visible_width(lines[21].clone()) == 73
+    assert dad.sanitize.visible_width(lines[22].clone()) == 0
+}
+
+test "render_dad_logo ansi16 mode never emits 24-bit escapes" {
+    let e = dad.brand.esc()
+    let out = dad.art.render_dad_logo("sky", true, false, false)
+    assert !out.contains("38;2;")
+    assert !out.contains("48;2;")
+    assert out.contains("${e}[36;46m▀${e}[0m")
+    assert out.contains("Accents: dadcore, paprika, classic, tomato, forest, plum, sky")
+}
+
+test "render_dad_logo ascii with color uses portraits, not pixels" {
+    let e = dad.brand.esc()
+    let out = dad.art.render_dad_logo("plum", true, true, true)
+    assert out.contains(e)
+    assert out.contains("  .---.  ")
+    assert !out.contains("╭───╮")
+    assert !out.contains("▀")
+    assert !out.contains("Compact header size")
+    assert out.contains("Measure twice, merge once.")
+}

@@ -1,0 +1,444 @@
+namespace dad.noise
+
+// Unit tests for the noise filter (dad.noise) and the effort estimator (dad.effort).
+
+priv fn mk_file(path: str, adds: u64, removes: u64) -> dad.DiffFile {
+    let lines: Vec<dad.DiffLine> = []
+    let i: u64 = 0
+    while i < adds {
+        let at = i + 1
+        lines.push(dad.DiffLine {
+            kind: "add"
+            content: "added"
+            line_number: dad.DiffLineNumber { old: .None, new: .Some(at) }
+        })
+        i += 1
+    }
+    let j: u64 = 0
+    while j < removes {
+        let at = j + 1
+        lines.push(dad.DiffLine {
+            kind: "remove"
+            content: "removed"
+            line_number: dad.DiffLineNumber { old: .Some(at), new: .None }
+        })
+        j += 1
+    }
+    let hunks: Vec<dad.DiffHunk> = []
+    hunks.push(dad.DiffHunk {
+        header: "@@ -1,1 +1,1 @@"
+        old_start: 1
+        old_count: removes
+        new_start: 1
+        new_count: adds
+        lines: lines
+        content_hash: "h000000000000"
+    })
+    dad.DiffFile { file: path.clone(), hunks: hunks }
+}
+
+priv fn empty_noise() -> Map<str, u64> {
+    Map.new()
+}
+
+// --- effort ---
+
+test "area_of_path skips generic container directories" {
+    assert dad.effort.area_of_path("src/auth/login.ts") == "auth"
+    assert dad.effort.area_of_path("packages/tui/src/effort.ts") == "tui"
+    assert dad.effort.area_of_path("apps/web/src/routes/home.tsx") == "web"
+    assert dad.effort.area_of_path("db/migrations/20260401_sessions.sql") == "db"
+    assert dad.effort.area_of_path("services/internal/billing/charge.go") == "billing"
+    assert dad.effort.area_of_path("src/app.ts") == "src"
+    assert dad.effort.area_of_path("packages/src/index.ts") == "src"
+    assert dad.effort.area_of_path("README.md") == "root"
+    assert dad.effort.area_of_path("a/src/payments/stripe.ts") == "payments"
+}
+
+test "classify_effort_file distinguishes generated, test, doc and code" {
+    assert dad.effort.classify_effort_file("package-lock.json") == "generated"
+    assert dad.effort.classify_effort_file("pnpm-lock.yaml") == "generated"
+    assert dad.effort.classify_effort_file("yarn.lock") == "generated"
+    assert dad.effort.classify_effort_file("Cargo.lock") == "generated"
+    assert dad.effort.classify_effort_file("dist/bundle.min.js") == "generated"
+    assert dad.effort.classify_effort_file("build/app.min.css") == "generated"
+    assert dad.effort.classify_effort_file("vendor/lib/a.go") == "generated"
+    assert dad.effort.classify_effort_file("src/__snapshots__/ui.test.tsx.snap") == "generated"
+    assert dad.effort.classify_effort_file("generated/schema.ts") == "generated"
+    assert dad.effort.classify_effort_file("src/api.pb.go") == "generated"
+
+    assert dad.effort.classify_effort_file("tests/math.test.ts") == "test"
+    assert dad.effort.classify_effort_file("src/auth/login.spec.ts") == "test"
+    assert dad.effort.classify_effort_file("pkg/worker/job_test.go") == "test"
+    assert dad.effort.classify_effort_file("scripts/test_pipeline.py") == "test"
+
+    assert dad.effort.classify_effort_file("docs/guide.md") == "doc"
+    assert dad.effort.classify_effort_file("README.md") == "doc"
+    assert dad.effort.classify_effort_file("NOTES.txt") == "doc"
+    assert dad.effort.classify_effort_file("docs/manual.rst") == "doc"
+    assert dad.effort.classify_effort_file("docs/spec.adoc") == "doc"
+
+    assert dad.effort.classify_effort_file("src/auth/login.ts") == "code"
+    assert dad.effort.classify_effort_file("db/migrations/20260401_sessions.sql") == "code"
+}
+
+test "compute_effort weights tests and docs far below code" {
+    let big_files: Vec<dad.DiffFile> = []
+    big_files.push(mk_file("tests/math.test.ts", 460, 0))
+    big_files.push(mk_file("docs/guide.md", 50, 0))
+    let big = dad.effort.compute_effort(big_files, empty_noise())
+    assert big.test_lines == 460
+    assert big.doc_lines == 50
+    assert big.code_lines == 0
+    assert big.generated_lines == 0
+    assert big.noise_lines == 0
+    assert big.total_lines == 510
+    assert big.areas.len() == 0
+    assert big.minutes == 25
+    assert big.level == "light"
+
+    let small_files: Vec<dad.DiffFile> = []
+    small_files.push(mk_file("src/auth/login.ts", 6, 0))
+    small_files.push(mk_file("db/migrations/20260401_sessions.sql", 6, 0))
+    let small = dad.effort.compute_effort(small_files, empty_noise())
+    assert small.code_lines == 12
+    assert small.test_lines == 0
+    assert small.doc_lines == 0
+    assert small.areas.len() == 2
+    assert small.areas[0].area == "auth"
+    assert small.areas[0].lines == 6
+    assert small.areas[1].area == "db"
+    assert small.areas[1].lines == 6
+    assert small.minutes == 5
+    assert small.level == "quick"
+    assert big.minutes > small.minutes
+}
+
+test "compute_effort excludes generated files and noise lines" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(mk_file("package-lock.json", 200, 0))
+    files.push(mk_file("src/clean.ts", 2, 0))
+    let noise: Map<str, u64> = Map.new()
+    noise.insert("src/clean.ts", 2)
+    let summary = dad.effort.compute_effort(files, noise)
+    assert summary.generated_lines == 200
+    assert summary.noise_lines == 2
+    assert summary.code_lines == 0
+    assert summary.total_lines == 202
+    assert summary.minutes == 0
+    assert summary.level == "quick"
+}
+
+test "compute_effort clamps noise to file churn and levels by minutes" {
+    let heavy_files: Vec<dad.DiffFile> = []
+    heavy_files.push(mk_file("src/core/engine.ts", 400, 0))
+    let heavy = dad.effort.compute_effort(heavy_files, empty_noise())
+    assert heavy.code_lines == 400
+    assert heavy.minutes == 60
+    assert heavy.level == "heavy"
+
+    let medium_files: Vec<dad.DiffFile> = []
+    medium_files.push(mk_file("src/core/engine.ts", 200, 0))
+    let medium = dad.effort.compute_effort(medium_files, empty_noise())
+    assert medium.minutes == 30
+    assert medium.level == "medium"
+
+    let light_files: Vec<dad.DiffFile> = []
+    light_files.push(mk_file("src/core/engine.ts", 100, 0))
+    let light = dad.effort.compute_effort(light_files, empty_noise())
+    assert light.minutes == 15
+    assert light.level == "light"
+
+    let clamped_noise: Map<str, u64> = Map.new()
+    clamped_noise.insert("src/core/engine.ts", 9999)
+    let clamped_files: Vec<dad.DiffFile> = []
+    clamped_files.push(mk_file("src/core/engine.ts", 200, 0))
+    let clamped = dad.effort.compute_effort(clamped_files, clamped_noise)
+    assert clamped.noise_lines == 200
+    assert clamped.code_lines == 0
+    assert clamped.minutes == 0
+}
+
+test "compute_effort counts removals and skips empty files" {
+    let files: Vec<dad.DiffFile> = []
+    files.push(mk_file("src/billing/invoice.ts", 3, 4))
+    let hunks: Vec<dad.DiffHunk> = []
+    files.push(dad.DiffFile { file: "src/billing/empty.ts", hunks: hunks })
+    let summary = dad.effort.compute_effort(files, empty_noise())
+    assert summary.total_lines == 7
+    assert summary.code_lines == 7
+    assert summary.areas.len() == 1
+    assert summary.areas[0].area == "billing"
+    assert summary.areas[0].lines == 7
+}
+
+// --- noise ---
+
+test "strip_noise_hunks removes a pure import reorder and omits the file" {
+    let diff = """
+        diff --git a/src/clean.ts b/src/clean.ts
+        --- a/src/clean.ts
+        +++ b/src/clean.ts
+        @@ -1,3 +1,3 @@
+        -import { b } from "./b.ts";
+         import { a } from "./a.ts";
+        +import { b } from "./b.ts";
+         export const x = a + b;
+        """
+    let res = strip_noise_hunks(diff)
+    assert res.diff == ""
+    assert res.noise_files == 1
+    assert res.noise_lines == 2
+    assert (res.noise_lines_by_file.lookup("src/clean.ts") ?? 0) == 2
+}
+
+test "strip_noise_hunks strips import reorders split across hunks" {
+    let diff = """
+        diff --git a/src/multi.py b/src/multi.py
+        --- a/src/multi.py
+        +++ b/src/multi.py
+        @@ -1,2 +1,1 @@
+        -from os import path
+         import sys
+        @@ -5,1 +4,2 @@
+         import json
+        +from os import path
+        """
+    let res = strip_noise_hunks(diff)
+    assert res.noise_files == 1
+    assert res.noise_lines == 2
+    assert res.diff == ""
+}
+
+test "strip_noise_hunks preserves added, modified and side-effect imports" {
+    let added = """
+        diff --git a/src/app.ts b/src/app.ts
+        --- a/src/app.ts
+        +++ b/src/app.ts
+        @@ -1,2 +1,3 @@
+        -import { b } from "./b.ts";
+         import { a } from "./a.ts";
+        +import { b } from "./b.ts";
+        +import { c } from "./c.ts";
+        """
+    let res_added = strip_noise_hunks(added)
+    assert res_added.noise_files == 0
+    assert res_added.noise_lines == 0
+    assert res_added.diff == added
+
+    let changed = """
+        diff --git a/src/app.ts b/src/app.ts
+        --- a/src/app.ts
+        +++ b/src/app.ts
+        @@ -1,2 +1,2 @@
+        -import { b } from "./b.ts";
+        +import { b } from "./b-v2.ts";
+        """
+    let res_changed = strip_noise_hunks(changed)
+    assert res_changed.noise_lines == 0
+    assert res_changed.diff.contains("./b-v2.ts")
+
+    let side_fx = """
+        diff --git a/src/d.ts b/src/d.ts
+        --- a/src/d.ts
+        +++ b/src/d.ts
+        @@ -1,2 +1,2 @@
+        -import "./polyfill.ts";
+         import { app } from "./app.ts";
+        +import "./polyfill.ts";
+        """
+    let res_side = strip_noise_hunks(side_fx)
+    assert res_side.noise_lines == 0
+    assert res_side.diff == side_fx
+}
+
+test "strip_noise_hunks never strips strings, comments, ASI breaks or operator merges" {
+    let str_diff = """
+        diff --git a/src/msg.ts b/src/msg.ts
+        --- a/src/msg.ts
+        +++ b/src/msg.ts
+        @@ -1,3 +1,3 @@
+        -export const a = "a b";
+        +export const a = "ab";
+        -export const b = 'x y';
+        +export const b = 'xy';
+        """
+    let res_str = strip_noise_hunks(str_diff)
+    assert res_str.noise_lines == 0
+    assert res_str.diff == str_diff
+
+    let cmt_diff = """
+        diff --git a/src/a.ts b/src/a.ts
+        --- a/src/a.ts
+        +++ b/src/a.ts
+        @@ -1,2 +1,1 @@
+        -// guard
+        -verify(req);
+        +// guard verify(req);
+        """
+    assert strip_noise_hunks(cmt_diff).noise_lines == 0
+
+    let asi_diff = """
+        diff --git a/src/b.ts b/src/b.ts
+        --- a/src/b.ts
+        +++ b/src/b.ts
+        @@ -1,2 +1,1 @@
+        -return
+        -  value;
+        +return value;
+        """
+    assert strip_noise_hunks(asi_diff).noise_lines == 0
+
+    let op_diff = """
+        diff --git a/src/c.ts b/src/c.ts
+        --- a/src/c.ts
+        +++ b/src/c.ts
+        @@ -1,1 +1,1 @@
+        -const x = a - -b;
+        +const x = a --b;
+        """
+    assert strip_noise_hunks(op_diff).noise_lines == 0
+}
+
+test "strip_noise_hunks never reindents indentation-sensitive files" {
+    let diff = """
+        diff --git a/scripts/job.py b/scripts/job.py
+        --- a/scripts/job.py
+        +++ b/scripts/job.py
+        @@ -1,3 +1,3 @@
+         def run(ok):
+             if ok:
+        -        return 1
+        +    return 1
+        diff --git a/deploy/config.yaml b/deploy/config.yaml
+        --- a/deploy/config.yaml
+        +++ b/deploy/config.yaml
+        @@ -1,3 +1,3 @@
+         jobs:
+           build:
+        -    timeout: 10
+        +  timeout: 10
+        diff --git a/Makefile b/Makefile
+        --- a/Makefile
+        +++ b/Makefile
+        @@ -1,2 +1,2 @@
+         all:
+        -    echo ok
+        +  echo ok
+        """
+    let res = strip_noise_hunks(diff)
+    assert res.noise_files == 0
+    assert res.noise_lines == 0
+    assert res.diff == diff
+}
+
+test "strip_noise_hunks strips safe reindenting but keeps punctuation edits" {
+    let diff = """
+        diff --git a/src/fmt.ts b/src/fmt.ts
+        --- a/src/fmt.ts
+        +++ b/src/fmt.ts
+        @@ -1,3 +1,5 @@
+         export function sum(a: number, b: number) {
+        -  return a + b;
+        +  return (
+        +    a + b
+        +  );
+         }
+        diff --git a/src/reindent.ts b/src/reindent.ts
+        --- a/src/reindent.ts
+        +++ b/src/reindent.ts
+        @@ -1,3 +1,6 @@
+         export function calc(a: number, b: number) {
+        -  const total = compute(a, b);
+        +  const total = compute(
+        +    a,
+        +    b
+        +  );
+         }
+        diff --git a/src/token-merge.ts b/src/token-merge.ts
+        --- a/src/token-merge.ts
+        +++ b/src/token-merge.ts
+        @@ -1,2 +1,2 @@
+        -  return a;
+        +  returna;
+        """
+    let res = strip_noise_hunks(diff)
+    assert res.noise_files == 1
+    assert res.noise_lines == 5
+    assert (res.noise_lines_by_file.lookup("src/reindent.ts") ?? 0) == 5
+    assert !res.diff.contains("src/reindent.ts")
+    assert res.diff.contains("src/fmt.ts")
+    assert res.diff.contains("src/token-merge.ts")
+}
+
+test "strip_noise_hunks keeps exact hunk headers for surviving hunks" {
+    let diff = """
+        diff --git a/src/service.ts b/src/service.ts
+        --- a/src/service.ts
+        +++ b/src/service.ts
+        @@ -1,3 +1,3 @@
+        -import { z } from "./z.ts";
+         import { a } from "./a.ts";
+        +import { z } from "./z.ts";
+        @@ -42,4 +42,5 @@ export function handle(id: string) {
+           if (!id) return null;
+        +  if (id.length > 64) throw new Error("too long");
+           return fetchItem(id);
+         }
+        """
+    let res = strip_noise_hunks(diff)
+    assert res.noise_files == 1
+    assert res.noise_lines == 2
+    assert (res.noise_lines_by_file.lookup("src/service.ts") ?? 0) == 2
+    assert !res.diff.contains("@@ -1,3 +1,3 @@")
+    assert res.diff.contains("@@ -42,4 +42,5 @@ export function handle(id: string) {")
+    assert res.diff.starts_with("diff --git a/src/service.ts b/src/service.ts")
+}
+
+test "strip_noise_hunks leaves clean and empty input untouched" {
+    let empty = strip_noise_hunks("   ")
+    assert empty.diff == "   "
+    assert empty.noise_files == 0
+    assert empty.noise_lines == 0
+    assert empty.noise_lines_by_file.len() == 0
+
+    let plain = strip_noise_hunks("nothing to see\n")
+    assert plain.diff == "nothing to see\n"
+    assert plain.noise_lines == 0
+
+    let real = """
+        diff --git a/src/keep.ts b/src/keep.ts
+        --- a/src/keep.ts
+        +++ b/src/keep.ts
+        @@ -1,1 +1,2 @@
+         export const a = 1;
+        +export const b = 2;
+        """
+    let kept = strip_noise_hunks(real)
+    assert kept.noise_files == 0
+    assert kept.diff == real
+}
+
+test "noise summary feeds compute_effort" {
+    let diff = """
+        diff --git a/src/clean.ts b/src/clean.ts
+        --- a/src/clean.ts
+        +++ b/src/clean.ts
+        @@ -1,3 +1,3 @@
+        -import { b } from "./b.ts";
+         import { a } from "./a.ts";
+        +import { b } from "./b.ts";
+        """
+    let noise = strip_noise_hunks(diff)
+    let files: Vec<dad.DiffFile> = []
+    files.push(mk_file("src/clean.ts", 1, 1))
+    files.push(mk_file("src/auth/login.ts", 6, 0))
+    let summary = dad.effort.compute_effort(files, noise.noise_lines_by_file)
+    assert summary.noise_lines == 2
+    assert summary.code_lines == 6
+    assert summary.total_lines == 8
+    assert summary.areas.len() == 1
+    assert summary.areas[0].area == "auth"
+    assert summary.minutes == 1
+    assert summary.level == "quick"
+}

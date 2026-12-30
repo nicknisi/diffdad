@@ -1,0 +1,392 @@
+namespace dad.rules
+
+// Ports of packages/tui/src/rules-learned.test.ts
+
+priv fn t_mk_finding(title: str) -> dad.VerifiedFinding {
+    dad.VerifiedFinding {
+        priority: "P2"
+        finding_type: "logic"
+        path: "src/pay.ts"
+        line: .None
+        title: title.clone()
+        why: "why"
+        fix: .None
+        lens: "logic"
+        check: .None
+        was: .None
+        fingerprint: "fp-1"
+    }
+}
+
+priv fn t_rule(id: str, text: str, source: str, forbid: Vec<str>) -> RepoRule {
+    RepoRule { id: id.clone(), text: text.clone(), source: source.clone(), scope: [], forbid: forbid.clone() }
+}
+
+priv fn t_line(kind: str, content: str, new_line: Option<u64>) -> dad.DiffLine {
+    dad.DiffLine {
+        kind: kind.clone()
+        content: content.clone()
+        line_number: dad.DiffLineNumber { old: .None, new: new_line }
+    }
+}
+
+priv fn t_diff(file: str, lines: Vec<dad.DiffLine>) -> dad.DiffFile {
+    dad.DiffFile {
+        file: file.clone()
+        is_new_file: .None
+        is_deleted: .None
+        hunks: [
+            dad.DiffHunk {
+                header: "@@ -1,2 +1,5 @@"
+                old_start: 1
+                old_count: 2
+                new_start: 1
+                new_count: 5
+                content_hash: "hash"
+                lines: lines.clone()
+            },
+        ]
+    }
+}
+
+priv fn t_contains(haystack: Vec<str>, needle: str) -> bool {
+    for item in haystack {
+        if item == needle {
+            return true
+        }
+    }
+    false
+}
+
+test "is_guideline_file matches guideline files case-insensitively at any depth" {
+    let positives: Vec<str> = [
+        "AGENTS.md",
+        "agents.md",
+        "packages/api/CLAUDE.md",
+        "services/billing/Review.MD",
+        "nested/dir/bugbot.md",
+        ".cursor/BUGBOT.md",
+        ".cursor/bugbot.md",
+        ".greptile/config.json",
+        "packages/app/.greptile/rules.md",
+        "greptile.json",
+        "packages/app/GREPTILE.JSON",
+        ".coderabbit.yaml",
+        ".coderabbit.yml",
+        ".claude/rules/sql.md",
+        ".claude/rules/nested/api.md",
+        ".github/instructions/api.instructions.md",
+        ".github/instructions/deep/db.instructions.md",
+        ".github/copilot-instructions.md",
+        "./AGENTS.md",
+    ]
+    for path in positives {
+        assert is_guideline_file(path.clone())
+    }
+
+    let negatives: Vec<str> = [
+        "src/app.ts",
+        "README.md",
+        "docs/architecture.md",
+        "src/my-agents.md",
+        "AGENTS.md.bak",
+        ".github/workflows/ci.yml",
+        ".claude/settings.json",
+        "package.json",
+    ]
+    for path in negatives {
+        assert !is_guideline_file(path.clone())
+    }
+}
+
+test "claude disallowed pattern list covers core guideline paths" {
+    let patterns = claude_disallowed_guideline_patterns()
+    assert t_contains(patterns.clone(), "AGENTS.md")
+    assert !t_contains(patterns.clone(), ".greptile.tmp")
+    assert t_contains(patterns.clone(), ".greptile/**")
+    assert t_contains(patterns.clone(), ".claude/rules/**")
+    assert t_contains(patterns.clone(), ".github/instructions/**")
+    assert t_contains(patterns.clone(), ".github/copilot-instructions.md")
+}
+
+test "glob_match and in_scope handle single-level, deep, and dot-directory paths" {
+    assert in_scope("db/001.sql", ["db/**/*.sql"])
+    assert in_scope("db/migrations/001.sql", ["db/**/*.sql"])
+    assert in_scope("src/api/route.ts", ["src/api/**"])
+    assert in_scope("src/api/v1/route.ts", ["src/api/**"])
+    assert in_scope(".github/workflows/ci.yml", ["**/*.yml"])
+    assert !in_scope("src/api/skip.ts", ["src/api/**", "!src/api/skip.ts"])
+    assert glob_match("src/**", "src/a.ts")
+    assert glob_match("**/*.ts", "a.ts")
+    assert !glob_match("src/*.ts", "src/api/a.ts")
+    assert !glob_match("", "src/a.ts")
+}
+
+test "extracts forbidden symbols but ignores positive recommendations" {
+    let symbols = extract_forbidden_symbols("Never call `db.rawQuery` directly; use `db.query` instead.")
+    assert symbols.len() == 1
+    assert symbols[0] == "db.rawQuery"
+
+    let unsafe_symbols = extract_forbidden_symbols("Avoid `.unsafeEval` in handlers.")
+    assert unsafe_symbols.len() == 1
+    assert unsafe_symbols[0] == ".unsafeEval"
+
+    let positive = extract_forbidden_symbols("Prefer `db.query` over raw SQL.")
+    assert positive.len() == 0
+}
+
+test "parse_rules_from_files resolves scoped guides and rules for a sql change" {
+    let files: Map<str, str> = Map.new()
+    files.insert(
+        "REVIEW.md",
+        "# Review Guide\n\n## From past reviews\n\n- **Always pass tenantId.** Prevents cross-tenant leaks.\n- Never call `db.rawQuery` directly.\n\n## Notes\n- Regular note not in past reviews section.",
+    )
+    files.insert("BUGBOT.md", "# Bugbot\nWatch for null dereferences.\n")
+    files.insert(".cursor/BUGBOT.md", "Cursor root bugbot guidance.\n")
+    files.insert(".github/copilot-instructions.md", "# Copilot\nKeep handlers pure.\n")
+    files.insert("CLAUDE.md", "@docs/extra.md\n")
+    files.insert("docs/extra.md", "# Extra\nExtra guidance imported once.\n@docs/nested.md\n")
+    files.insert("docs/nested.md", "Nested import must never expand.\n")
+    files.insert(
+        ".claude/rules/sql.md",
+        "---\npaths:\n  - \"db/**/*.sql\"\n---\n# SQL Rules\nNever lock large tables.\n",
+    )
+    files.insert(".claude/rules/flow.md", "---\npaths: [\"src/api/**\", \"src/web/**\"]\n---\nFlow list rule.\n")
+    files.insert(".claude/rules/comma.md", "---\npaths: \"src/api/**, src/shared/**\"\n---\nComma rule.\n")
+    files.insert(".claude/rules/global.md", "---\n---\nApplies to every file.\n")
+    files.insert(
+        ".github/instructions/api.instructions.md",
+        "---\napplyTo: \"src/api/**\"\n---\n# API\nValidate all query params.\n",
+    )
+    files.insert(".github/instructions/db.instructions.md", "---\npaths: \"db/**/*.sql\"\n---\nUse transactions.\n")
+
+    let sql = parse_rules_from_files(files, ["db/001.sql"])
+
+    // Past review bullets become structured rules sourced from REVIEW.md.
+    let past: Vec<str> = []
+    for rule in sql.rules {
+        if rule.id.contains("#past-") {
+            past.push(rule.text.clone())
+        }
+    }
+    assert past.len() == 2
+    assert past[0].contains("Always pass tenantId")
+    assert past[1].contains("db.rawQuery")
+    assert sql.rules.len() > 0
+
+    let sql_prose = t_contains(sql.sources.clone(), "REVIEW.md")
+    assert sql_prose
+    assert sql.prompt_block.contains("Watch for null dereferences")
+    assert sql.prompt_block.contains("Cursor root bugbot guidance")
+    assert sql.prompt_block.contains("Keep handlers pure")
+    assert sql.prompt_block.contains("Applies to every file")
+    assert sql.prompt_block.contains("Never lock large tables")
+    assert sql.prompt_block.contains("Use transactions")
+    assert !sql.prompt_block.contains("Validate all query params")
+    assert !sql.prompt_block.contains("Flow list rule")
+    assert !sql.prompt_block.contains("Comma rule")
+}
+
+test "parse_rules_from_files scopes api guides and expands one-level imports" {
+    let files: Map<str, str> = Map.new()
+    files.insert("CLAUDE.md", "@docs/extra.md\n")
+    files.insert("docs/extra.md", "# Extra\nExtra guidance imported once.\n@docs/nested.md\n")
+    files.insert("docs/nested.md", "Nested import must never expand.\n")
+    files.insert(".claude/rules/flow.md", "---\npaths: [\"src/api/**\", \"src/web/**\"]\n---\nFlow list rule.\n")
+    files.insert(
+        ".github/instructions/api.instructions.md",
+        "---\napplyTo: \"src/api/**\"\n---\n# API\nValidate all query params.\n",
+    )
+    files.insert(".github/copilot-instructions.md", "# Copilot\nKeep handlers pure.\n")
+
+    let api = parse_rules_from_files(files, ["src/api/route.ts"])
+    assert api.prompt_block.contains("Validate all query params")
+    assert api.prompt_block.contains("Flow list rule")
+    assert api.prompt_block.contains("Keep handlers pure")
+    assert api.prompt_block.contains("Extra guidance imported once")
+    assert !api.prompt_block.contains("From CLAUDE.md:")
+    assert !api.prompt_block.contains("Nested import must never expand")
+    assert t_contains(api.sources.clone(), "docs/extra.md")
+
+    // Frontmatter scope is preserved on the structured rule.
+    let flow_scope: Vec<str> = []
+    for rule in api.rules {
+        if rule.text.contains("Flow list rule") {
+            flow_scope = rule.scope.clone()
+        }
+    }
+    assert flow_scope.len() == 2
+    assert flow_scope[0] == "src/api/**"
+    assert flow_scope[1] == "src/web/**"
+}
+
+test "parse_rules_from_files keeps own prose plus imports and rejects unsafe references" {
+    let files: Map<str, str> = Map.new()
+    files.insert("AGENTS.md", "Primary agent rules.\n")
+    files.insert("CLAUDE.md", "@AGENTS.md\n")
+    files.insert(
+        "sub/AGENTS.md",
+        "Subdir prose. Contact dev@example.md or see @../docs/shared.md and @/etc/passwd.md and @../../escape.md.",
+    )
+    files.insert("docs/shared.md", "Shared doc content.\n")
+
+    let sub = parse_rules_from_files(files, ["sub/file.ts"])
+    assert std.text.count(sub.prompt_block.clone(), "Primary agent rules.") == 1
+    assert sub.prompt_block.contains("Subdir prose.")
+    assert sub.prompt_block.contains("Shared doc content.")
+    assert t_contains(sub.sources.clone(), "sub/AGENTS.md")
+    assert t_contains(sub.sources.clone(), "docs/shared.md")
+    assert !t_contains(sub.sources.clone(), "../escape.md")
+    assert !t_contains(sub.sources.clone(), "/etc/passwd.md")
+}
+
+test "parse_rules_from_files reads greptile config rules with scopes" {
+    let files: Map<str, str> = Map.new()
+    files.insert(
+        ".greptile/config.json",
+        "{\"rules\":[{\"id\":\"no-raw-sql\",\"rule\":\"Avoid string interpolation in SQL queries.\",\"scope\":[\"src/**\"]}]}",
+    )
+    let src = parse_rules_from_files(files, ["src/auth.ts"])
+    assert src.rules.len() == 1
+    assert src.rules[0].id == "no-raw-sql"
+    assert src.rules[0].source == ".greptile/config.json"
+    assert src.rules[0].scope.len() == 1
+    assert src.prompt_block.contains("Avoid string interpolation")
+}
+
+test "pre_match_forbid_rules catches added forbidden member calls and skips markdown" {
+    let parsed = parse_rules_from_files(
+        {
+            let map: Map<str, str> = Map.new()
+            map.insert(
+                ".greptile/rules.md",
+                "# Rules\n\nNever call `db.rawQuery` directly; use `db.query` instead.\n\nAvoid `.unsafeEval` in handlers.",
+            )
+            map
+        },
+        ["src/a.ts"],
+    )
+    let rules = parsed.rules
+
+    let code = t_diff(
+        "src/a.ts",
+        [
+            t_line("context", "export const ok = 1;", .Some(1)),
+            t_line("add", "export const q1 = db.rawQuery(\"SELECT 1\");", .Some(2)),
+            t_line("add", "export const q2 = db.query(\"SELECT 1\");", .Some(3)),
+            t_line("add", "export const q3 = db.safeExec(\"SELECT 1\");", .Some(4)),
+            t_line("add", "export const q4 = runner.unsafeEval(\"1+1\");", .Some(5)),
+        ],
+    )
+    let markdown = t_diff("docs/guide.md", [t_line("add", "Do not copy `db.rawQuery(\"SELECT 1\")` into prod.", .Some(2))])
+
+    let hits = pre_match_forbid_rules(rules, [code, markdown])
+    assert hits.len() == 2
+    assert hits[0].contains("src/a.ts:2")
+    assert hits[0].contains("db.rawQuery")
+    assert hits[1].contains("src/a.ts:5")
+    assert hits[1].contains(".unsafeEval")
+}
+
+test "pre_match_forbid_rules caps hits at 8 and ignores overly generic tokens" {
+    let rules: Vec<RepoRule> = [
+        t_rule("ban-x", "Never call `api.legacyCall` in new code.", "src/many.ts", ["api.legacyCall"]),
+        t_rule("g1", "Avoid `console.log` in prod.", "doc1.md", ["console.log"]),
+        t_rule("g2", "Never use `console.log` here.", "doc2.md", ["console.log"]),
+        t_rule("g3", "Do not call `console.log`.", "doc3.md", ["console.log"]),
+        t_rule("g4", "Forbidden: `console.log`.", "doc4.md", ["console.log"]),
+    ]
+
+    let lines: Vec<dad.DiffLine> = [t_line("add", "console.log(\"should be ignored as generic\");", .Some(1))]
+    for i in 0..12 {
+        lines.push(t_line("add", "api.legacyCall(${i});", .Some(i + 2)))
+    }
+    let diff = t_diff("src/many.ts", lines)
+
+    let hits = pre_match_forbid_rules(rules, [diff])
+    assert hits.len() == 8
+    for hit in hits {
+        assert hit.contains("api.legacyCall")
+    }
+}
+
+test "create_dismissal_record normalizes first sentence and truncates to 140 chars" {
+    let long_source = std.bytes.Bytes.new()
+    for i in 0..36 {
+        long_source.push_str("AAAAA")
+    }
+    long_source.push_str(" second sentence.")
+    let long_title = (try long_source.to_str()).ok() ?? ""
+
+    let record = dad.learned.create_dismissal_record(t_mk_finding(long_title), "2026-04-01T00:00:00Z")
+    assert record.title.len() <= 140
+    assert record.title.ends_with("...")
+
+    let two_sentence = dad.learned.create_dismissal_record(
+        t_mk_finding("Prefer explicit return type. Also consider JSDoc."),
+        "2026-04-01T00:00:00Z",
+    )
+    assert two_sentence.title == "Prefer explicit return type."
+    assert two_sentence.finding_type == "logic"
+    assert two_sentence.priority == "P2"
+    assert two_sentence.dismissed_at == "2026-04-01T00:00:00Z"
+}
+
+test "escape_xml escapes the delimiters" {
+    assert dad.learned.escape_xml("a & b <c>") == "a &amp; b &lt;c&gt;"
+}
+
+priv fn t_dismissal(priority: str, ftype: str, path: str, title: str, at: str) -> dad.DismissalRecord {
+    let finding = dad.VerifiedFinding {
+        priority: priority.clone()
+        finding_type: ftype.clone()
+        path: path.clone()
+        line: .None
+        title: title.clone()
+        why: "why"
+        fix: .None
+        lens: "logic"
+        check: .None
+        was: .None
+        fingerprint: "fp"
+    }
+    dad.learned.create_dismissal_record(finding, at.clone())
+}
+
+test "summarize_dismissals groups, detects dominant extensions, and caps at 8 lines" {
+    let records: Vec<dad.DismissalRecord> = [
+        t_dismissal("P2", "style", "src/a.ts", "Rename amt to amount", "2026-04-01T01:00:00Z"),
+        t_dismissal("P2", "style", "src/b.ts", "Rename amt to amount", "2026-04-01T02:00:00Z"),
+        t_dismissal("P2", "style", "src/c.js", "Prefer const over let", "2026-04-01T03:00:00Z"),
+        t_dismissal("P1", "logic", "src/d.ts", "Null check redundant", "2026-04-02T01:00:00Z"),
+        t_dismissal("P1", "logic", "scripts/e.py", "Timeout handled upstream", "2026-04-02T02:00:00Z"),
+        t_dismissal("P2", "syntax", "src/f.ts", "Optional chain preferred", "2026-03-01T01:00:00Z"),
+        t_dismissal("P2", "syntax", "src/g.ts", "Avoid non-null assertion", "2026-03-01T02:00:00Z"),
+    ]
+    let summary = dad.learned.summarize_dismissals(records)
+    let lines = summary.split("\n")
+    assert lines.len() == 3
+    assert lines[0] == "- 3x P2 style in .ts files: Rename amt to amount (2x); Prefer const over let"
+    assert lines[1].contains("2x P1 logic:")
+    assert !lines[1].contains("in .ts files")
+    assert lines[2].contains("2x P2 syntax in .ts files:")
+
+    let combos: Vec<dad.DismissalRecord> = []
+    for ftype in ["logic", "syntax", "style"] {
+        for priority in ["P0", "P1", "P2"] {
+            combos.push(t_dismissal(priority, ftype, "src/x.ts", "Issue ${ftype} ${priority}", "2026-04-01T00:00:00Z"))
+        }
+    }
+    let capped = dad.learned.summarize_dismissals(combos)
+    assert capped.split("\n").len() == 8
+    assert dad.learned.summarize_dismissals([]) == ""
+}
+
+test "load_base_ref_rules returns empty rules when the base ref cannot be resolved" {
+    provide { std.sys.Host } {
+        let loaded = load_base_ref_rules("/tmp/dad-rules-does-not-exist-xyz", "main", ["src/a.ts"])
+        assert loaded.rules.len() == 0
+        assert loaded.sources.len() == 0
+        assert loaded.prompt_block == ""
+    }
+}

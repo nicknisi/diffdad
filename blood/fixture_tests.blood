@@ -1,0 +1,313 @@
+namespace dad.fixture
+
+// Tests for the offline demo fixture (dad.fixture) and the local trace scan (dad.trace).
+
+// --- Demo bundle ---
+
+test "demo bundle: PR identity, diff, review, story and recap match the TS fixture" {
+    let bundle = build_demo_bundle(false)
+    let pr = bundle.snapshot.pr
+    assert pr.owner == "workos"
+    assert pr.repo == "authkit-node"
+    assert pr.number == 412
+    assert pr.head_sha == "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+    assert pr.title == "Add rotating refresh-token sessions and PKCE verifier"
+    assert pr.author == "mira"
+    assert pr.branch == "feat/refresh-rotation"
+    assert pr.base == "main"
+    assert pr.changed_files == 6
+    assert pr.additions == 24
+    assert pr.deletions == 3
+    assert pr.url == "https://github.com/workos/authkit-node/pull/412"
+    assert bundle.snapshot.source == "github"
+
+    assert bundle.snapshot.files.len() == 6
+    assert bundle.snapshot.files[0].file == "src/sessions/refresh.ts"
+    assert bundle.snapshot.files[1].file == "src/sessions/store.ts"
+    assert bundle.snapshot.files[2].file == "src/oauth/pkce.ts"
+    assert bundle.snapshot.files[3].file == "pnpm-lock.yaml"
+    assert bundle.snapshot.files[4].file == "src/audit/prune.ts"
+    assert bundle.snapshot.files[4].is_new_file == .Some(true)
+    assert bundle.snapshot.files[5].file == "src/config/defaults.ts"
+
+    let refresh_hunk = bundle.snapshot.files[0].hunks[0]
+    assert refresh_hunk.header == "@@ -18,4 +18,12 @@"
+    assert refresh_hunk.old_start == 18
+    assert refresh_hunk.new_start == 18
+    assert refresh_hunk.old_count == 4
+    assert refresh_hunk.new_count == 12
+    assert refresh_hunk.lines.len() == 13
+    assert refresh_hunk.lines[0].kind == "context"
+    assert refresh_hunk.lines[1].kind == "remove"
+    assert refresh_hunk.lines[1].line_number.old == .Some(19)
+    assert refresh_hunk.lines[2].kind == "add"
+    assert refresh_hunk.lines[2].line_number.new == .Some(19)
+
+    // The stored raw diff round-trips through the parser.
+    let reparsed = dad.diff.parse_diff(bundle.snapshot.raw_diff)
+    assert reparsed.len() == 6
+    assert reparsed[0].hunks[0].content_hash == refresh_hunk.content_hash
+    assert reparsed[5].hunks[0].lines.len() == 5
+
+    // Every hunk content hash matches the TypeScript `hashHunkLines` reference byte for byte.
+    let hashes: Vec<str> = []
+    for f in bundle.snapshot.files {
+        hashes.push(f.hunks[0].content_hash.clone())
+    }
+    assert hashes[0] == "e6ad57afc558"
+    assert hashes[1] == "07b782fbba45"
+    assert hashes[2] == "89f5034f2767"
+    assert hashes[3] == "a84bc34d9b24"
+    assert hashes[4] == "8771649b2760"
+    assert hashes[5] == "899e894c2895"
+    let rehash: u64 = 0
+    for f in reparsed {
+        if f.hunks[0].content_hash == hashes[rehash] {
+            rehash += 1
+        }
+    }
+    assert rehash == 6
+
+    assert bundle.snapshot.commits.len() == 2
+    assert bundle.snapshot.checks.len() == 3
+    assert bundle.snapshot.checks[0].name == "typecheck"
+    assert bundle.snapshot.checks[1].conclusion == .Some("success")
+    assert bundle.snapshot.comments.len() == 2
+    assert bundle.snapshot.comments[0].id == 101
+    assert bundle.snapshot.comments[0].author == "alex"
+    assert bundle.snapshot.comments[0].line == .Some(26)
+    assert bundle.snapshot.comments[0].side == .Some("RIGHT")
+    assert bundle.snapshot.comments[1].id == 102
+    assert bundle.snapshot.reviews.len() == 1
+    assert bundle.snapshot.reviews[0].state == "COMMENTED"
+    assert bundle.snapshot.resolution_by_comment_id.lookup("101").is_some()
+    assert bundle.snapshot.resolution_by_comment_id.lookup("102").is_some()
+
+    assert bundle.review.head == pr.head_sha
+    assert bundle.review.score == 2
+    assert bundle.review.impact.level == 4
+    assert bundle.review.impact.band == "high"
+    assert bundle.review.impact.by == "signals"
+    assert bundle.review.impact.reasons.len() == 2
+    assert bundle.review.impact.reasons[0].signal == "auth/session"
+    assert bundle.review.sources.len() == 2
+    assert bundle.review.effort == .None
+
+    assert bundle.story.verdict == "risky"
+    assert bundle.story.pr_title == pr.title
+    assert bundle.story.narrated_sha == pr.head_sha
+    assert bundle.story.chapters.len() == 4
+    assert bundle.story.chapters[0].id == "ch-refresh-rotation"
+    assert bundle.story.chapters[0].key == "5db16a10e8ef"
+    assert bundle.story.chapters[0].risk == "high"
+    assert bundle.story.chapters[0].hunks.len() == 2
+    assert bundle.story.chapters[0].hunks[0].anchor.file == "src/sessions/refresh.ts"
+    assert bundle.story.chapters[1].id == "ch-pkce-verifier"
+    assert bundle.story.chapters[1].key == "4ac860e63335"
+    assert bundle.story.chapters[1].risk == "medium"
+    assert bundle.story.chapters[2].id == "ch-audit-prune"
+    assert bundle.story.chapters[2].key == "3b773dbe04ea"
+    assert bundle.story.chapters[3].id == "ch-lockfile-mechanical"
+    assert bundle.story.chapters[3].key == "1380912d3bb1"
+    assert bundle.story.chapters[3].suppress == .Some(true)
+
+    assert bundle.recap.state_of_play.done.len() == 3
+    assert bundle.recap.state_of_play.wip.len() == 2
+    assert bundle.recap.state_of_play.not_started.len() == 1
+    assert bundle.recap.decisions.len() == 2
+    assert bundle.recap.decisions[0].source.source_type == "issue"
+    assert bundle.recap.decisions[0].source.ref_str == "#389"
+    assert bundle.recap.blockers.len() == 1
+    assert bundle.recap.blockers[0].blocker_type == "review-question"
+    assert bundle.recap.mental_model.core_files.len() == 3
+    assert bundle.recap.how_to_help.len() == 2
+}
+
+test "demo bundle: findings keep the TS order, fingerprints and escalation" {
+    let bundle = build_demo_bundle(false)
+    let findings = bundle.review.findings
+    assert findings.len() == 4
+    assert findings[0].priority == "P0"
+    assert findings[0].finding_type == "logic"
+    assert findings[0].fingerprint == "123da385504b"
+    assert findings[0].path == "src/sessions/refresh.ts"
+    assert findings[0].line == .Some(26)
+    assert findings[0].lens == "edge-cases"
+    assert findings[0].was == .None
+
+    assert findings[1].priority == "P1"
+    assert findings[1].path == "src/oauth/pkce.ts"
+    assert findings[1].fingerprint == "fdc1118c9429"
+    assert findings[2].priority == "P2"
+    assert findings[2].fingerprint == "9a9385eb4c46"
+    assert findings[2].was == .Some("P1")
+    assert findings[3].priority == "P2"
+    assert findings[3].fingerprint == "a139e906e515"
+    assert findings[3].line == .None
+
+    let escalated = build_demo_bundle(true)
+    assert escalated.review.findings.len() == 5
+    let extra = escalated.review.findings[4]
+    assert extra.priority == "P1"
+    assert extra.finding_type == "logic"
+    assert extra.path == "pnpm-lock.yaml"
+    assert extra.line == .Some(412)
+    assert extra.title == "Integrity mismatch risk on lockfile bump"
+    assert extra.fingerprint == "597182e84eb1"
+    // The first four findings are unchanged by escalation.
+    assert escalated.review.findings[0].fingerprint == "123da385504b"
+}
+
+test "demo bundle: traces expose verified prompts only for display" {
+    let bundle = build_demo_bundle(false)
+    assert bundle.traces.len() == 1
+    let session = bundle.traces[0]
+    assert session.session_id == "sess-demo-412"
+    assert session.agent == "claude"
+    assert session.started_at == "2026-12-24T12:45:00.000Z"
+    assert session.ended_at == .Some("2026-12-24T14:12:00.000Z")
+    assert session.prompts.len() == 3
+    assert session.prompts[0].verified
+    assert session.prompts[1].verified
+    assert session.prompts[1].truncated == .Some(false)
+    assert !session.prompts[2].verified
+    let verified_count: u64 = 0
+    for p in session.prompts {
+        if p.verified {
+            verified_count += 1
+        }
+    }
+    assert verified_count == 2
+}
+
+test "demo simulated events list the five live sync scenarios" {
+    let events = demo_simulated_events()
+    assert events.len() == 5
+    assert events[0].kind == "comment"
+    assert events[0].label.contains("#101")
+    assert events[1].kind == "checks"
+    assert events[1].summary.contains("concurrent refresh race")
+    assert events[2].kind == "push"
+    assert events[2].label.contains("New head push")
+    assert events[3].kind == "sync-error"
+    assert events[3].summary.contains("503")
+    assert events[4].kind == "sync"
+}
+
+// --- Local traces ---
+
+test "trace: collapse_ws collapses runs and trims" {
+    assert dad.trace.collapse_ws("  hello \n\t world  ") == "hello world"
+    assert dad.trace.collapse_ws("") == ""
+    assert dad.trace.collapse_ws("one") == "one"
+}
+
+test "trace: parse_session_transcript reads claude, pi and codex shapes" {
+    let raw = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"fix the refresh  race\"}]},\"sessionId\":\"sess-a\",\"timestamp\":\"2026-12-24T12:45:00.000Z\",\"cwd\":\"/work/authkit-node\",\"gitBranch\":\"feat/refresh-rotation\"}\n{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":\"sure\"},\"timestamp\":\"2026-12-24T12:46:00.000Z\"}\n{\"role\":\"user\",\"content\":\"now add pkce\",\"timestamp\":\"2026-12-24T13:00:00.000Z\"}\n"
+    let parsed = dad.trace.parse_session_transcript(raw)
+    assert parsed.session_id == .Some("sess-a")
+    assert parsed.cwd == .Some("/work/authkit-node")
+    assert parsed.started_at == "2026-12-24T12:45:00.000Z"
+    assert parsed.ended_at == "2026-12-24T13:00:00.000Z"
+    assert parsed.prompts.len() == 2
+    assert parsed.prompts[0].text == "fix the refresh race"
+    assert parsed.prompts[0].verified
+    assert parsed.prompts[0].truncated == .None
+    assert parsed.prompts[1].text == "now add pkce"
+    assert parsed.prompts[1].verified
+}
+
+test "trace: session id falls back to the type/session entry and slash commands are skipped" {
+    let raw = "{\"type\":\"session\",\"id\":\"sess-b\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n{\"role\":\"user\",\"content\":\"/help\"}\n{\"role\":\"user\",\"content\":\"\"}\n"
+    let parsed = dad.trace.parse_session_transcript(raw)
+    assert parsed.session_id == .Some("sess-b")
+    assert parsed.prompts.len() == 0
+}
+
+test "trace: unverified and truncated prompts are flagged" {
+    let long = std.text.repeat("a", 300)
+    let raw = "{\"role\":\"user\",\"content\":\"${long}\"}"
+    let parsed = dad.trace.parse_session_transcript(raw)
+    assert parsed.prompts.len() == 1
+    assert parsed.prompts[0].truncated == .Some(true)
+    assert parsed.prompts[0].text.len() == 280
+    // The truncated slice is still a verbatim prefix of the transcript.
+    assert parsed.prompts[0].verified
+    assert !dad.trace.verify_prompt_in_transcript("not in the transcript", raw)
+}
+
+test "trace: duplicate prompts collapse and prompts are capped" {
+    let raw = "{\"role\":\"user\",\"content\":\"same prompt\"}\n{\"role\":\"user\",\"content\":\"same   prompt\"}\n"
+    let parsed = dad.trace.parse_session_transcript(raw)
+    assert parsed.prompts.len() == 1
+}
+
+test "trace: scan_local_traces returns nothing when no roots exist" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-trace-empty-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.sys.EnvMap.from([("HOME", tmp.path())])?
+        provide { std.sys.Env.Fixed(move base) } {
+            let sessions = dad.trace.scan_local_traces("/work/authkit-node", 5)
+            assert sessions.len() == 0
+        }
+    }
+}
+
+test "trace: scan_local_traces skips filesystem work for a zero cap" {
+    provide { std.sys.Host } {
+        let sessions = dad.trace.scan_local_traces("/work/authkit-node", 0)
+        assert sessions.len() == 0
+    }
+}
+
+test "trace: scan_local_traces finds sessions and prefers the matching cwd" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dad-trace-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let home = tmp.path()
+
+        let claude_dir = std.path.join(home.clone(), ".claude/projects/-work-authkit-node")
+        std.sys.Fs.make_dir_all(claude_dir.clone())?
+        std.sys.write_text(
+            std.path.join(claude_dir.clone(), "sess-a.jsonl"),
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"harden refresh rotation\"},\"sessionId\":\"sess-a\",\"timestamp\":\"2026-12-24T12:45:00.000Z\",\"cwd\":\"/work/authkit-node\"}\n",
+        )?
+
+        let pi_dir = std.path.join(home.clone(), ".pi/agent/sessions")
+        std.sys.Fs.make_dir_all(pi_dir.clone())?
+        std.sys.write_text(
+            std.path.join(pi_dir.clone(), "sess-b.jsonl"),
+            "{\"role\":\"user\",\"content\":\"unrelated work\",\"sessionId\":\"sess-b\",\"timestamp\":\"2026-12-25T09:00:00.000Z\",\"cwd\":\"/work/other-repo\"}\n",
+        )?
+        // A transcript with no user prompts contributes nothing.
+        std.sys.write_text(
+            std.path.join(pi_dir.clone(), "sess-c.jsonl"),
+            "{\"role\":\"assistant\",\"content\":\"no prompts here\"}\n",
+        )?
+        // A non-jsonl file is ignored.
+        std.sys.write_text(std.path.join(pi_dir.clone(), "notes.txt"), "ignored\n")?
+
+        let base = std.sys.EnvMap.from([("HOME", home.clone())])?
+        provide { std.sys.Env.Fixed(move base) } {
+            let all = dad.trace.scan_local_traces("/work/authkit-node", 5)
+            assert all.len() == 2
+            assert all[0].session_id == "sess-a"
+            assert all[0].agent == "claude"
+            assert all[0].cwd == .Some("/work/authkit-node")
+            assert all[0].prompts.len() == 1
+            assert all[0].prompts[0].text == "harden refresh rotation"
+            assert all[1].session_id == "sess-b"
+            assert all[1].agent == "pi"
+
+            // The cap keeps the cwd match ahead of the newer unrelated session.
+            let capped = dad.trace.scan_local_traces("/work/authkit-node", 1)
+            assert capped.len() == 1
+            assert capped[0].session_id == "sess-a"
+
+            let unrelated = dad.trace.scan_local_traces("/elsewhere", 5)
+            assert unrelated.len() == 2
+            assert unrelated[0].session_id == "sess-b"
+        }
+    }
+}

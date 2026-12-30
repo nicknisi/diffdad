@@ -66,9 +66,10 @@ const piSnippet = `// Enable in Pi settings.json or package config:
 //
 // Plus agent tool: dad_review (usable in Pi fix loops)
 
-// Or embed the pure Node 22+ review engine directly in-process:
-import { review, impactOf, parseDiff } from '@diffdad/tui/review-engine';
-import { DadMcpServer } from '@diffdad/tui/mcp';`;
+// Or script the native binary directly with structured JSON:
+//   dad local --json --no-ai
+//   dad owner/repo#123 --comment --min-score 4
+//   dad mcp --allow-github-writes`;
 ---
 
 <section id="ecosystem" class="scroll-mt-20 py-16 md:py-24">
@@ -78,7 +79,7 @@ import { DadMcpServer } from '@diffdad/tui/mcp';`;
         Built for your terminal, your agents, and CI.
       </h2>
       <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
-        Because the entire stack runs on pure Node 22+ ESM with zero daemon or web framework overhead, the exact same engine serves humans in the TUI, coding agents over MCP or Pi, and automated GitHub Actions workflows.
+        Because the entire stack compiles to a single native Blood binary with zero runtime or daemon overhead, the exact same engine serves humans in the TUI, coding agents over MCP or Pi, and automated GitHub Actions workflows.
       </p>
     </div>
 
@@ -122,7 +123,7 @@ import { DadMcpServer } from '@diffdad/tui/mcp';`;
           data-eco-tab="pi"
           class="rounded-lg px-4 py-2 text-sm font-medium transition-colors cursor-pointer border bg-card text-ink-2 border-line hover:text-ink hover:bg-bg-2"
         >
-          Pi Extension &amp; Node API
+          Pi Extension &amp; CLI Automation
         </button>
       </div>
 
@@ -258,10 +259,10 @@ import { DadMcpServer } from '@diffdad/tui/mcp';`;
         <div class="grid grid-cols-1 lg:grid-cols-[1fr_1.15fr] gap-8 lg:gap-10 items-start">
           <div class="min-w-0">
             <h3 class="font-serif text-[28px] font-semibold leading-[1.15] tracking-[-0.02em] m-0 mb-3">
-              Native Pi extension and embeddable pure-Node review core.
+              Zero-dependency Pi extension backed by the native binary.
             </h3>
             <p class="text-[15.5px] text-ink-2 leading-[1.6] m-0 mb-5">
-              Because <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">@diffdad/tui</code> ships compiled Node 22+ ESM modules with zero Bun APIs and zero web frameworks, it loads directly inside Pi and embeds cleanly in other Node tools.
+              <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">@diffdad/tui</code> ships a lightweight TypeScript shim for Pi that delegates directly to the native <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">dad</code> binary with zero external dependencies.
             </p>
             <dl class="m-0 flex flex-col gap-4 border-t border-line pt-5">
               <div>
@@ -271,9 +272,9 @@ import { DadMcpServer } from '@diffdad/tui/mcp';`;
                 </dd>
               </div>
               <div>
-                <dt class="font-semibold text-[15px] text-ink mb-1">Direct subpath exports</dt>
+                <dt class="font-semibold text-[15px] text-ink mb-1">Scriptable JSON, Markdown, and stdio MCP</dt>
                 <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
-                  Import <code class="font-mono text-xs">@diffdad/tui/review-engine</code> for the host-free 3-lens + verifier core, <code class="font-mono text-xs">@diffdad/tui/mcp</code> for programmatic MCP hosting, or <code class="font-mono text-xs">@diffdad/tui/pi</code> for Pi registration.
+                  Drive <code class="font-mono text-xs">dad --json</code>, <code class="font-mono text-xs">dad --comment --state</code>, or <code class="font-mono text-xs">dad mcp</code> from any language, agent harness, or CI pipeline, or load <code class="font-mono text-xs">@diffdad/tui/pi</code> directly inside Pi.
                 </dd>
               </div>
             </dl>
@@ -281,8 +282,8 @@ import { DadMcpServer } from '@diffdad/tui/mcp';`;
 
           <div class="code-panel p-5 md:p-6 overflow-x-auto">
             <div class="flex items-center justify-between gap-2 pb-3 mb-4 border-b border-white/10 text-xs text-[#93a3bd]">
-              <span>Pi extension &amp; Node 22+ imports</span>
-              <span>ESM &middot; zero Bun APIs</span>
+              <span>Pi extension &amp; native CLI</span>
+              <span>Native Blood binary &middot; zero runtime</span>
             </div>
             <pre class="m-0 text-[13px] leading-[1.66] text-[#e6ecf5] font-mono"><code>{piSnippet}</code></pre>
           </div>

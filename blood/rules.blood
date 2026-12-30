@@ -1,0 +1,1115 @@
+namespace dad.rules
+
+// Repository guideline ("rules") discovery, ported from packages/tui/src/review-engine/rules.ts.
+//
+// The TypeScript engine resolves a rich per-file model (prose, docs, filters, cascading
+// `.greptile/` settings). This port keeps the parts the review pipeline actually needs:
+// which files are guidelines, how their glob scopes resolve, the rules/prose that apply to a
+// changed path, the prompt block they render into, and the deterministic forbidden-call
+// pre-matcher.
+
+pub struct RepoRule {
+    pub id: str
+    pub text: str
+    pub source: str
+    // Empty means "applies everywhere"; otherwise posix globs relative to the repo root,
+    // a leading `!` excludes.
+    pub scope: Vec<str>
+    // Backtick-wrapped identifiers appearing in a prohibition clause, lower-cased never.
+    pub forbid: Vec<str>
+}
+
+pub struct LoadedRules {
+    pub rules: Vec<RepoRule>
+    pub sources: Vec<str>
+    pub prompt_block: str
+}
+
+@derive(std.Json)
+priv struct GreptileRuleEntry {
+    rule: str
+    enabled: bool = true
+    id: Option<str> = .None
+    scope: Option<Vec<str>> = .None
+}
+
+@derive(std.Json)
+priv struct GreptileConfigFile {
+    rules: Vec<GreptileRuleEntry> = []
+    instructions: Option<str> = .None
+}
+
+/// Single source of truth for guideline file glob patterns so working-tree edits cannot
+/// tamper with base-ref review rules.
+pub fn claude_disallowed_guideline_patterns() -> Vec<str> {
+    let patterns: Vec<str> = [
+        "AGENTS.md",
+        "**/AGENTS.md",
+        "CLAUDE.md",
+        "**/CLAUDE.md",
+        "REVIEW.md",
+        "**/REVIEW.md",
+        "BUGBOT.md",
+        "**/BUGBOT.md",
+        "greptile.json",
+        "**/greptile.json",
+        ".greptile/**",
+        "**/.greptile/**",
+        ".coderabbit.yaml",
+        ".coderabbit.yml",
+        ".cursor/BUGBOT.md",
+        ".claude/rules/**",
+        ".github/instructions/**",
+        ".github/copilot-instructions.md",
+    ]
+    patterns
+}
+
+pub fn empty_rules() -> LoadedRules {
+    LoadedRules { rules: [], sources: [], prompt_block: "" }
+}
+
+// --- small byte helpers ---
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ident_byte(b) || b == '\''
+}
+
+priv fn is_markdown_path(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.ends_with(".md") || lower.ends_with(".mdx") || lower.ends_with(".markdown")
+}
+
+// --- path helpers ---
+
+priv fn strip_relative_prefix(raw: str) -> str {
+    let s = raw.clone()
+    loop {
+        if s.starts_with("./") {
+            s = s[2..].clone()
+        } else if s.starts_with("/") {
+            s = s[1..].clone()
+        } else {
+            break
+        }
+    }
+    s
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0 {
+        return ""
+    }
+    let last = parts[parts.len() - 1]
+    last.clone()
+}
+
+priv fn dirname(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() <= 1 {
+        return ""
+    }
+    let keep: Vec<str> = []
+    let limit = parts.len() - 1
+    for i in 0..limit {
+        let seg = parts[i]
+        if seg.len() > 0 {
+            keep.push(seg.clone())
+        }
+    }
+    std.text.join(keep, "/")
+}
+
+priv fn normalize_posix(path: str) -> str {
+    let parts = path.split("/")
+    let stack: Vec<str> = []
+    for part in parts {
+        if part.len() == 0 || part == "." {
+            continue
+        }
+        if part == ".." {
+            if stack.len() > 0 {
+                let _ = try stack.pop()
+            } else {
+                stack.push("..")
+            }
+            continue
+        }
+        stack.push(part.clone())
+    }
+    std.text.join(stack, "/")
+}
+
+// --- guideline detection ---
+
+/// Case-insensitive check for repository guideline/rule files that must be read from the base
+/// ref rather than the untrusted working tree.
+pub fn is_guideline_file(rel_path: str) -> bool {
+    let normalized = std.text.ascii_lower_str(strip_relative_prefix(rel_path.replace("\\", "/")))
+    if normalized.len() == 0 {
+        return false
+    }
+    let base = basename(normalized.clone())
+    if base == "agents.md" || base == "claude.md" || base == "review.md" || base == "bugbot.md" {
+        return true
+    }
+    if base == "greptile.json" {
+        return true
+    }
+    if normalized.starts_with(".greptile/") || normalized.contains("/.greptile/") {
+        return true
+    }
+    if normalized == ".coderabbit.yaml" || normalized == ".coderabbit.yml" {
+        return true
+    }
+    if normalized == ".cursor/bugbot.md" {
+        return true
+    }
+    if normalized.starts_with(".claude/rules/") {
+        return true
+    }
+    if normalized.starts_with(".github/instructions/") {
+        return true
+    }
+    if normalized == ".github/copilot-instructions.md" {
+        return true
+    }
+    false
+}
+
+// --- glob matching ---
+
+priv fn wildcard_match(pattern: str, name: str) -> bool {
+    let pb: [u8] = pattern
+    let nb: [u8] = name
+    let pi: u64 = 0
+    let ni: u64 = 0
+    let star_pi: i64 = -1
+    let star_ni: u64 = 0
+    while ni < nb.len() {
+        let literal = pi < pb.len() && (pb[pi] == nb[ni] || pb[pi] == '?')
+        if literal {
+            pi = pi + 1
+            ni = ni + 1
+            continue
+        }
+        if pi < pb.len() && pb[pi] == '*' {
+            star_pi = pi.to_i64()
+            star_ni = ni
+            pi = pi + 1
+            continue
+        }
+        if star_pi >= 0 {
+            let sp = star_pi.to_u64()
+            star_ni = star_ni + 1
+            pi = sp + 1
+            ni = star_ni
+            continue
+        }
+        return false
+    }
+    while pi < pb.len() && pb[pi] == '*' {
+        pi = pi + 1
+    }
+    pi == pb.len()
+}
+
+priv fn segment_match(pattern: Vec<str>, pi: u64, parts: Vec<str>, si: u64) -> bool {
+    if pi >= pattern.len() {
+        return si >= parts.len()
+    }
+    let seg_pattern = pattern[pi]
+    if seg_pattern == "**" {
+        let k = si
+        while k <= parts.len() {
+            if segment_match(pattern, pi + 1, parts, k) {
+                return true
+            }
+            k = k + 1
+        }
+        return false
+    }
+    if si >= parts.len() {
+        return false
+    }
+    let seg = parts[si]
+    if !wildcard_match(seg_pattern, seg) {
+        return false
+    }
+    segment_match(pattern, pi + 1, parts, si + 1)
+}
+
+priv fn glob_match_exact(pattern: str, path: str) -> bool {
+    let pat = pattern.split("/")
+    let parts = path.split("/")
+    segment_match(pat, 0, parts, 0)
+}
+
+/// Posix-style glob match used for rule scopes: `*` stays inside one segment, `**` spans any
+/// number of segments (including none), and dot-directories are matched like any other segment.
+pub fn glob_match(pattern: str, path: str) -> bool {
+    let pat = strip_relative_prefix(pattern.trim())
+    if pat.len() == 0 {
+        return false
+    }
+    let target = strip_relative_prefix(path.trim())
+    if glob_match_exact(pat.clone(), target.clone()) {
+        return true
+    }
+    if pat.contains("/**/") && glob_match_exact(pat.replace("/**/", "/"), target.clone()) {
+        return true
+    }
+    if pat.starts_with("**/") && glob_match_exact(pat[3..].clone(), target.clone()) {
+        return true
+    }
+    false
+}
+
+/// True when a path is in a scope: it matches a positive pattern (or there are none) and no
+/// `!` pattern.
+pub fn in_scope(path: str, scope: Vec<str>) -> bool {
+    if scope.len() == 0 {
+        return true
+    }
+    for pattern in scope {
+        if pattern.starts_with("!") && glob_match(pattern[1..].clone(), path) {
+            return false
+        }
+    }
+    let positives: u64 = 0
+    for pattern in scope {
+        if pattern.starts_with("!") {
+            continue
+        }
+        positives = positives + 1
+        if glob_match(pattern, path) {
+            return true
+        }
+    }
+    positives == 0
+}
+
+// --- markdown @imports ---
+
+priv fn is_import_terminator(b: u8) -> bool {
+    is_space_byte(b) || b == '`' || b == '"' || b == '\'' || b == ')' || b == ']' || b == '<' || b == '>'
+        || b == ',' || b == ';' || b == ':' || b == '!' || b == '?'
+}
+
+priv fn extract_markdown_imports(text: str, importing_path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let dir = dirname(importing_path.clone())
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != '@' {
+            i = i + 1
+            continue
+        }
+        let prev_ok = i == 0 || is_space_byte(bytes[i - 1]) || bytes[i - 1] == '(' || bytes[i - 1] == '['
+        if !prev_ok {
+            i = i + 1
+            continue
+        }
+        let start = i + 1
+        let j = start
+        while j < bytes.len() && !is_import_terminator(bytes[j]) {
+            j = j + 1
+        }
+        let target = text[start..j].clone()
+        i = j
+        if !std.text.ascii_lower_str(target.clone()).ends_with(".md") {
+            continue
+        }
+        if target.starts_with("/") || target.starts_with("\\") || target.starts_with("~") {
+            continue
+        }
+        if target.contains("\\") || target.contains("://") {
+            continue
+        }
+        let joined = if dir.len() == 0 { target.clone() } else { "${dir}/${target}" }
+        let resolved = normalize_posix(joined)
+        if resolved.len() == 0 || resolved == "." || resolved == ".." || resolved.starts_with("../") {
+            continue
+        }
+        if resolved.starts_with("/") || resolved == importing_path {
+            continue
+        }
+        if seen.contains(resolved.clone()) {
+            continue
+        }
+        seen.insert(resolved.clone())
+        out.push(resolved)
+    }
+    out
+}
+
+priv fn is_import_only_line(line: str) -> bool {
+    if !line.starts_with("@") || line.contains(" ") || line.contains("\t") {
+        return false
+    }
+    std.text.ascii_lower_str(line.clone()).ends_with(".md")
+}
+
+priv fn is_pointer_only_guide(trimmed: str) -> bool {
+    if trimmed.len() == 0 {
+        return false
+    }
+    if !trimmed.contains(" ") && !trimmed.contains("\n") && !trimmed.contains("\t") {
+        let candidate = trimmed.clone()
+        if candidate.starts_with("@") {
+            candidate = candidate[1..].clone()
+        }
+        let low = std.text.ascii_lower_str(basename(candidate))
+        if low == "agents.md" || low == "claude.md" || low == "review.md" || low == "bugbot.md" {
+            return true
+        }
+    }
+    let any = false
+    for line in trimmed.lines() {
+        let item = std.text.trim(line)
+        if item.len() == 0 {
+            continue
+        }
+        any = true
+        if !is_import_only_line(item) {
+            return false
+        }
+    }
+    any
+}
+
+// --- frontmatter ---
+
+priv fn strip_quotes(raw: str) -> str {
+    let s = raw.clone()
+    loop {
+        if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") {
+            s = s[1..s.len() - 1].clone()
+        } else if s.len() >= 2 && s.starts_with("'") && s.ends_with("'") {
+            s = s[1..s.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    s
+}
+
+/// Split a comma-separated glob list, keeping `{a,b}` brace groups together.
+priv fn split_comma_globs(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = raw
+    let current = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '{' {
+            depth = depth + 1
+        } else if b == '}' && depth > 0 {
+            depth = depth - 1
+        }
+        if b == ',' && depth == 0 {
+            let text = (try current.to_str()).ok() ?? ""
+            let item = strip_quotes(std.text.trim(text))
+            if item.len() > 0 {
+                out.push(item)
+            }
+            current = std.bytes.Bytes.new()
+        } else {
+            current.push_byte(b)
+        }
+    }
+    let text = (try current.to_str()).ok() ?? ""
+    let item = strip_quotes(std.text.trim(text))
+    if item.len() > 0 {
+        out.push(item)
+    }
+    out
+}
+
+priv fn strip_list_marker(line: str) -> str {
+    if line.starts_with("- ") || line.starts_with("* ") {
+        return std.text.trim(line[2..].clone())
+    }
+    line.clone()
+}
+
+/// Split YAML-ish frontmatter into (scope globs, body). A file without frontmatter keeps its
+/// whole text as body and has an empty scope.
+priv fn parse_frontmatter(text: str) -> (Vec<str>, str) {
+    if !text.starts_with("---") {
+        return ([], text.clone())
+    }
+    let lines: Vec<str> = []
+    for line in text.lines() {
+        lines.push(line.clone())
+    }
+    if lines.len() == 0 {
+        return ([], text.clone())
+    }
+    let close: i64 = -1
+    let i: u64 = 1
+    while i < lines.len() {
+        if std.text.trim(lines[i].clone()) == "---" {
+            close = i.to_i64()
+            break
+        }
+        i = i + 1
+    }
+    if close < 0 {
+        return ([], text.clone())
+    }
+    let end = close.to_u64()
+    let scope: Vec<str> = []
+    let collecting = false
+    let li: u64 = 1
+    while li < end {
+        let raw = lines[li]
+        let trimmed = std.text.trim(raw.clone())
+        if trimmed.len() == 0 {
+            li = li + 1
+            continue
+        }
+        let indented = raw.len() > 0 && (raw.byte(0) == ' ' || raw.byte(0) == '\t')
+        if indented && collecting {
+            let item = strip_list_marker(trimmed)
+            for glob in split_comma_globs(item) {
+                scope.push(glob.clone())
+            }
+            li = li + 1
+            continue
+        }
+        collecting = false
+        let colon_opt = (try trimmed.find(":")).ok()
+        let .Some(colon) = colon_opt else {
+            li = li + 1
+            continue
+        }
+        let key = std.text.ascii_lower_str(std.text.trim(trimmed[..colon].clone()))
+        if key != "paths" && key != "applyto" {
+            li = li + 1
+            continue
+        }
+        let rest = std.text.trim(trimmed[colon + 1..].clone())
+        if rest.len() == 0 {
+            collecting = true
+            li = li + 1
+            continue
+        }
+        let value = rest.clone()
+        if value.starts_with("[") {
+            value = std.text.trim(value[1..].clone())
+            if value.ends_with("]") {
+                value = std.text.trim(value[..value.len() - 1].clone())
+            }
+        }
+        for glob in split_comma_globs(value) {
+            scope.push(glob.clone())
+        }
+        li = li + 1
+    }
+    let body_lines: Vec<str> = []
+    let bi = end + 1
+    while bi < lines.len() {
+        body_lines.push(lines[bi].clone())
+        bi = bi + 1
+    }
+    (scope, std.text.trim(std.text.join(body_lines, "\n")))
+}
+
+// --- forbidden symbol extraction ---
+
+priv fn find_word(hay: str, needle: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let found = (try hay.find_from(needle, from)).ok()
+        let .Some(idx) = found else { return false }
+        let before_ok = idx == 0 || !is_word_byte(hay.byte(idx - 1))
+        let after = idx + needle.len()
+        let after_ok = after >= hay.len() || !is_word_byte(hay.byte(after))
+        if before_ok && after_ok {
+            return true
+        }
+        from = idx + 1
+    }
+}
+
+priv fn contains_prohibition(clause: str) -> bool {
+    let lower = std.text.ascii_lower_str(clause)
+    let markers: Vec<str> = [
+        "never",
+        "don't",
+        "don’t",
+        "do not",
+        "must not",
+        "mustn't",
+        "mustn’t",
+        "should not",
+        "shouldn't",
+        "shouldn’t",
+        "avoid",
+        "forbid",
+        "forbidden",
+        "ban",
+        "banned",
+        "prohibit",
+        "prohibited",
+        "disallow",
+        "disallowed",
+        "no raw",
+    ]
+    for marker in markers {
+        if find_word(lower, marker) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn positive_before(before: str) -> bool {
+    let lower = std.text.trim_end(std.text.ascii_lower_str(before))
+    let verbs: Vec<str> = ["use", "prefer", "switch to", "replace with", "call"]
+    for verb in verbs {
+        if lower.ends_with(verb) {
+            let idx = lower.len() - verb.len()
+            if idx == 0 || !is_word_byte(lower.byte(idx - 1)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn negated_before(before: str) -> bool {
+    let lower = std.text.trim_end(std.text.ascii_lower_str(before))
+    let markers: Vec<str> = [
+        "never",
+        "don't",
+        "don’t",
+        "do not",
+        "must not",
+        "mustn't",
+        "mustn’t",
+        "should not",
+        "shouldn't",
+        "shouldn’t",
+        "avoid",
+        "not",
+    ]
+    for marker in markers {
+        if find_word(lower, marker) {
+            return true
+        }
+    }
+    false
+}
+
+/// Split a rule line into clauses at `; ` and `. ` boundaries (mirrors `/[;\s]+/` handling so
+/// dotted identifiers such as `db.rawQuery` stay whole).
+priv fn split_clauses(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = line
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if (b == ';' || b == '.') && i + 1 < bytes.len() && is_space_byte(bytes[i + 1]) {
+            out.push(line[start..i].clone())
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start <= bytes.len() {
+        out.push(line[start..].clone())
+    }
+    out
+}
+
+priv fn ident_token_ok(token: str) -> bool {
+    let bytes: [u8] = token
+    if bytes.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    if bytes[0] == '.' {
+        i = 1
+        if i >= bytes.len() {
+            return false
+        }
+    }
+    let at_segment_start = true
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '.' {
+            if at_segment_start {
+                return false
+            }
+            at_segment_start = true
+            i = i + 1
+            continue
+        }
+        if at_segment_start {
+            if !is_ident_start(b) {
+                return false
+            }
+            at_segment_start = false
+        } else if !is_ident_byte(b) {
+            return false
+        }
+        i = i + 1
+    }
+    !at_segment_start
+}
+
+priv fn strip_empty_call(token: str) -> str {
+    let trimmed = std.text.trim(token)
+    if trimmed.ends_with("()") {
+        return std.text.trim(trimmed[..trimmed.len() - 2].clone())
+    }
+    trimmed
+}
+
+/// Backtick-wrapped identifiers from prohibition clauses in a line of rule/prose text.
+pub fn extract_forbidden_symbols(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for clause in split_clauses(text) {
+        if !contains_prohibition(clause.clone()) {
+            continue
+        }
+        let bytes: [u8] = clause
+        let i: u64 = 0
+        while i < bytes.len() {
+            if bytes[i] != '`' {
+                i = i + 1
+                continue
+            }
+            let start = i + 1
+            let j = start
+            while j < bytes.len() && bytes[j] != '`' {
+                j = j + 1
+            }
+            if j >= bytes.len() {
+                i = j
+                continue
+            }
+            let token = strip_empty_call(clause[start..j].clone())
+            let open = i
+            i = j + 1
+            if token.len() < 3 || !ident_token_ok(token.clone()) {
+                continue
+            }
+            let before = clause[..open].clone()
+            if positive_before(before.clone()) && !negated_before(before.clone()) {
+                continue
+            }
+            if seen.insert(token.clone()) {
+                out.push(token)
+            }
+        }
+    }
+    out
+}
+
+// --- rule assembly ---
+
+/// A `.greptile/` folder is read at the directory that holds it, so its files scope to that
+/// directory rather than to the config folder itself.
+priv fn greptile_scope(path: str) -> Vec<str> {
+    let parts = path.split("/")
+    let keep: Vec<str> = []
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg == ".greptile" {
+            break
+        }
+        keep.push(seg.clone())
+    }
+    if keep.len() == 0 {
+        return []
+    }
+    let dir = std.text.join(keep, "/")
+    let scope: Vec<str> = ["${dir}/**"]
+    scope
+}
+
+priv fn dir_scope(path: str) -> Vec<str> {
+    let dir = dirname(path)
+    if dir.len() == 0 {
+        return []
+    }
+    let scope: Vec<str> = ["${dir}/**"]
+    scope
+}
+
+priv fn push_prose_rule(mut all: Vec<RepoRule>, mut seen: Set<str>, source: str, text: str, scope: Vec<str>) {
+    if text.len() == 0 || seen.contains(text.clone()) {
+        return
+    }
+    seen.insert(text.clone())
+    all.push(RepoRule {
+        id: source.clone()
+        text: text.clone()
+        source: source.clone()
+        scope: scope.clone()
+        forbid: extract_forbidden_symbols(text.clone())
+    })
+}
+
+priv fn add_past_review_rules(mut all: Vec<RepoRule>, source: str, text: str, scope: Vec<str>) {
+    let in_section = false
+    let index: u64 = 0
+    for line in text.lines() {
+        let trimmed = std.text.trim(line)
+        let lower = std.text.ascii_lower_str(trimmed.clone())
+        if lower.starts_with("## ") {
+            let heading = std.text.ascii_lower_str(std.text.trim(trimmed[3..].clone()))
+            if heading == "from past reviews" {
+                in_section = true
+            } else {
+                in_section = false
+            }
+            continue
+        }
+        if lower.starts_with("# ") || lower.starts_with("## ") {
+            in_section = false
+            continue
+        }
+        if !in_section {
+            continue
+        }
+        if !trimmed.starts_with("- ") && !trimmed.starts_with("* ") {
+            continue
+        }
+        let bullet = std.text.trim(trimmed[2..].clone())
+        if bullet.len() == 0 {
+            continue
+        }
+        index = index + 1
+        all.push(RepoRule {
+            id: "${source}#past-${index}"
+            text: bullet.clone()
+            source: source.clone()
+            scope: scope.clone()
+            forbid: extract_forbidden_symbols(bullet.clone())
+        })
+    }
+}
+
+priv fn add_config_rules(mut all: Vec<RepoRule>, path: str, text: str) {
+    let decoded = (try std.json.decode<GreptileConfigFile>(text)).ok()
+    let .Some(cfg) = decoded else { return }
+    if cfg.instructions is .Some(instructions) {
+        let body = std.text.trim(instructions)
+        if body.len() > 0 {
+            all.push(RepoRule {
+                id: path.clone()
+                text: body.clone()
+                source: path.clone()
+                scope: []
+                forbid: extract_forbidden_symbols(body.clone())
+            })
+        }
+    }
+    let index: u64 = 0
+    for entry in cfg.rules {
+        index = index + 1
+        if !entry.enabled {
+            continue
+        }
+        let body = std.text.trim(entry.rule)
+        if body.len() == 0 {
+            continue
+        }
+        let scope: Vec<str> = entry.scope ?? []
+        let id = entry.id ?? "${path}#rule-${index}"
+        all.push(RepoRule {
+            id: id.clone()
+            text: body.clone()
+            source: path.clone()
+            scope: scope.clone()
+            forbid: extract_forbidden_symbols(body.clone())
+        })
+    }
+}
+
+priv fn rule_applies(rule: RepoRule, changed_paths: Vec<str>) -> bool {
+    if rule.scope.len() == 0 {
+        return true
+    }
+    for path in changed_paths {
+        if in_scope(path, rule.scope) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn render_rule_block(rule: RepoRule) -> str {
+    if rule.text.contains("\n") {
+        return "From ${rule.source}:\n${rule.text}"
+    }
+    "- ${rule.text}"
+}
+
+priv fn record_source(mut sources: Vec<str>, mut seen: Set<str>, source: str) {
+    if seen.contains(source.clone()) {
+        return
+    }
+    seen.insert(source.clone())
+    sources.push(source.clone())
+}
+
+/// Resolve the rules and guidance a changed path set should be reviewed against, from an
+/// in-memory snapshot of repository files (already read from a base ref).
+pub fn parse_rules_from_files(files: Map<str, str>, changed_paths: Vec<str>) -> LoadedRules {
+    let all: Vec<RepoRule> = []
+    let seen_content: Set<str> = Set.new()
+
+    let paths: Vec<str> = []
+    for key in files.keys_view() {
+        let path = key.clone()
+        if is_guideline_file(path.clone()) {
+            paths.push(path)
+        }
+    }
+    paths.sort()
+
+    for path in paths {
+        let raw = files.get_cloned(path.clone())
+        let .Some(text) = raw else { continue }
+        let trimmed = std.text.trim(text.clone())
+        if trimmed.len() == 0 {
+            continue
+        }
+        let lower = std.text.ascii_lower_str(path.clone())
+        let base = basename(lower.clone())
+        let is_config = base == "greptile.json"
+            || lower == ".greptile/config.json"
+            || lower == ".coderabbit.yaml"
+            || lower == ".coderabbit.yml"
+        if is_config {
+            if lower == ".greptile/config.json" || base == "greptile.json" {
+                add_config_rules(mut all, path.clone(), trimmed.clone())
+            }
+            continue
+        }
+
+        let scoped_by_frontmatter = lower.starts_with(".claude/rules/") || lower.starts_with(".github/instructions/")
+        let root_guide = lower == ".cursor/bugbot.md" || lower == ".github/copilot-instructions.md"
+        let resolved: (Vec<str>, str) = if scoped_by_frontmatter {
+            parse_frontmatter(trimmed.clone())
+        } else if root_guide {
+            ([], trimmed.clone())
+        } else if lower.starts_with(".greptile/") || lower.contains("/.greptile/") {
+            (greptile_scope(path.clone()), trimmed.clone())
+        } else {
+            (dir_scope(path.clone()), trimmed.clone())
+        }
+        let scope = resolved.0.clone()
+        let body = resolved.1.clone()
+        if body.len() == 0 {
+            continue
+        }
+
+        if base == "review.md" {
+            add_past_review_rules(mut all, path.clone(), body.clone(), scope.clone())
+        }
+
+        if !is_pointer_only_guide(body.clone()) {
+            push_prose_rule(mut all, mut seen_content, path.clone(), body.clone(), scope.clone())
+        }
+
+        // Expand one level of `@path/to/file.md` imports without recursing into imported files.
+        let imports = extract_markdown_imports(body.clone(), path.clone())
+        for import_path in imports {
+            let imported_raw = files.get_cloned(import_path.clone())
+            let .Some(imported_text) = imported_raw else { continue }
+            let imported = std.text.trim(imported_text.clone())
+            if imported.len() == 0 {
+                continue
+            }
+            push_prose_rule(mut all, mut seen_content, import_path, imported, scope)
+        }
+    }
+
+    let rules: Vec<RepoRule> = []
+    let sources: Vec<str> = []
+    let blocks: Vec<str> = []
+    let seen_sources: Set<str> = Set.new()
+    for rule in all {
+        if !rule_applies(rule, changed_paths) {
+            continue
+        }
+        record_source(mut sources, mut seen_sources, rule.source.clone())
+        blocks.push(render_rule_block(rule.clone()))
+        rules.push(rule.clone())
+    }
+    LoadedRules { rules, sources, prompt_block: std.text.join(blocks, "\n") }
+}
+
+/// Discover guideline files pinned at `base_ref` and resolve what applies to `changed_paths`.
+pub fn load_base_ref_rules(cwd: str, base_ref: str, changed_paths: Vec<str>) -> LoadedRules needs { std.sys.Process } {
+    let files: Map<str, str> = Map.new()
+    let sha_out = (try dad.proc.run_cmd_ok("git", ["rev-parse", "--verify", "${base_ref}^{commit}"], cwd)).ok()
+    let .Some(sha_raw) = sha_out else { return empty_rules() }
+    let sha = std.text.trim(sha_raw)
+    if sha.len() == 0 {
+        return empty_rules()
+    }
+    let tree_args: Vec<str> = ["ls-tree", "-r", "--name-only", sha.clone()]
+    let tree_out = (try dad.proc.run_cmd_ok("git", tree_args, cwd)).ok()
+    let .Some(tree) = tree_out else { return empty_rules() }
+    for line in tree.lines() {
+        let rel = std.text.trim(line)
+        if rel.len() == 0 || !is_guideline_file(rel.clone()) {
+            continue
+        }
+        let show_args: Vec<str> = ["show", "${sha}:${rel}"]
+        let shown = (try dad.proc.run_cmd_ok("git", show_args, cwd)).ok()
+        if shown is .Some(content) {
+            files.insert(rel.clone(), content.clone())
+        }
+    }
+    parse_rules_from_files(files, changed_paths)
+}
+
+// --- deterministic forbidden-call pre-matcher ---
+
+priv fn extract_call_symbols(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] != '(' {
+            i = i + 1
+            continue
+        }
+        let end = i
+        while end > 0 && (bytes[end - 1] == ' ' || bytes[end - 1] == '\t') {
+            end = end - 1
+        }
+        let begin = end
+        while begin > 0 && (is_ident_byte(bytes[begin - 1]) || bytes[begin - 1] == '.') {
+            begin = begin - 1
+        }
+        i = i + 1
+        if begin >= end {
+            continue
+        }
+        let chain = text[begin..end].clone()
+        let candidates: Vec<str> = []
+        if chain.starts_with(".") {
+            let name = chain[1..].clone()
+            if name.len() >= 6 {
+                candidates.push(chain.clone())
+            }
+        } else {
+            candidates.push(chain.clone())
+            let parts = chain.split(".")
+            if parts.len() > 2 {
+                let last = parts[parts.len() - 1]
+                let second_last = parts[parts.len() - 2]
+                candidates.push("${second_last}.${last}")
+            }
+            let method = parts[parts.len() - 1]
+            if method.len() >= 6 {
+                candidates.push(".${method}")
+            }
+        }
+        for candidate in candidates {
+            if seen.insert(candidate.clone()) {
+                out.push(candidate.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn matches_forbidden_symbol(call_symbol: str, forbidden: str) -> bool {
+    if call_symbol == forbidden {
+        return true
+    }
+    if forbidden.starts_with(".") && call_symbol.ends_with(forbidden.clone()) {
+        return true
+    }
+    if call_symbol.starts_with(".") && forbidden.ends_with(call_symbol.clone()) {
+        return true
+    }
+    false
+}
+
+/// Scan added lines in non-markdown diffs for member/method calls matching backtick-wrapped
+/// identifiers in prohibited rules. Tokens mentioned across more than three unrelated sources
+/// are treated as too generic, and at most eight hints are returned.
+pub fn pre_match_forbid_rules(rules: Vec<RepoRule>, files: Vec<dad.DiffFile>) -> Vec<str> {
+    let pairs: Set<str> = Set.new()
+    let counts: Map<str, u64> = Map.new()
+    for rule in rules {
+        let source = rule.source.clone()
+        for forbidden in rule.forbid {
+            let pair = "${forbidden}\t${source}"
+            if pairs.insert(pair.clone()) {
+                let current = counts.get_cloned(forbidden.clone()) ?? 0
+                counts.insert(forbidden.clone(), current + 1)
+            }
+        }
+    }
+
+    let hits: Vec<str> = []
+    let seen_hits: Set<str> = Set.new()
+    for file in files {
+        let file_path = file.file.clone()
+        if is_markdown_path(file_path.clone()) {
+            continue
+        }
+        for hunk in file.hunks {
+            for line in hunk.lines {
+                if line.kind != "add" {
+                    continue
+                }
+                let line_number = match line.line_number.new {
+                    .Some(value) => value,
+                    .None => 0,
+                }
+                for call_symbol in extract_call_symbols(line.content.clone()) {
+                    for rule in rules {
+                        for forbidden in rule.forbid {
+                            if (counts.get_cloned(forbidden) ?? 0) > 3 {
+                                continue
+                            }
+                            if !matches_forbidden_symbol(call_symbol, forbidden) {
+                                continue
+                            }
+                            let hit_key = "${file_path}:${line_number}:${forbidden}"
+                            if seen_hits.contains(hit_key.clone()) {
+                                continue
+                            }
+                            seen_hits.insert(hit_key.clone())
+                            hits.push("${file_path}:${line_number}: ${forbidden} - ${rule.text}")
+                            if hits.len() >= 8 {
+                                return hits
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hits
+}

@@ -1,0 +1,602 @@
+namespace dad
+
+@derive(Eq, Show)
+pub struct DadError {
+    pub message: str
+}
+
+pub fn dad_err(message: str) -> DadError {
+    DadError { message: message.clone() }
+}
+
+// --- Diff & Anchor Types ---
+
+@derive(Copy, std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DiffLineNumber {
+    @std.Json(omit_empty: true)
+    pub old: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub new: Option<u64> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DiffLine {
+    @std.Json(rename: "type")
+    pub kind: str // "add" | "remove" | "context"
+    pub content: str
+    pub line_number: DiffLineNumber
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DiffHunk {
+    pub header: str
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+    pub lines: Vec<DiffLine>
+    pub content_hash: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DiffFile {
+    pub file: str
+    @std.Json(omit_empty: true)
+    pub is_new_file: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub is_deleted: Option<bool> = .None
+    pub hunks: Vec<DiffHunk>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct HunkAnchor {
+    pub file: str
+    pub new_start: u64
+    pub new_lines: u64
+    pub content_hash: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct UncoveredHunk {
+    pub file: str
+    pub hunk_index: u64
+    pub hunk: DiffHunk
+}
+
+// --- PR & GitHub Types ---
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RepoSlug {
+    pub owner: str
+    pub repo: str
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ParsedPrRef {
+    pub owner: str
+    pub repo: str
+    pub number: u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PrMetadata {
+    pub owner: str
+    pub repo: str
+    pub number: u64
+    pub title: str
+    pub body: str
+    pub state: str // "open" | "closed" | "merged"
+    pub draft: bool
+    pub author: str
+    pub branch: str
+    pub base: str
+    pub head_sha: str
+    pub additions: u64
+    pub deletions: u64
+    pub changed_files: u64
+    pub url: str
+    pub updated_at: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PrComment {
+    pub id: i64
+    pub author: str
+    pub body: str
+    pub created_at: str
+    pub updated_at: str
+    @std.Json(omit_empty: true)
+    pub path: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub line: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub original_line: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub start_line: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub side: Option<str> = .None // "LEFT" | "RIGHT"
+    @std.Json(omit_empty: true)
+    pub in_reply_to_id: Option<i64> = .None
+    @std.Json(omit_empty: true)
+    pub commit_id: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PrReview {
+    pub id: i64
+    pub user: str
+    pub state: str // "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "DISMISSED" | "PENDING"
+    pub submitted_at: str
+    @std.Json(omit_empty: true)
+    pub body: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct PrCommit {
+    pub sha: str
+    pub message: str
+    pub author: str
+    pub date: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct CheckRun {
+    pub name: str
+    pub status: str
+    @std.Json(omit_empty: true)
+    pub conclusion: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct LinkedIssue {
+    pub number: u64
+    pub title: str
+    pub state: str
+    pub url: str
+    @std.Json(omit_empty: true)
+    pub body: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ForcePushEvent {
+    pub before_sha: str
+    pub after_sha: str
+    pub actor: str
+    pub created_at: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadResolution {
+    pub thread_node_id: str
+    pub is_resolved: bool
+}
+
+pub struct PrSnapshot {
+    pub pr: PrMetadata
+    pub files: Vec<DiffFile>
+    pub raw_diff: str
+    pub comments: Vec<PrComment>
+    pub reviews: Vec<PrReview>
+    pub commits: Vec<PrCommit>
+    pub checks: Vec<CheckRun>
+    pub linked_issues: Vec<LinkedIssue>
+    pub force_pushes: Vec<ForcePushEvent>
+    pub resolution_by_comment_id: Map<str, ThreadResolution>
+    pub viewer_login: Option<str> = .None
+    pub base_ref: Option<str> = .None
+    pub source: str = "github" // "github" | "local"
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct OpenPrSummary {
+    pub owner: str
+    pub repo: str
+    pub number: u64
+    pub title: str
+    pub author: str
+    pub updated_at: str
+    pub draft: bool
+    pub additions: u64
+    pub deletions: u64
+    pub url: str
+    @std.Json(omit_empty: true)
+    pub review_decision: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub ci_status: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub unresolved_threads: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub state: str = "open"
+    @std.Json(omit_empty: true)
+    pub body: str = ""
+    @std.Json(omit_empty: true)
+    pub labels: Vec<str> = []
+    @std.Json(omit_empty: true)
+    pub branch: str = ""
+    @std.Json(omit_empty: true)
+    pub base: str = ""
+}
+
+// --- Story / Comprehension Types ---
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ChapterHunkRef {
+    pub file: str
+    pub hunk_index: u64
+    @std.Json(omit_empty: true)
+    pub note: Option<str> = .None
+    pub anchor: HunkAnchor
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct StoryChapter {
+    pub id: str
+    pub key: str
+    pub title: str
+    pub brief: str
+    pub risk: str // "high" | "medium" | "low"
+    @std.Json(omit_empty: true)
+    pub suppress: Option<bool> = .None
+    pub hunks: Vec<ChapterHunkRef>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DroppedReference {
+    pub chapter_id: str
+    pub chapter_title: str
+    pub file: str
+    pub previous_start: u64
+    pub content_hash: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct StoryDocument {
+    pub pr_title: str
+    pub tldr: str
+    pub verdict: str // "safe" | "caution" | "risky"
+    pub chapters: Vec<StoryChapter>
+    pub narrated_sha: str
+    pub dropped_refs: Vec<DroppedReference>
+}
+
+// --- Noise, Effort, Impact, Review Types ---
+
+pub struct NoiseSummary {
+    pub diff: str
+    pub noise_files: u64
+    pub noise_lines: u64
+    pub noise_lines_by_file: Map<str, u64>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct AreaEffort {
+    pub area: str
+    pub lines: u64
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct EffortSummary {
+    pub minutes: u64
+    pub level: str // "quick" | "light" | "medium" | "heavy"
+    pub code_lines: u64
+    pub test_lines: u64
+    pub doc_lines: u64
+    pub generated_lines: u64
+    pub noise_lines: u64
+    pub total_lines: u64
+    pub areas: Vec<AreaEffort>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ImpactSignal {
+    pub signal: str
+    pub detail: str
+    pub from: str // "signals" | "model"
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ImpactSummary {
+    pub level: u64 // 1..5
+    pub band: str // "low" | "medium" | "high"
+    pub by: str // "signals" | "model"
+    pub reasons: Vec<ImpactSignal>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct VerifiedFinding {
+    pub priority: str // "P0" | "P1" | "P2"
+    @std.Json(rename: "type")
+    pub finding_type: str // "logic" | "syntax" | "style"
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub line: Option<u64> = .None
+    pub title: str
+    pub why: str
+    @std.Json(omit_empty: true)
+    pub fix: Option<str> = .None
+    pub lens: str
+    @std.Json(omit_empty: true)
+    pub check: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub was: Option<str> = .None
+    pub fingerprint: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewResult {
+    pub head: str
+    pub score: u64 // 1..5
+    pub impact: ImpactSummary
+    @std.Json(omit_empty: true)
+    pub effort: Option<EffortSummary> = .None
+    pub findings: Vec<VerifiedFinding>
+    pub sources: Vec<str>
+}
+
+// Incremental --state JSON format compatible with ci-publish
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct CoreReviewState {
+    pub head: str
+    pub score: u64
+    pub impact: ImpactSummary
+    @std.Json(omit_empty: true)
+    pub effort: Option<EffortSummary> = .None
+    pub findings: Vec<VerifiedFinding>
+    pub sources: Vec<str>
+    pub files_reviewed: u64 = 0
+    pub total_files: u64 = 0
+}
+
+// --- Recap & Trace Types ---
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RecapStateOfPlay {
+    pub done: Vec<str>
+    pub wip: Vec<str>
+    pub not_started: Vec<str>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RecapDecisionSource {
+    @std.Json(rename: "type")
+    pub source_type: str // "commit" | "thread" | "pr-body" | "force-push" | "issue"
+    @std.Json(rename: "ref")
+    pub ref_str: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RecapDecision {
+    pub decision: str
+    pub reason: str
+    pub source: RecapDecisionSource
+    @std.Json(omit_empty: true)
+    pub alternatives_ruled_out: Option<Vec<str>> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RecapBlocker {
+    pub issue: str
+    pub evidence: str
+    @std.Json(rename: "type")
+    pub blocker_type: str // "ci" | "review-question" | "thrash" | "todo"
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RecapMentalModel {
+    pub core_files: Vec<str>
+    pub touchpoints: Vec<str>
+    pub sketch: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RecapHelpSuggestion {
+    pub suggestion: str
+    pub why: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct RecapDocument {
+    pub goal: str
+    pub state_of_play: RecapStateOfPlay
+    pub decisions: Vec<RecapDecision>
+    pub blockers: Vec<RecapBlocker>
+    pub mental_model: RecapMentalModel
+    pub how_to_help: Vec<RecapHelpSuggestion>
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TracePrompt {
+    pub text: str
+    pub verified: bool
+    @std.Json(omit_empty: true)
+    pub truncated: Option<bool> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct TraceSessionSummary {
+    pub session_id: str
+    pub agent: str // "claude" | "pi" | "codex"
+    pub started_at: str
+    @std.Json(omit_empty: true)
+    pub ended_at: Option<str> = .None
+    pub prompts: Vec<TracePrompt>
+    @std.Json(omit_empty: true)
+    pub cwd: Option<str> = .None
+}
+
+// --- Inline Threads & Review Round ---
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct InlineThread {
+    pub root_id: i64
+    @std.Json(omit_empty: true)
+    pub thread_node_id: Option<str> = .None
+    pub path: str
+    @std.Json(omit_empty: true)
+    pub line: Option<u64> = .None
+    pub side: str // "LEFT" | "RIGHT"
+    pub comments: Vec<PrComment>
+    pub is_resolved: bool
+    pub resolved_by: str // "graphql" | "heuristic" | "unresolved"
+    pub carried_over: bool
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ReviewRound {
+    pub state: str // "awaiting-review" | "changes-requested" | "ready-for-re-review" | "approved" | "draft"
+    pub unresolved_threads: u64
+    pub carried_over_threads: u64
+    @std.Json(omit_empty: true)
+    pub last_review_submitted_at: Option<str> = .None
+}
+
+// --- Local Triage State & Config ---
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct StagedDraftReply {
+    pub author: str // "agent" | "reviewer"
+    pub body: str
+    pub created_at: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct StagedDraftComment {
+    pub id: str
+    pub path: str
+    pub line: u64
+    pub side: str // "LEFT" | "RIGHT"
+    @std.Json(omit_empty: true)
+    pub start_line: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub start_side: Option<str> = .None
+    pub body: str
+    pub created_at: str
+    @std.Json(omit_empty: true)
+    pub replies: Option<Vec<StagedDraftReply>> = .None
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DismissalRecord {
+    pub fingerprint: str
+    pub priority: str
+    @std.Json(rename: "type")
+    pub finding_type: str
+    pub path: str
+    pub title: str
+    pub dismissed_at: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct LocalReviewState {
+    pub finding_triage: Map<str, str> = Map.new()
+    pub reviewed_chapter_keys: Vec<str> = []
+    pub staged_drafts: Vec<StagedDraftComment> = []
+    @std.Json(omit_empty: true)
+    pub dismissals: Option<Vec<DismissalRecord>> = .None
+}
+
+pub fn empty_local_state() -> LocalReviewState {
+    LocalReviewState {
+        finding_triage: Map.new()
+        reviewed_chapter_keys: []
+        staged_drafts: []
+        dismissals: .None
+    }
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DashboardSection {
+    pub id: str
+    pub title: str
+    pub query: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct DadConfig {
+    @std.Json(omit_empty: true)
+    pub accent: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub backend: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub model: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub thinking: Option<str> = .None
+    @std.Json(omit_empty: true)
+    pub poll_seconds: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub include_default_sections: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub sections: Option<Vec<DashboardSection>> = .None
+}
+
+// --- Composite --json Output ---
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct JsonReport {
+    pub pr: PrMetadata
+    pub source: str
+    pub round: ReviewRound
+    pub review: ReviewResult
+    pub story: StoryDocument
+    pub recap: RecapDocument
+    pub traces: Vec<TraceSessionSummary>
+    pub threads: Vec<InlineThread>
+}
+
+pub fn pr_key(owner: str, repo: str, number: u64) -> str {
+    "${owner}/${repo}#${number}"
+}
+
+pub fn priority_rank(p: str) -> u64 {
+    if p == "P0" { 0 } else if p == "P1" { 1 } else { 2 }
+}
+
+pub fn risk_rank(r: str) -> u64 {
+    if r == "high" { 0 } else if r == "medium" { 1 } else { 2 }
+}

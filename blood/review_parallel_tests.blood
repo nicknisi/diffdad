@@ -1,0 +1,369 @@
+namespace dad.review
+
+// Tests for the parallel live review pass, the zero-LLM preliminary review, and
+// progress-aware story generation. The HTTP layer is a local mock so no test reaches a network.
+
+// --- fixtures ---
+
+priv fn p_line(kind: str, content: str, old: Option<u64>, new: Option<u64>) -> dad.DiffLine {
+    dad.DiffLine {
+        kind: kind.clone()
+        content: content.clone()
+        line_number: dad.DiffLineNumber { old: old, new: new }
+    }
+}
+
+priv fn p_file(path: str) -> dad.DiffFile {
+    let lines: Vec<dad.DiffLine> = [
+        p_line("context", "import { db } from './db';", .Some(1), .Some(1)),
+        p_line("add", "export function findUser(id: string) {", .None, .Some(2)),
+        p_line("context", "}", .Some(2), .Some(3)),
+    ]
+    let hunks: Vec<dad.DiffHunk> = [dad.DiffHunk {
+        header: "@@ -1,2 +1,3 @@"
+        old_start: 1
+        old_count: 2
+        new_start: 1
+        new_count: 3
+        lines: lines
+        content_hash: "parallel-hunk"
+    }]
+    dad.DiffFile { file: path.clone(), hunks: hunks }
+}
+
+priv fn p_snapshot(path: str) -> dad.PrSnapshot {
+    let files: Vec<dad.DiffFile> = [p_file(path)]
+    let pr = dad.PrMetadata {
+        owner: "acme"
+        repo: "shop"
+        number: 7
+        title: "Guard the user lookup"
+        body: "Adds findUser so the checkout page can resolve a customer."
+        state: "open"
+        draft: false
+        author: "dev"
+        branch: "feat/lookup"
+        base: "main"
+        head_sha: "abc123"
+        additions: 1
+        deletions: 0
+        changed_files: files.len()
+        url: "https://github.com/acme/shop/pull/7"
+        updated_at: "2026-03-01T00:00:00Z"
+    }
+    let raw = dad.diff.synthesize_unified_diff(files)
+    dad.PrSnapshot {
+        pr: pr
+        files: files.clone()
+        raw_diff: raw
+        comments: []
+        reviews: []
+        commits: []
+        checks: []
+        linked_issues: []
+        force_pushes: []
+        resolution_by_comment_id: Map.new()
+    }
+}
+
+priv fn p_review() -> dad.ReviewResult {
+    let reasons: Vec<dad.ImpactSignal> = []
+    dad.ReviewResult {
+        head: "abc123"
+        score: 5
+        impact: dad.ImpactSummary { level: 1, band: "low", by: "signals", reasons: reasons }
+        effort: .None
+        findings: []
+        sources: ["pending"]
+    }
+}
+
+// --- mock HTTP (openai chat completions) ---
+
+@derive(std.Json)
+priv struct MockMessage {
+    role: str
+    content: str
+}
+
+@derive(std.Json)
+priv struct MockChoice {
+    message: MockMessage
+}
+
+@derive(std.Json)
+priv struct MockCompletion {
+    model: str
+    choices: Vec<MockChoice>
+}
+
+priv struct MockHttpState {
+    reply: str = ""
+    calls: u64 = 0
+}
+
+priv shareable service ParallelMockHttp {
+    fn reset();
+    fn set_reply(text: str);
+    fn calls() -> u64;
+    fn respond(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse;
+}
+
+priv layer ParallelMockHttpMem: ParallelMockHttp {
+    let state: std.sync.Shared<std.sync.Mutex<MockHttpState>> = std.sync.Shared.new_mutex(MockHttpState {})
+
+    fn reset() {
+        state.with_mutex(|mut s: MockHttpState| {
+            s.reply = ""
+            s.calls = 0
+        })
+    }
+
+    fn set_reply(text: str) {
+        state.with_mutex(|mut s: MockHttpState| {
+            s.reply = text.clone()
+        })
+    }
+
+    fn calls() -> u64 {
+        state.with_mutex(|mut s: MockHttpState| -> u64 { s.calls })
+    }
+
+    fn respond(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse {
+        let _ = req
+        state.with_mutex(|mut s: MockHttpState| -> dad.proc.HttpResponse {
+            s.calls += 1
+            let completion = MockCompletion {
+                model: "mock-model"
+                choices: [MockChoice { message: MockMessage { role: "assistant", content: s.reply.clone() } }]
+            }
+            dad.proc.HttpResponse {
+                status: 200
+                body: std.json.encode(completion)
+                etag: .None
+            }
+        })
+    }
+}
+
+priv layer ParallelMockClient: dad.proc.HttpClient needs { ParallelMockHttp } {
+    fn send(req: dad.proc.HttpRequest) -> dad.proc.HttpResponse fails { dad.DadError } {
+        ParallelMockHttp.respond(req)
+    }
+}
+
+priv const FINDINGS_REPLY: str = "{\"findings\":[{\"priority\":\"P2\",\"type\":\"logic\",\"path\":\"src/auth/session.ts\",\"line\":2,\"title\":\"Unchecked fallback hides missing value\",\"why\":\"The fallback path silently hides a missing value from the caller and tests never catch it.\",\"fix\":\"Check the value before returning the fallback result.\"}]}"
+
+priv const STORY_REPLY: str = "{\"tldr\":\"Adds a guarded user lookup.\",\"verdict\":\"safe\",\"chapters\":[{\"id\":\"ch-1\",\"title\":\"User lookup\",\"brief\":\"Adds findUser for checkout.\",\"risk\":\"low\",\"hunks\":[{\"file\":\"src/auth/session.ts\",\"hunkIndex\":0}]}]}"
+
+priv fn p_env() -> std.sys.EnvMap fails { std.Malformed } {
+    std.sys.EnvMap.from([("OPENAI_BASE_URL", "http://mock.local/v1")])?
+}
+
+priv fn event_state(events: Vec<dad.progress.ProgressEvent>, stage: str) -> Option<str> {
+    let last: Option<str> = .None
+    for ev in events {
+        if ev.stage == stage {
+            last = .Some(ev.state.clone())
+        }
+    }
+    last
+}
+
+// --- preliminary review ---
+
+test "review parallel: preliminary review reports only pending with effort and impact" {
+    provide { std.sys.Host } {
+        let snapshot = p_snapshot("src/auth/session.ts")
+        let review = build_preliminary_review(snapshot)
+        assert review.head == "abc123"
+        assert review.score == 5
+        assert review.findings.len() == 0
+        assert review.sources.len() == 1
+        assert review.sources[0] == "pending"
+        let .Some(effort) = review.effort else { fail dad.dad_err("expected effort") }
+        assert effort.total_lines == 1
+        assert effort.minutes >= 1
+        assert review.impact.level >= 2
+        assert review.impact.reasons.len() > 0
+    }
+}
+
+priv fn invoke_parallel_review(
+    snapshot: dad.PrSnapshot,
+    sink: std.sync.Sink<dad.progress.ProgressEvent>,
+    waker: terminal.Waker,
+) -> (dad.ReviewResult, dad.CoreReviewState) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    dad.proc.HttpClient,
+    std.tasks.Tasks,
+    terminal.TermWakeSys,
+} fails { dad.DadError } {
+    run_live_review_parallel(
+        snapshot,
+        ReviewOptions { cwd: "" },
+        LiveModelConfig { backend: "openai" },
+        sink,
+        waker,
+    )?
+}
+
+// --- parallel review ---
+
+test "review parallel: lenses report progress and findings are deduplicated" {
+    if std.os.target() == .Wasm { return }
+    let env = p_env()?
+    provide {
+        std.sys.Env.Fixed(move env),
+        std.sys.SystemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ParallelMockHttpMem,
+        ParallelMockClient,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        ParallelMockHttp.reset()
+        ParallelMockHttp.set_reply(FINDINGS_REPLY)
+
+        let events_ch = std.sync.Channel.new<dad.progress.ProgressEvent>(0u64)
+        let events_sink = events_ch.sink()
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+
+        let snapshot = p_snapshot("src/auth/session.ts")
+        let outcome: Option<(dad.ReviewResult, dad.CoreReviewState)> = match (try invoke_parallel_review(
+            snapshot,
+            events_sink,
+            waker,
+        )) {
+            .Ok(pair) => .Some(pair)
+            .Err(_) => .None
+        }
+
+        std.sync.Sink.release(move events_sink)
+        let events = std.sync.Channel.into_vec(move events_ch)
+        terminal.WakeChannel.close(move wake)
+
+        let .Some((review, state)) = outcome else { fail dad.dad_err("parallel review failed") }
+        assert state.head == "abc123"
+        assert state.files_reviewed == 1
+        assert state.total_files == 1
+        assert review.findings.len() == 1
+        let expected_score = compute_score(review.findings.clone(), review.impact.level)
+        assert review.score == expected_score
+        assert state.score == expected_score
+        assert review.sources.contains("model")
+        assert review.sources.contains("multi-lens")
+        assert event_state(events.clone(), "effort") is .Some("done")
+        assert event_state(events.clone(), "review") is .Some("done")
+        assert event_state(events.clone(), "review:general") is .Some("done")
+        assert event_state(events.clone(), "review:edge-cases") is .Some("done")
+        assert event_state(events.clone(), "review:integration") is .Some("done")
+        assert ParallelMockHttp.calls() == 3u64
+    }
+}
+
+// --- story progress ---
+
+test "story parallel: live story reports start and done progress" {
+    if std.os.target() == .Wasm { return }
+    let env = p_env()?
+    provide {
+        std.sys.Env.Fixed(move env),
+        std.sys.SystemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ParallelMockHttpMem,
+        ParallelMockClient,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+    } {
+        ParallelMockHttp.reset()
+        ParallelMockHttp.set_reply(STORY_REPLY)
+
+        let events_ch = std.sync.Channel.new<dad.progress.ProgressEvent>(0u64)
+        let events_sink = events_ch.sink()
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+
+        let doc = dad.story.generate_live_story_with_progress(
+            p_snapshot("src/auth/session.ts"),
+            p_review(),
+            LiveModelConfig { backend: "openai" },
+            events_sink,
+            waker,
+        )
+
+        std.sync.Sink.release(move events_sink)
+        let events = std.sync.Channel.into_vec(move events_ch)
+        terminal.WakeChannel.close(move wake)
+
+        assert doc.chapters.len() == 1
+        assert doc.tldr == "Adds a guarded user lookup."
+        assert event_state(events.clone(), "story") is .Some("done")
+        let started = false
+        for ev in events {
+            if ev.stage == "story" && ev.state == "start" {
+                started = true
+            }
+        }
+        assert started
+        assert ParallelMockHttp.calls() == 1u64
+    }
+}
+
+test "review parallel: impact model rubric and second-look verification emit stages" {
+    if std.os.target() == .Wasm { return }
+    let env = p_env()?
+    provide {
+        std.sys.Env.Fixed(move env),
+        std.sys.SystemFs,
+        std.sys.Process.Test,
+        std.sys.Clock.Fixed,
+        ParallelMockHttpMem,
+        ParallelMockClient,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.os.Libc,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        // Reply carries both impact level and a P1 blocker so both rubric & second-look run.
+        let p1_reply = "{\"level\":5,\"band\":\"high\",\"reason\":\"auth critical\",\"findings\":[{\"priority\":\"P1\",\"type\":\"logic\",\"path\":\"src/auth/session.ts\",\"line\":2,\"title\":\"Bypassed token check\",\"why\":\"Allows invalid session token to pass authentication.\",\"fix\":\"Reject missing token.\"}],\"verified\":[]}"
+        ParallelMockHttp.reset()
+        ParallelMockHttp.set_reply(p1_reply)
+
+        let events_ch = std.sync.Channel.new<dad.progress.ProgressEvent>(0u64)
+        let events_sink = events_ch.sink()
+        let wake = terminal.WakeChannel.open()
+        let waker = wake.waker()
+
+        let snapshot = p_snapshot("src/auth/session.ts")
+        let outcome = try run_live_review_parallel(
+            snapshot,
+            ReviewOptions { cwd: "", impact_mode: "model", quick: true },
+            LiveModelConfig { backend: "openai" },
+            events_sink,
+            waker,
+        )
+
+        std.sync.Sink.release(move events_sink)
+        let events = std.sync.Channel.into_vec(move events_ch)
+        terminal.WakeChannel.close(move wake)
+
+        let .Ok((review, _)) = outcome else { fail dad.dad_err("impact/second-look review failed") }
+        assert review.impact.level == 5
+        assert review.impact.by == "model"
+        assert review.sources.contains("second-look")
+        assert event_state(events.clone(), "impact") is .Some("done")
+        assert event_state(events.clone(), "second-look") is .Some("done")
+        // 1 impact + 1 quick general lens + 1 second-look = 3 calls.
+        assert ParallelMockHttp.calls() == 3u64
+    }
+}

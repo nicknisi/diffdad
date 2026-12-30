@@ -1,0 +1,423 @@
+namespace dad.trace
+
+// Local agent-session trace detection: the prompts a reviewer's own Claude Code, Pi or Codex
+// sessions typed while working this PR.
+//
+// Ported from packages/tui/src/local-trace.ts. The scan is deliberately bounded: at most
+// MAX_FILES_PER_ROOT transcript files per agent root, MAX_DIR_DEPTH levels of subdirectories and
+// MAX_TRANSCRIPT_BYTES bytes per transcript, so a huge `~/.claude/projects` never stalls the
+// review. A transcript that is not there, or not valid UTF-8, is skipped rather than fatal.
+
+priv const MAX_PROMPTS_PER_SESSION: u64 = 6
+priv const MAX_PROMPT_CHARS: u64 = 280
+priv const TOP_SESSIONS: u64 = 3
+priv const MAX_DIR_DEPTH: u64 = 3
+priv const MAX_FILES_PER_ROOT: u64 = 200
+priv const MAX_FILES_TOTAL: u64 = 400
+priv const MAX_TRANSCRIPT_BYTES: u64 = 4_000_000
+priv const MAX_SESSIONS_CEILING: u64 = 50
+
+pub struct ParsedTranscript {
+    pub session_id: Option<str>
+    pub cwd: Option<str>
+    pub started_at: str
+    pub ended_at: str
+    pub prompts: Vec<dad.TracePrompt>
+}
+
+// --- Text helpers ---
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0b' || b == '\x0c'
+}
+
+/// Collapses every run of whitespace to a single space and trims the ends, the same normalisation
+/// `verifyPromptInTranscript` uses.
+pub fn collapse_ws(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    let prev_space = true
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_ws_byte(b) {
+            if !prev_space {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    std.text.trim((try out.to_str()).ok() ?? "")
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+/// The longest prefix of `text` that fits `limit` bytes without splitting a UTF-8 sequence.
+priv fn truncate_chars(text: str, limit: u64) -> str {
+    if limit == 0 {
+        return ""
+    }
+    let n = text.len()
+    if n <= limit {
+        return text.clone()
+    }
+    let end = limit
+    while end > 0 && is_utf8_cont(text.byte(end)) {
+        end -= 1
+    }
+    text[..end].clone()
+}
+
+/// True when `prompt_text` is a verbatim (whitespace-collapsed) substring of the raw transcript.
+pub fn verify_prompt_in_transcript(prompt_text: str, transcript: str) -> bool {
+    let needle = collapse_ws(prompt_text)
+    if needle.len() == 0 {
+        return false
+    }
+    collapse_ws(transcript).contains(needle)
+}
+
+// --- JSONL entry reading ---
+
+priv fn opt_str_at(c: std.json.Cursor, key: str) -> Option<str> {
+    c.opt_str(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn opt_obj_at(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    c.opt_field(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn entry_role(c: std.json.Cursor) -> Option<str> {
+    if opt_str_at(c, "role") is .Some(r) {
+        return .Some(r.clone())
+    }
+    let message = opt_obj_at(c, "message")
+    if message is .Some(m) {
+        if opt_str_at(m, "role") is .Some(r) {
+            return .Some(r.clone())
+        }
+    }
+    opt_str_at(c, "type")
+}
+
+/// The `content` of one JSONL object: either a bare string or an array of text parts.
+priv fn content_of(c: std.json.Cursor) -> Option<str> {
+    let field = opt_obj_at(c, "content")
+    let .Some(f) = field else { return .None }
+    let kind = f.kind() catch { std.json.Bad { .. } => return .None }
+    if kind == .Str {
+        let text = f.as_str() catch { std.json.Bad { .. } => return .None }
+        return .Some(text)
+    }
+    if kind != .Array {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    let it = f
+    loop {
+        let elem = it.next_elem() catch { std.json.Bad { .. } => break }
+        let .Some(e) = elem else { break }
+        let ek = e.kind() catch { std.json.Bad { .. } => continue }
+        if ek == .Str {
+            let part = e.as_str() catch { std.json.Bad { .. } => continue }
+            if out.len() > 0 {
+                out.push_byte('\n')
+            }
+            out.push_str(part)
+        } else if ek == .Object {
+            if opt_str_at(e, "type") is .Some(t) {
+                if t == "text" {
+                    if opt_str_at(e, "text") is .Some(part) {
+                        if out.len() > 0 {
+                            out.push_byte('\n')
+                        }
+                        out.push_str(part.clone())
+                    }
+                }
+            }
+        }
+    }
+    let joined = std.text.trim((try out.to_str()).ok() ?? "")
+    if joined.len() == 0 {
+        return .None
+    }
+    .Some(joined)
+}
+
+priv fn entry_user_text(c: std.json.Cursor) -> Option<str> {
+    let role = entry_role(c)
+    let .Some(r) = role else { return .None }
+    if r != "user" {
+        return .None
+    }
+    let direct = content_of(c)
+    if direct is .Some(_) {
+        return direct
+    }
+    let message = opt_obj_at(c, "message")
+    let .Some(m) = message else { return .None }
+    content_of(m)
+}
+
+/// Reads one agent transcript (JSONL: one JSON object per line) into its session identity and
+/// displayable user prompts. Unverified prompts are kept but flagged; the UI never shows them.
+pub fn parse_session_transcript(raw: str) -> ParsedTranscript {
+    let session_id: Option<str> = .None
+    let cwd: Option<str> = .None
+    let started_at = ""
+    let ended_at = ""
+    let prompts: Vec<dad.TracePrompt> = []
+    let seen: Vec<str> = []
+
+    for line in raw.split("\n") {
+        let trimmed = std.text.trim(line)
+        if !trimmed.starts_with("{") {
+            continue
+        }
+        let line_bytes: [u8] = trimmed
+        let c = std.json.Cursor.new(line_bytes)
+
+        if session_id is .None {
+            if opt_str_at(c, "sessionId") is .Some(v) {
+                session_id = .Some(v.clone())
+            }
+        }
+        if session_id is .None {
+            if opt_str_at(c, "type") is .Some(ty) {
+                if ty == "session" {
+                    if opt_str_at(c, "id") is .Some(v) {
+                        session_id = .Some(v.clone())
+                    }
+                }
+            }
+        }
+        if cwd is .None {
+            if opt_str_at(c, "cwd") is .Some(v) {
+                cwd = .Some(v.clone())
+            }
+        }
+        if opt_str_at(c, "timestamp") is .Some(ts) {
+            if ts.len() > 0 {
+                if started_at.len() == 0 {
+                    started_at = ts.clone()
+                }
+                ended_at = ts.clone()
+            }
+        }
+
+        if prompts.len() >= MAX_PROMPTS_PER_SESSION {
+            continue
+        }
+        let text = entry_user_text(c)
+        let .Some(t) = text else { continue }
+        let cleaned = collapse_ws(t)
+        if cleaned.len() == 0 {
+            continue
+        }
+        if cleaned.starts_with("/") {
+            continue
+        }
+        let truncated = cleaned.len() > MAX_PROMPT_CHARS
+        let slice = if truncated {
+            std.text.trim_end(truncate_chars(cleaned, MAX_PROMPT_CHARS))
+        } else {
+            cleaned.clone()
+        }
+        if seen.contains(slice) {
+            continue
+        }
+        seen.push(slice.clone())
+        let verified = verify_prompt_in_transcript(slice, raw)
+        prompts.push(dad.TracePrompt {
+            text: slice
+            verified: verified
+            truncated: if truncated { .Some(true) } else { .None }
+        })
+    }
+
+    ParsedTranscript {
+        session_id: session_id
+        cwd: cwd
+        started_at: started_at
+        ended_at: ended_at
+        prompts: prompts
+    }
+}
+
+// --- Bounded filesystem scan ---
+
+priv fn file_stem(path: str) -> str {
+    let name_opt = (try std.path.file_name(path)).ok()
+    let .Some(name) = name_opt else { return "" }
+    if name.ends_with(".jsonl") {
+        return name[..name.len() - 6].clone()
+    }
+    name
+}
+
+priv fn collect_jsonl(dir: str, depth: u64, max_files: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if out.len() >= max_files || depth > MAX_DIR_DEPTH {
+        return
+    }
+    let listed = (try std.sys.Fs.list(dir)).ok()
+    let .Some(entries) = listed else { return }
+    for entry in entries {
+        if out.len() >= max_files {
+            return
+        }
+        let name = entry.name.clone()
+        let full = std.path.join(dir, name.clone())
+        if entry.kind == .Dir {
+            collect_jsonl(full, depth + 1, max_files, mut out)
+        } else if name.ends_with(".jsonl") {
+            out.push(full)
+        }
+    }
+}
+
+priv fn read_session(agent: str, path: str) -> Option<dad.TraceSessionSummary> needs { std.sys.Fs } {
+    let raw_bytes = (try std.sys.Fs.read_regular_bounded(path, MAX_TRANSCRIPT_BYTES)).ok()
+    let .Some(bytes) = raw_bytes else { return .None }
+    let text_opt = (try bytes.to_str()).ok()
+    let .Some(text) = text_opt else { return .None }
+
+    let parsed = parse_session_transcript(text)
+    if parsed.prompts.len() == 0 {
+        return .None
+    }
+    let session_id = parsed.session_id ?? file_stem(path)
+    let ended_at: Option<str> = if parsed.ended_at.len() > 0 { .Some(parsed.ended_at) } else { .None }
+    .Some(dad.TraceSessionSummary {
+        session_id: session_id
+        agent: agent.clone()
+        started_at: parsed.started_at
+        ended_at: ended_at
+        prompts: parsed.prompts
+        cwd: parsed.cwd
+    })
+}
+
+/// True when a transcript's recorded working directory describes the same tree as `want`.
+priv fn cwd_matches(want: str, have: str) -> bool {
+    let a = std.path.normalize(want)
+    let b = std.path.normalize(have)
+    if a.len() == 0 || b.len() == 0 {
+        return false
+    }
+    if a == b {
+        return true
+    }
+    if b.starts_with(a) && b.byte(a.len()) == '/' {
+        return true
+    }
+    if a.starts_with(b) && a.byte(b.len()) == '/' {
+        return true
+    }
+    false
+}
+
+priv fn ended_at_key(s: dad.TraceSessionSummary) -> str {
+    match s.ended_at {
+        .Some(v) => v.clone()
+        .None => ""
+    }
+}
+
+/// Newest-ended first, then newest-started, then session id so the order is stable.
+priv fn compare_recency(a: dad.TraceSessionSummary, b: dad.TraceSessionSummary) -> std.Ordering {
+    let ea = ended_at_key(a)
+    let eb = ended_at_key(b)
+    match std.text.cmp(eb, ea) {
+        .Less => .Less
+        .Greater => .Greater
+        .Equal => match std.text.cmp(b.started_at, a.started_at) {
+            .Less => .Less
+            .Greater => .Greater
+            .Equal => std.text.cmp(a.session_id, b.session_id)
+        }
+    }
+}
+
+/// Scans the local agent session roots (`~/.claude/projects`, `~/.pi/agent/sessions`,
+/// `~/.codex/sessions`) for transcripts whose prompts belong to `cwd`.
+///
+/// Sessions that record a matching working directory come first, then the most recent remaining
+/// sessions, capped at `max_sessions`. A root that does not exist contributes nothing, so the scan
+/// answers `[]` on a machine that has never run an agent.
+pub fn scan_local_traces(cwd: str, max_sessions: u64) -> Vec<dad.TraceSessionSummary> needs { std.sys.Env, std.sys.Fs } {
+    if max_sessions == 0 {
+        return []
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 {
+        return []
+    }
+
+    let roots: Vec<(str, str)> = [
+        ("claude", std.path.join(home.clone(), ".claude/projects")),
+        ("pi", std.path.join(home.clone(), ".pi/agent/sessions")),
+        ("codex", std.path.join(home.clone(), ".codex/sessions")),
+    ]
+
+    let want = std.path.normalize(std.text.trim(cwd))
+    let matched: Vec<dad.TraceSessionSummary> = []
+    let others: Vec<dad.TraceSessionSummary> = []
+    let budget: u64 = MAX_FILES_TOTAL
+
+    for root in roots {
+        if budget == 0 {
+            break
+        }
+        let files: Vec<str> = []
+        collect_jsonl(root.1, 0, MAX_FILES_PER_ROOT, mut files)
+        for path in files {
+            if budget == 0 {
+                break
+            }
+            budget -= 1
+            let session = read_session(root.0, path)
+            let .Some(s) = session else { continue }
+            let parsed_cwd = match s.cwd {
+                .Some(v) => v.clone()
+                .None => ""
+            }
+            if want.len() > 0 && cwd_matches(want, parsed_cwd) {
+                matched.push(s.clone())
+            } else {
+                others.push(s.clone())
+            }
+        }
+    }
+
+    matched.sort_by(|a, b| compare_recency(a, b))
+    others.sort_by(|a, b| compare_recency(a, b))
+
+    let limit = if max_sessions > MAX_SESSIONS_CEILING { MAX_SESSIONS_CEILING } else { max_sessions }
+    let out: Vec<dad.TraceSessionSummary> = []
+    for s in matched {
+        if out.len() >= limit {
+            return out
+        }
+        out.push(s.clone())
+    }
+    for s in others {
+        if out.len() >= limit {
+            break
+        }
+        out.push(s.clone())
+    }
+    out
+}
+
+/// The agent session roots scanned, newest-first hosts first, for diagnostics and tests.
+pub fn local_trace_roots(home: str) -> Vec<(str, str)> {
+    [
+        ("claude", std.path.join(home.clone(), ".claude/projects")),
+        ("pi", std.path.join(home.clone(), ".pi/agent/sessions")),
+        ("codex", std.path.join(home.clone(), ".codex/sessions")),
+    ]
+}
