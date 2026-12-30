@@ -75,7 +75,7 @@ resolve_command() {
   esac
 
   install_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/dad-action.XXXXXXXX") || exit 2
-  url="https://github.com/nicknisi/diffdad/releases/latest/download/$artifact"
+  url="https://github.com/nicknisi/dad/releases/latest/download/$artifact"
   curl -fsSL "$url" | tar -xz -C "$install_dir" || exit 2
   launcher=("$install_dir/dad")
   [ -x "${launcher[0]}" ] || { echo 'Missing downloaded dad executable.' >&2; exit 2; }

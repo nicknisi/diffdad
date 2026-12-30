@@ -1,5 +1,5 @@
 name: dad
-description: Review a pull request with dad (pure Node >= 22) in a token-free detached worktree and post a Markdown confidence score + walkthrough summary or deduplicated inline review threads
+description: Review a pull request with the native dad CLI in a token-free detached worktree and post a Markdown confidence score + walkthrough summary or deduplicated inline review threads
 inputs:
   source:
     description: Where the score comes from. review runs dad's full multi-lens + verifier review. coderabbit scores open CodeRabbit threads on the PR with zero LLM calls

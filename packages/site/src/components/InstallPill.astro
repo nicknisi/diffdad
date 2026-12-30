@@ -17,7 +17,7 @@ const isAccent = variant === 'accent';
   data-cmd={cmd}
 >
   <span class:list={['shrink-0', isAccent ? 'opacity-70' : 'opacity-55']}>$</span>
-  <span class="truncate">{cmd}</span>
+  <span class="min-w-0 text-left whitespace-normal">{cmd}</span>
   <span
     class:list={[
       'copy shrink-0 rounded-md px-2 py-0.5 text-[11px] font-semibold tracking-[0.04em] uppercase',

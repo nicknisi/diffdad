@@ -45,7 +45,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: nicknisi/diffdad@main
+      - uses: nicknisi/dad@main
         with:
           pr: \${{ github.event.pull_request.number }}
           post: summary # summary | inline | none
@@ -55,8 +55,7 @@ jobs:
           ANTHROPIC_API_KEY: \${{ secrets.ANTHROPIC_API_KEY }}
           GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}`;
 
-const piSnippet = `// Enable in Pi settings.json or package config:
-// "@diffdad/tui" -> registers ./dist/pi.js automatically
+const piSnippet = `// Install in Pi: pi install npm:@nicknisi/dad
 //
 // Slash commands inside Pi:
 //   /dad [target]      Overview + findings report
@@ -262,7 +261,7 @@ const piSnippet = `// Enable in Pi settings.json or package config:
               Zero-dependency Pi extension backed by the native binary.
             </h3>
             <p class="text-[15.5px] text-ink-2 leading-[1.6] m-0 mb-5">
-              <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">@diffdad/tui</code> ships a lightweight TypeScript shim for Pi that delegates directly to the native <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">dad</code> binary with zero external dependencies.
+              <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">@nicknisi/dad</code> ships a lightweight TypeScript shim for Pi that delegates directly to the native <code class="font-mono bg-card border border-line px-1.5 py-0.5 rounded text-[13.5px] text-ink">dad</code> binary with zero external dependencies.
             </p>
             <dl class="m-0 flex flex-col gap-4 border-t border-line pt-5">
               <div>
@@ -274,7 +273,7 @@ const piSnippet = `// Enable in Pi settings.json or package config:
               <div>
                 <dt class="font-semibold text-[15px] text-ink mb-1">Scriptable JSON, Markdown, and stdio MCP</dt>
                 <dd class="m-0 text-sm text-ink-2 leading-[1.55]">
-                  Drive <code class="font-mono text-xs">dad --json</code>, <code class="font-mono text-xs">dad --comment --state</code>, or <code class="font-mono text-xs">dad mcp</code> from any language, agent harness, or CI pipeline, or load <code class="font-mono text-xs">@diffdad/tui/pi</code> directly inside Pi.
+                  Drive <code class="font-mono text-xs">dad --json</code>, <code class="font-mono text-xs">dad --comment --state</code>, or <code class="font-mono text-xs">dad mcp</code> from any language, agent harness, or CI pipeline, or load <code class="font-mono text-xs">@nicknisi/dad/pi</code> directly inside Pi.
                 </dd>
               </div>
             </dl>

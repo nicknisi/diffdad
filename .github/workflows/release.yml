@@ -26,7 +26,7 @@ jobs:
 
   build:
     needs: release-please
-    if: ${{ needs.release-please.outputs.release_created }}
+    if: needs.release-please.outputs.release_created == 'true'
     strategy:
       matrix:
         include:
@@ -45,6 +45,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
 
       - name: Install Blood
         run: |
@@ -86,7 +88,7 @@ jobs:
           merge-multiple: true
 
       - name: Generate checksums
-        run: sha256sum *.tar.gz > checksums.txt
+        run: sha256sum dad-*.tar.gz > checksums.txt
 
       - uses: softprops/action-gh-release@v2
         with:
@@ -95,8 +97,37 @@ jobs:
             *.tar.gz
             checksums.txt
 
+  publish-npm:
+    needs: [release-please, attach-binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.3.13'
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: artifacts
+      - name: Pack and verify the native CLI
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: bash scripts/pack-npm.sh "$TAG" artifacts
+      - name: Publish @nicknisi/dad via OIDC
+        run: npm publish ./artifacts/nicknisi-dad-*.tgz --access public --provenance
+
   update-formula:
-    needs: [release-please, build]
+    needs: [release-please, attach-binaries]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -104,6 +135,10 @@ jobs:
           - repo: nicknisi/homebrew-formulae
             path: tap-formulae
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release-please.outputs.tag_name }}
+          persist-credentials: false
       - name: Checkout tap repo
         uses: actions/checkout@v4
         with:
@@ -117,33 +152,11 @@ jobs:
 
       - name: Update formula
         env:
-          VERSION: ${{ needs.release-please.outputs.tag_name }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
           TAP_PATH: ${{ matrix.path }}
         run: |
-          VER="${VERSION#v}"
-          export SHA_DARWIN_ARM64=$(shasum -a 256 dad-darwin-arm64.tar.gz | cut -d' ' -f1)
-          export SHA_DARWIN_X86_64=$(shasum -a 256 dad-darwin-x86_64.tar.gz | cut -d' ' -f1)
-          export SHA_LINUX_X86_64=$(shasum -a 256 dad-linux-x86_64.tar.gz | cut -d' ' -f1)
-          export SHA_LINUX_ARM64=$(shasum -a 256 dad-linux-aarch64.tar.gz | cut -d' ' -f1)
-          cd "$TAP_PATH"
-          sed -i "s/version \".*\"/version \"${VER}\"/" Formula/dad.rb
-          python3 - <<'PY'
-          import os, re, sys
-          f = 'Formula/dad.rb'
-          txt = open(f).read()
-          mapping = {
-              'dad-darwin-arm64.tar.gz': os.environ['SHA_DARWIN_ARM64'],
-              'dad-darwin-x86_64.tar.gz': os.environ['SHA_DARWIN_X86_64'],
-              'dad-linux-x86_64.tar.gz': os.environ['SHA_LINUX_X86_64'],
-              'dad-linux-aarch64.tar.gz': os.environ['SHA_LINUX_ARM64'],
-          }
-          for artifact, sha in mapping.items():
-              pattern = re.compile(r'(' + re.escape(artifact) + r'"\n\s*sha256 ")([a-fA-F0-9]+|PLACEHOLDER_\w+)(")')
-              txt, n = pattern.subn(lambda m: m.group(1) + sha + m.group(3), txt)
-              if n != 1:
-                  sys.exit(f'expected exactly one sha256 substitution for {artifact}, got {n}')
-          open(f, 'w').write(txt)
-          PY
+          erb -r digest scripts/dad.rb.erb > "$TAP_PATH/Formula/dad.rb"
+          ruby -c "$TAP_PATH/Formula/dad.rb"
 
       - name: Commit formula
         env:

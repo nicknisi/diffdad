@@ -322,15 +322,15 @@ test "dispatch --help and -h print the usage text" {
 test "dispatch --version, -v and -V print the version" {
     provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
         assert exit_code(dispatch_cli(["--version"], "/tmp", false)) == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "0.22.0\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "${DAD_VERSION}\n"
     }
     provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
         assert exit_code(dispatch_cli(["-v"], "/tmp", false)) == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "0.22.0\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "${DAD_VERSION}\n"
     }
     provide { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Test, std.sys.Process.Test, OfflineHttpClient } {
         assert exit_code(dispatch_cli(["-V"], "/tmp", false)) == 0
-        assert std.sys.Stdio.Capture.stdout_text()? == "0.22.0\n"
+        assert std.sys.Stdio.Capture.stdout_text()? == "${DAD_VERSION}\n"
     }
 }
 
