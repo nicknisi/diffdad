@@ -1,0 +1,38 @@
+class Dad < Formula
+  desc "Review GitHub pull requests and local changes in the terminal"
+  homepage "https://diff.dad"
+  version "<%= ENV.fetch('TAG').delete_prefix('v') %>"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/nicknisi/dad/releases/download/v#{version}/dad-darwin-arm64.tar.gz"
+      sha256 "<%= Digest::SHA256.file('dad-darwin-arm64.tar.gz').hexdigest %>"
+    end
+
+    on_intel do
+      url "https://github.com/nicknisi/dad/releases/download/v#{version}/dad-darwin-x86_64.tar.gz"
+      sha256 "<%= Digest::SHA256.file('dad-darwin-x86_64.tar.gz').hexdigest %>"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/nicknisi/dad/releases/download/v#{version}/dad-linux-aarch64.tar.gz"
+      sha256 "<%= Digest::SHA256.file('dad-linux-aarch64.tar.gz').hexdigest %>"
+    end
+
+    on_intel do
+      url "https://github.com/nicknisi/dad/releases/download/v#{version}/dad-linux-x86_64.tar.gz"
+      sha256 "<%= Digest::SHA256.file('dad-linux-x86_64.tar.gz').hexdigest %>"
+    end
+  end
+
+  def install
+    bin.install "dad"
+  end
+
+  test do
+    assert_equal version.to_s, shell_output("#{bin}/dad --version").strip
+  end
+end

@@ -8,13 +8,13 @@ import InstallPill from './InstallPill.astro';
     <div class="bg-ink rounded-[22px] px-7 py-10 md:px-14 md:py-12 text-on-ink grid grid-cols-1 md:grid-cols-[1.4fr_auto] gap-8 items-center">
       <div>
         <h2 class="font-serif text-[34px] md:text-[42px] leading-[1.08] font-semibold m-0 mb-3 tracking-[-0.022em] text-balance">
-          Take it for a lap offline first.
+          Try dad on a sample PR.
         </h2>
         <p class="m-0 mb-7 text-base md:text-[17px] opacity-85 max-w-[52ch] leading-[1.55]">
-          <code class="font-mono bg-white/12 px-1.5 py-0.5 rounded text-[0.9em]">dad demo</code> boots the complete workbench with realistic PR fixtures, simulated live reply conflicts, head push re-anchoring, and zero GitHub token or API key required.
+          Inspect findings and reply to simulated comments. Run the demo with npx and a current Node.js LTS release, or use <code class="font-mono bg-white/12 px-1.5 py-0.5 rounded text-[0.9em]">dad demo</code> if you already installed dad. No GitHub login or API keys required.
         </p>
         <div class="flex gap-3 flex-wrap items-center">
-          <InstallPill cmd="brew install nicknisi/formulae/dad" variant="accent" />
+          <InstallPill cmd="npx @nicknisi/dad demo" variant="accent" />
           <a
             href="#install"
             class="inline-flex items-center gap-2 px-4 py-3 rounded-[10px] font-mono text-sm font-medium no-underline text-on-ink border border-current/40 hover:bg-on-ink hover:text-ink transition-colors"
@@ -22,7 +22,7 @@ import InstallPill from './InstallPill.astro';
             <span>Install &amp; CLI docs</span>
           </a>
           <a
-            href="https://github.com/nicknisi/diffdad"
+            href="https://github.com/nicknisi/dad"
             target="_blank"
             rel="noreferrer"
             class="inline-flex items-center gap-2 px-4 py-3 rounded-[10px] font-mono text-sm font-medium no-underline text-on-ink border border-current/40 hover:bg-on-ink hover:text-ink transition-colors"

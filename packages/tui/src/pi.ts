@@ -57,6 +57,7 @@ export function resolveDadBinary(env: Readonly<Record<string, string | undefined
 
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
+    join(here, `dad-${process.platform}-${process.arch}`),
     resolve(here, '..', '..', '..', 'blood', 'dad'),
     resolve(here, '..', '..', 'blood', 'dad'),
     join(env['HOME'] ?? '', '.local', 'bin', 'dad'),

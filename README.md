@@ -11,6 +11,17 @@
 
 ## Install
 
+### npm
+
+For macOS or Linux (arm64 or x64), use Node.js 22.15+ on the 22.x line or a current LTS version.
+
+```sh
+npm install -g @nicknisi/dad
+dad demo
+```
+
+Or try `npx @nicknisi/dad demo` without a global install. The package bundles the native CLI, including the MCP server. To use the Pi extension, run `pi install npm:@nicknisi/dad`.
+
 ### Homebrew
 
 ```sh
@@ -27,18 +38,18 @@ brew install dad
 ### mise or GitHub Releases
 
 ```sh
-mise use -g github:nicknisi/diffdad
+mise use -g github:nicknisi/dad
 dad demo
 ```
 
-Prebuilt native binaries for macOS (arm64 / x64) and Linux (arm64 / x64) are published on [GitHub Releases](https://github.com/nicknisi/diffdad/releases) with zero runtime dependencies.
+Prebuilt native binaries for macOS (arm64 / x64) and Linux (arm64 / x64) are published on [GitHub Releases](https://github.com/nicknisi/dad/releases) with zero runtime dependencies.
 
 ### Build from source
 
 Requires [Blood](https://blood-lang.org) (`0.0.25`):
 
 ```sh
-git clone https://github.com/nicknisi/diffdad && cd diffdad
+git clone https://github.com/nicknisi/dad && cd dad
 cd blood && blood build dad.main --release -o dad
 ./dad demo
 ```
@@ -123,7 +134,7 @@ Launches straight into an animated `Reading PR` card while GitHub metadata/diff/
 ```
 blood/          Native Blood implementation (CLI, pkg/tui Workbench & Dashboard,
                 parallel multi-lens review engine, GitHub sync, stdio MCP server)
-packages/tui/   Zero-dependency Pi extension shim (@diffdad/tui) + GitHub Action
+packages/tui/   npm launcher and Pi extension (@nicknisi/dad) + GitHub Action
 packages/site/  Astro documentation & marketing site (diff.dad)
 acceptance/     Outside-in CLI, MCP, subprocess confinement, and PTY acceptance suite
 ```
@@ -145,6 +156,19 @@ bun run lint           # oxlint
 bun run format:check   # oxfmt
 bun run typecheck      # tsc for packages/tui and Astro check for packages/site
 ```
+
+### Releases
+
+Merging a release-please PR builds four native tarballs. After they are attached to the GitHub release, `release.yml` renders the Homebrew formula from `scripts/dad.rb.erb` and publishes the same binaries to npm with OIDC and provenance.
+
+Before the first automated npm release, run this once from the repository root in an interactive macOS or Linux terminal with npm 11.15+ and 2FA:
+
+```sh
+npm login --registry=https://registry.npmjs.org
+./scripts/setup-trusted-publishing.sh
+```
+
+The script skips publishing an existing package and checks trust for `nicknisi/dad` and `release.yml`. To bootstrap a missing package, it needs Bun, `gh`, and a matching GitHub release with checksums.
 
 ## License
 

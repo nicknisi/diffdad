@@ -1,11 +1,39 @@
 {
-  "name": "@diffdad/tui",
+  "name": "@nicknisi/dad",
   "version": "1.0.0",
-  "private": true,
-  "description": "Pi extension shim and GitHub Action wrapper for the native Blood dad CLI/TUI",
+  "description": "Native terminal workbench, MCP server, and Pi extension for reviewing GitHub pull requests and local changes.",
+  "keywords": [
+    "code-review",
+    "github",
+    "cli",
+    "mcp",
+    "pi-package"
+  ],
+  "license": "MIT",
+  "homepage": "https://diff.dad",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nicknisi/dad.git",
+    "directory": "packages/tui"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "os": [
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "arm64",
+    "x64"
+  ],
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": "^22.15.0 || >=23.11.0"
+  },
+  "bin": {
+    "dad": "dist/bin.js",
+    "dad-tui": "dist/bin.js"
   },
   "exports": {
     ".": "./dist/index.js",
@@ -22,6 +50,7 @@
     "action.sh"
   ],
   "scripts": {
+    "prepack": "test -x dist/dad-darwin-arm64 && test -x dist/dad-darwin-x64 && test -x dist/dad-linux-arm64 && test -x dist/dad-linux-x64",
     "build": "../../node_modules/.bin/tsc -p ./tsconfig.build.json",
     "test": "node --test ./src/*.test.ts",
     "typecheck": "../../node_modules/.bin/tsc --noEmit -p ./tsconfig.json"

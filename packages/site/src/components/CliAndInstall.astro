@@ -42,47 +42,46 @@ const backends: Array<[string, string]> = [
   <div class="wrap">
     <div class="max-w-[68ch] mb-12">
       <h2 class="font-serif font-semibold text-[36px] md:text-[48px] leading-[1.08] tracking-[-0.025em] m-0 mb-4 text-balance">
-        Install once, bring your own backend, drive everything from the CLI.
+        Install dad
       </h2>
       <p class="text-base md:text-lg text-ink-2 m-0 leading-[1.55]">
-        Install a standalone native macOS or Linux binary via Homebrew, mise, or GitHub Releases, or compile directly from source with Blood. Uses your existing GitHub CLI auth and coding-agent subscription with zero extra accounts.
+        Use npm or a standalone binary on macOS or Linux (arm64 or x64). Both run the same native terminal workbench and MCP server.
       </p>
     </div>
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-12">
       <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
-        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-accent font-semibold mb-1.5">Recommended</div>
-        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Homebrew</h3>
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">npm or npx</h3>
         <p class="text-sm text-ink-2 m-0 mb-4">
-          Standalone compiled binary with no runtime required. Works on macOS and Linux.
+          Use Node.js 22.15+ LTS or Node.js 24+. Install <a href="https://www.npmjs.com/package/@nicknisi/dad" class="underline underline-offset-[3px] hover:text-accent">@nicknisi/dad</a> globally for regular use, or try the demo with npx.
+        </p>
+        <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
+          <div><span class="text-[#7e8da6]">$</span> npm install -g @nicknisi/dad</div>
+          <div><span class="text-[#7e8da6]">$</span> dad demo</div>
+          <div class="text-[#93a3bd]"># Or run the demo once:</div>
+          <div><span class="text-[#7e8da6]">$</span> npx @nicknisi/dad demo</div>
+        </div>
+      </div>
+
+      <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
+        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Homebrew or mise</h3>
+        <p class="text-sm text-ink-2 m-0 mb-4">
+          Install a standalone binary on macOS or Linux. No Node.js required. You can also download arm64 and x64 builds from <a href="https://github.com/nicknisi/dad/releases" target="_blank" rel="noreferrer" class="underline decoration-muted underline-offset-[3px] hover:text-accent">GitHub Releases</a>.
         </p>
         <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
           <div><span class="text-[#7e8da6]">$</span> brew install nicknisi/formulae/dad</div>
-          <div class="text-[#93a3bd]"># or tap once and install:</div>
-          <div><span class="text-[#7e8da6]">$</span> brew tap nicknisi/formulae &amp;&amp; brew install dad</div>
+          <div class="text-[#93a3bd]"># Or install with mise:</div>
+          <div><span class="text-[#7e8da6]">$</span> mise use -g github:nicknisi/dad</div>
         </div>
       </div>
 
       <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
-        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-muted font-semibold mb-1.5">Prebuilt binaries</div>
-        <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">mise or GitHub Releases</h3>
-        <p class="text-sm text-ink-2 m-0 mb-4">
-          Pull the latest standalone release binary directly with <a href="https://mise.jdx.dev" target="_blank" rel="noreferrer" class="underline decoration-muted underline-offset-[3px] hover:text-accent">mise</a> or download tarballs for macOS and Linux (arm64 / x64) from <a href="https://github.com/nicknisi/diffdad/releases" target="_blank" rel="noreferrer" class="underline decoration-muted underline-offset-[3px] hover:text-accent">GitHub Releases</a>.
-        </p>
-        <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
-          <div><span class="text-[#7e8da6]">$</span> mise use -g github:nicknisi/diffdad</div>
-          <div><span class="text-[#7e8da6]">$</span> dad demo</div>
-        </div>
-      </div>
-
-      <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
-        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-muted font-semibold mb-1.5">From source</div>
         <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Build from source (Blood)</h3>
         <p class="text-sm text-ink-2 m-0 mb-4">
           Clone the repo to compile the native <code class="font-mono text-ink">blood/dad</code> binary directly with <a href="https://blood-lang.org" target="_blank" rel="noreferrer" class="underline decoration-muted underline-offset-[3px] hover:text-accent">Blood</a>.
         </p>
         <div class="code-panel p-4 overflow-x-auto text-[13px] leading-[1.72]">
-          <div><span class="text-[#7e8da6]">$</span> git clone https://github.com/nicknisi/diffdad &amp;&amp; cd diffdad</div>
+          <div><span class="text-[#7e8da6]">$</span> git clone https://github.com/nicknisi/dad &amp;&amp; cd dad</div>
           <div><span class="text-[#7e8da6]">$</span> bun run build</div>
           <div><span class="text-[#7e8da6]">$</span> ./blood/dad demo</div>
           <div class="text-[#93a3bd]"># runs blood build dad.main --release -o dad</div>
@@ -90,7 +89,6 @@ const backends: Array<[string, string]> = [
       </div>
 
       <div class="bg-card border border-line rounded-2xl p-6 min-w-0">
-        <div class="font-mono text-[11px] uppercase tracking-[0.08em] text-muted font-semibold mb-1.5">First check</div>
         <h3 class="font-serif text-[22px] font-semibold m-0 mb-2">Check your environment</h3>
         <p class="text-sm text-ink-2 m-0 mb-4">
           Run <code class="font-mono text-ink">dad doctor</code> to verify GitHub auth, detected AI backends, and your XDG config, state, and cache paths.

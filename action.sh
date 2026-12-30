@@ -64,7 +64,7 @@ resolve_command() {
     fi
   done
 
-  local pkg_spec="${DAD_ACTION_PACKAGE:-@diffdad/tui@latest}"
+  local pkg_spec="${DAD_ACTION_PACKAGE:-@nicknisi/dad@latest}"
   install_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/dad-action.XXXXXXXX") || exit 2
   (
     cd "$install_dir" && env -i PATH="$PATH" HOME="$PWD" npm install --prefix "$PWD" \
