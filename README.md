@@ -25,13 +25,13 @@ Or try `npx @nicknisi/dad demo` without a global install. The package bundles th
 ### Homebrew
 
 ```sh
-brew install nicknisi/formulae/dad
+brew install nicknisi/tap/dad
 ```
 
 Or tap once and install:
 
 ```sh
-brew tap nicknisi/formulae
+brew tap nicknisi/tap
 brew install dad
 ```
 

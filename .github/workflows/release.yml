@@ -132,7 +132,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - repo: nicknisi/homebrew-formulae
+          - repo: nicknisi/homebrew-tap
             path: tap-formulae
     steps:
       - uses: actions/checkout@v4
